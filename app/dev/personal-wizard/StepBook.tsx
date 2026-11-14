@@ -7,6 +7,7 @@ import { normalizeText, type PersonalBookDraft } from '@/lib/personal-wizard/con
 import { setLength, setVoice } from '@/lib/personal-wizard/draft';
 
 import type { WizardOptionsView } from './PersonalWizard';
+import type { usePlayback } from './hooks';
 import styles from './personal-wizard.module.css';
 import { ENGINE_SITE_LAUNCH_OFFER } from '@/lib/engine-site/offer-definition';
 import { ENGINE_PHOTO_CLIENT_MAX_BYTES } from '@/lib/engine-site/photo-upload-client';
@@ -21,7 +22,7 @@ type Props = {
   titleRef: RefObject<HTMLHeadingElement | null>;
   photoUrl: string | null;
   onPhoto: (file: File | null) => void;
-  playback: { playingId: string | null; play: (id: string, url: string) => void; stop: () => void };
+  playback: ReturnType<typeof usePlayback>;
   launchOrder?: boolean;
   descriptionOnly?: boolean;
 };
@@ -123,7 +124,7 @@ export function StepBook({ draft, update, options, titleRef, photoUrl, onPhoto, 
                       className={styles.btnSecondary}
                       aria-pressed={playing}
                       onClick={() =>
-                        playing ? playback.stop() : playback.play(`voice:${voice.id}`, voice.sampleUrl as string)
+                        playing ? playback.stop() : playback.play(`voice:${voice.id}`, voice.sampleUrl as string, 'narration')
                       }
                     >
                       {playing ? copy.stopSample : copy.playSample}

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { applyNarrationPlayback } from '@/lib/narration-playback';
 import type { PersonalBookDraft } from '@/lib/personal-wizard/contract';
 import { createDraft, randomId } from '@/lib/personal-wizard/draft';
 import {
@@ -162,9 +163,10 @@ export function usePlayback() {
   }, []);
 
   const play = useCallback(
-    (id: string, url: string) => {
+    (id: string, url: string, kind?: 'narration') => {
       stop();
       const audio = new Audio(url);
+      if (kind === 'narration') applyNarrationPlayback(audio);
       audioRef.current = audio;
       audio.addEventListener('ended', () => {
         if (audioRef.current === audio) {

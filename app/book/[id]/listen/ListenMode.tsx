@@ -8,6 +8,7 @@
  * timeline, skip prev/next page, elapsed/total. NO page images / book UI — a calm "now playing" screen.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { applyNarrationPlayback } from '@/lib/narration-playback';
 import styles from './listen.module.css';
 
 type ApiPage = {
@@ -131,6 +132,7 @@ export default function ListenMode({ bookId, accessKey }: { bookId: string; acce
     const audio = audioRef.current;
     const track = tracks[currentIdx];
     if (!audio || !track) return;
+    applyNarrationPlayback(audio);
     audio.src = track.audioUrl;
     audio.load();
     const onLoaded = () => {

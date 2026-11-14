@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { applyNarrationPlayback } from '@/lib/narration-playback';
 
 /* The real product voice - the "אמא" narration preview the wizard offers.
    A real clip of the real voice, not a demo track. */
@@ -34,6 +35,7 @@ export function HearPage({ label = 'לשמוע איך זה נשמע' }: { label?
       return;
     }
     try {
+      applyNarrationPlayback(audio);
       await audio.play();
       setPlaying(true);
     } catch {
