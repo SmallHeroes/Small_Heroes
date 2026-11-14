@@ -1,5 +1,11 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-14 — Workpiece orientation by both visible cues
+
+- The original Noa page 1 shows the head of the sunflower next to her knees and the stem base across the page. The v10 gate could accept a single upright assertion. Both later v10 proofs stopped on other storyboard requirements before drawing a frame. Their two completed reviews settled at 231,606 microUSD in total.
+- The explicit customer-current-engine/v11 profile requires the plan to name distinct base and top cues for a consequential workpiece and to show them from the working actor's side. The first-draw and bound-correction prompts place the base next to the worker and the top across the surface. A source-established presentation instead binds the recipient's side. The image review reports both positions relative to that viewer. The engine derives the result and holds an unreadable or ambiguous orientation. Only a confirmed defect can enter the existing bounded correction path.
+- Local checks passed 557 cases across 13 focused specs and both TypeScript gates. The v11 format is opt-in. Existing image and identity gates, the 0.70 resemblance threshold, attempt limits and the current deployed selection retain their prior settings. No new image was drawn. The exact source range is ready for independent review before a new visual sample. [Decision and evidence](<C:/GNart/Work/local-current-book-20261112/WORKPIECE-ORIENTATION-20261114/DECISION.md>)
+
 ## 2026-11-14 — Scene connections and workpiece direction
 
 - The paid Noa comparison for pages 6–7 settled at 531,584 microUSD across six calls with zero unknown or outstanding cost. Both frames remain held. On page 6, the three flows drain into the established clear-water basin. On page 7, the brush correction is visible, but red and blue still reach the residual mixed puddle. The delivered Reader stays at five of nine supported frames. [Original comparison outcome](<C:/GNart/Work/local-current-book-20261112/PAGE-RETRY-PROOF-6-7-20261114/RECONCILIATION.json>)

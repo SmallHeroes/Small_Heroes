@@ -6,8 +6,8 @@ import { SOURCE_CONCURRENCY_VERSION, SOURCE_CONCURRENCY_PLANNER_ADDENDUM, SOURCE
 import { ENTITY_MATERIAL_FUNCTION_VERSION, MATERIAL_STORYBOARD_ADDENDUM, withMaterialFunction, splitMaterialFunction, compileMaterialFunction, type EntityMaterialFunction } from './storyboard-material-function';
 import 'server-only';
 import { resolveSourceQuotes } from './source-quote-resolution';
-import { compileSceneRelations, sceneRelationPacket, sceneRelationRef, SCENE_RELATIONS_PLANNER, SCENE_RELATIONS_RENDER,
-  SCENE_RELATIONS_VERSION, withStoryboardSceneRelations, type SceneRelations } from './storyboard-scene-relations';
+import { compileSceneRelations, sceneRelationPacket, sceneRelationRef, sceneRelationsPlannerInstructions,
+  sceneRelationsVersion, sceneRelationRenderInstructions, withStoryboardSceneRelations, type SceneRelations } from './storyboard-scene-relations';
 import { assertExistingChildAppearance, assertExistingChildClothing, existingChildAppearanceData, withExistingChildAppearanceSchema, EXISTING_CHILD_APPEARANCE_INSTRUCTION,
   type ExistingChildAppearance, type ExistingChildAppearanceData } from './existing-child-appearance';
 
@@ -141,7 +141,7 @@ const contractVersions = (f: ContractFlags) => [f.actorOwnedAppearance && 'actor
   f.claimBasisContract && CLAIM_BASIS_CONTRACT_VERSION, f.calibrationContract && STORYBOARD_CALIBRATION_VERSION,
   f.presenceContract && STORYBOARD_PRESENCE_VERSION, f.stateParityContract && STORYBOARD_STATE_PARITY_VERSION,
   f.instanceDistinctionContract && INSTANCE_DISTINCTION_VERSION, f.engineContinuity?.materialFunction && ENTITY_MATERIAL_FUNCTION_VERSION, f.engineContinuity?.companionScale && COMPANION_SCALE_VERSION,
-  f.engineContinuity?.sourceConcurrency && SOURCE_CONCURRENCY_VERSION, f.engineContinuity?.sceneRelations && SCENE_RELATIONS_VERSION]
+  f.engineContinuity?.sourceConcurrency && SOURCE_CONCURRENCY_VERSION, f.engineContinuity?.sceneRelations && sceneRelationsVersion(f.engineContinuity.workpieceEdges)]
   .filter((v): v is string => typeof v === 'string').sort();
 /** An attempt's context: its contracts, the held candidate and review it corrects (none for a first plan) and the diagnosis it consumes. */
 const contextDigestOf = (contracts: string[], target: { parentStoryboardDigest: string; review: unknown } | undefined, diagnosis: string | null) =>
@@ -404,7 +404,7 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
       ...(engineContinuity?.materialFunction ? { materialSourceSpans: sourceSpans(previewStoryEvidence(story).texts) } : {}),
       ...(stateParityContract ? { stateParity: stateParityRules() } : {}),
       ...(engineContinuity?.sourceConcurrency?{sourceConcurrency:{version:SOURCE_CONCURRENCY_VERSION,defaultChronology:'source_sentence_order',semanticAuthority:'independent_review'}}:{}),
-      ...(engineContinuity?.sceneRelations ? { sceneRelations: SCENE_RELATIONS_VERSION } : {}),
+      ...(engineContinuity?.sceneRelations ? { sceneRelations: sceneRelationsVersion(engineContinuity.workpieceEdges) } : {}),
       ...('simpleSource' in result ? { simpleSourceEvidence: simpleStoryboardSourceEvidence(result) } : {}),
       personalSourceDigest: sourceDigest, requestId: result.requestId,
       approvedFacts: prepared.brief.facts, child: prepared.brief.child,
@@ -535,7 +535,8 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
   const rawSelfCheck = source.calibrationContract && fullSelfCheck && typeof fullSelfCheck === 'object' ? calibratedSelfCheck : fullSelfCheck;
   const compiled = compileWholeBookDraft(source.momentContract ? draft : planned, source.story, source.actorOwnedAppearance === true);
   const texts = previewStoryEvidence(source.story).texts;
-  const sceneRelations = source.engineContinuity?.sceneRelations ? compileSceneRelations(rawSceneRelations, compiled.plan, compiled.sequence, texts) : undefined;
+  const sceneRelations = source.engineContinuity?.sceneRelations
+    ? compileSceneRelations(rawSceneRelations, compiled.plan, compiled.sequence, texts, source.engineContinuity.workpieceEdges) : undefined;
   const companionScale = source.companionScale;
   const existingChildAppearance=source.existingChildAppearance;
   if (companionScale) validateCompanionScale(companionScale, compiled.plan.continuity!.companionStandingHeightInChildHeights);
@@ -852,7 +853,7 @@ export function personalStoryboardFrame(book: PersonalStoryboard, rawReview: unk
   const parityPrompt = book.stateParity ? `${atInstant}\n\n${STATE_PARITY_RENDER_ADDENDUM}` : atInstant;
   const concurrentPrompt=book.sourceConcurrency?`${parityPrompt}\n\n${sourceConcurrencyRender(book.sourceConcurrency,pageNumber)}`:parityPrompt;
   const prompt = context.sceneRelations && (context.sceneRelations.links.length || context.sceneRelations.orientations.length)
-    ? `${concurrentPrompt}\n\n${SCENE_RELATIONS_RENDER}\nFRAME RELATIONS (scene data): ${canonicalJson(context.sceneRelations)}` : concurrentPrompt;
+    ? `${concurrentPrompt}\n\n${sceneRelationRenderInstructions(context.sceneRelations)}\nFRAME RELATIONS (scene data): ${canonicalJson(context.sceneRelations)}` : concurrentPrompt;
   return { packetDigest, context, render: { prompt, promptSha: previewSha(prompt), contextSha: packetDigest },
     qa: { context, contextSha: packetDigest }, runtimeEligible: false as const };
 }
@@ -894,7 +895,7 @@ export const storyboardInstructions = (source: { actorOwnedAppearance?: true; mo
   + (source.presenceContract ? '\n' + PRESENCE_STORYBOARD_ADDENDUM : '')
   + (source.stateParityContract ? '\n' + STATE_PARITY_PLANNER_ADDENDUM : '')
   + (source.engineContinuity?.sourceConcurrency?'\n'+SOURCE_CONCURRENCY_PLANNER_ADDENDUM:'')
-  + (source.engineContinuity?.sceneRelations ? '\n' + SCENE_RELATIONS_PLANNER : '')
+  + (source.engineContinuity?.sceneRelations ? '\n' + sceneRelationsPlannerInstructions(source.engineContinuity.workpieceEdges) : '')
   + (source.existingChildAppearance ? '\n' + EXISTING_CHILD_APPEARANCE_INSTRUCTION : '')
   + (source.repair ? '\n' + REPAIR_STORYBOARD_ADDENDUM + (source.boundRepairScope ? '\n' + BOUND_REPAIR_SCOPE_ADDENDUM : '') : '');
 };
@@ -917,7 +918,7 @@ const appearanceBaseStoryboardDraftSchema = (source: { actorOwnedAppearance?: tr
   const material=source.engineContinuity?.materialFunction ? withMaterialFunction(located) : located;
   if(source.engineContinuity?.sourceConcurrency&&source.presenceContract!==true)fail('source_concurrency_policy');
   const concurrent = source.engineContinuity?.sourceConcurrency ? withSourceConcurrency(material) : material;
-  return source.engineContinuity?.sceneRelations ? withStoryboardSceneRelations(concurrent) : concurrent;
+  return source.engineContinuity?.sceneRelations ? withStoryboardSceneRelations(concurrent, undefined, source.engineContinuity.workpieceEdges) : concurrent;
 };
 const baseStoryboardDraftSchema = (source: { actorOwnedAppearance?: true; momentContract?: true; drawnInstantContract?: true;
   selfCheckContract?: true; claimBasisContract?: true; calibrationContract?: true; presenceContract?: true }) =>

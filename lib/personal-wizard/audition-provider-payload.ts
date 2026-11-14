@@ -6,7 +6,7 @@ import type { AuditionImage } from './simple-book-illustrations';
 import { auditionJudgeInstruction, auditionPageReviewSchemaForContext, auditionAnatomyCast,
   auditionLandmarkTopology, auditionReviewSchema, LANDMARK_COVERAGE_TOPOLOGY_VERSION, ReviewedAuditionError } from './simple-book-reviewed-audition';
 import { sceneJudgeReferenceRoles } from './scene-preservation';
-import { sceneRelationsFromContext } from './storyboard-scene-relations';
+import { sceneRelationsFromContext, SCENE_RELATIONS_WORK_EDGES_VERSION } from './storyboard-scene-relations';
 import { auditionReviewOutputCap, type AUDITION_REVIEW_CAPACITY_VERSION } from './audition-review-capacity';
 import { PICTURE_BOOK_CONCISE_REVIEW, PICTURE_BOOK_LANDMARK_REPORTING, PICTURE_BOOK_REVIEW_DIRECTION, PICTURE_BOOK_SCALE_REPORTING, PICTURE_BOOK_SCALE_REVIEW,
   PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, type PictureBookReview } from './picture-book-direction';
@@ -37,12 +37,13 @@ export async function auditionJudgePayload(args: { candidate: AuditionImage; can
     (args.kind === 'page' && args.pictureBookReview === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW ? '\n' + PICTURE_BOOK_LANDMARK_REPORTING : '') +
     (args.kind === 'page' && args.concisePageEvidence ? '\n' + PICTURE_BOOK_CONCISE_REVIEW : '');
   if (imageURLs.length > 10 || Buffer.byteLength(text + instructions, 'utf8') > 104000) fail('audition_pixel_input_limit');
+  const relations = args.kind === 'page' ? sceneRelationsFromContext(args.context) : undefined;
   return { model: REVIEW_MODEL, store: false, service_tier: 'default' as const, reasoning: { effort: 'medium' as const }, instructions,
     input: [{ role: 'user' as const, content: [{ type: 'input_text' as const, text },
       ...imageURLs.map(image_url => ({ type: 'input_image' as const, image_url, detail: 'high' as const }))] }],
     ...(args.reviewCapacity ? { metadata: { review_capacity_version: args.reviewCapacity } } : {}),
     max_output_tokens: outputCap, text: { format: args.kind === 'page' ? zodTextFormat(auditionPageReviewSchemaForContext(args.context),
-      sceneRelationsFromContext(args.context) ? 'personal_audition_pixels_scene_relations_v1'
+      relations ? relations.version === SCENE_RELATIONS_WORK_EDGES_VERSION ? 'personal_audition_pixels_scene_relations_v2' : 'personal_audition_pixels_scene_relations_v1'
         : auditionAnatomyCast(args.context) ? 'personal_audition_pixels_anatomy_v2'
         : auditionLandmarkTopology(args.context) === LANDMARK_COVERAGE_TOPOLOGY_VERSION ? 'personal_audition_pixels_topology_v2'
         : auditionLandmarkTopology(args.context) ? 'personal_audition_pixels_topology_v1' : 'personal_audition_pixels_v4')

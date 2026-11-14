@@ -14,7 +14,7 @@ import { resolvePersonalWizardOptions } from '../options';
 import { prepareSimpleStory, writeSimpleStory, type SimpleStoryDraft } from '../simple-story-engine';
 import { createCurrentSimpleStorySource } from '../simple-story-source';
 import { auditionPageContext, auditionJudgeInstruction, LANDMARK_DESIGN_HEAD_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION } from '../simple-book-reviewed-audition';
-import { SCENE_RELATIONS_VERSION } from '../storyboard-scene-relations';
+import { SCENE_RELATIONS_VERSION, SCENE_RELATIONS_WORK_EDGES_VERSION } from '../storyboard-scene-relations';
 import { boundRepairScope, assertBoundRepairScope } from '../storyboard-bound-repair-scope';
 import { PREPARATION_CONTRACTS } from '../source-preparation-contracts';
 import { STORYBOARD_REVIEW_CAPACITY } from '../storyboard-review-capacity';
@@ -200,10 +200,11 @@ describe('prospective concurrency travels through the real storyboard flow',()=>
     expect(result.status).toBe('review_supported');expect(result.framePackets).toHaveLength(9);
     expect(result.framePackets[4].qa.context.sourceConcurrency?.changes).toEqual(d.concurrency.frames[4].changes);
   });
-  it('carries scene relations through the actual planner and reviewer SDK wires and admits only the reviewed frame', async () => {
+  it.each([false, true])('carries scene relations through the planner, compiler and reviewer with edge evidence enabled=%s', async workpieceEdges => {
     const m = await personalStoryboardFixture('short', 'elephant_momo', resolvePersonalWizardOptions(), prose);
     const writerResult = await currentSource(m);
-    const flags = { ...PREPARATION_CONTRACTS.engineContinuity, sourceConcurrency: true, sceneRelations: true } as const;
+    const flags = { ...PREPARATION_CONTRACTS.engineContinuity, sourceConcurrency: true, sceneRelations: true,
+      ...(workpieceEdges ? { workpieceEdges: true as const } : {}) } as const;
     const s = preparePersonalStoryboard(m.request, writerResult, m.current.options, true, true, true, undefined, true, true, undefined,
       true, true, true, true, true, true, true, true, true, flags);
     const d = draft(m, s, true), quote = 'They walk down the lane.';
@@ -216,11 +217,14 @@ describe('prospective concurrency travels through the real storyboard flow',()=>
       e.builtFrom = null;
       e.invariants.push({ attribute: 'kind', value: e.id === 'hut' ? 'hut' : 'ribbon' });
     }
-    d.sceneRelations = { version: SCENE_RELATIONS_VERSION, frames: d.plan.pages.map(() => ({ parts: [], links: [], orientations: [] })) };
+    const relationVersion = workpieceEdges ? SCENE_RELATIONS_WORK_EDGES_VERSION : SCENE_RELATIONS_VERSION;
+    d.sceneRelations = { version: relationVersion, frames: d.plan.pages.map(() => ({ parts: [], links: [], orientations: [] })) };
     d.sceneRelations.frames[4] = { parts: [
       {id:'grip', entityId:'child', feature:'hand holding the ribbon'},
       {id:'end', entityId:'ribbon', feature:'held end'},
-    ], links:[{from:'end',to:'grip',relation:'connected',evidence:quote}], orientations:[] };
+    ], links:[{from:'end',to:'grip',relation:'connected',evidence:quote}], orientations:workpieceEdges ? [
+      {surfaceId:'ribbon',actorId:'child',mode:'working',recipientId:null,uprightCue:'striped end',bottomCue:'plain end',evidence:quote},
+    ] : [] };
     d.selfCheck = {...fullSelfCheck({...claimBasisSectionsView(d), sourceConcurrency:d.concurrency}, previewStoryEvidence(s.story).texts), visualStates:[]};
     const compile = (input:unknown) => compilePersonalStoryboard(s, input, { selfCheckNames:true, stagingFields:true, selfCheckSourceSpans:true });
     const book = compile(d), approved = review(m, book), used:string[] = [];
@@ -230,7 +234,8 @@ describe('prospective concurrency travels through the real storyboard flow',()=>
       try {
         used.push(call.stage);
         const wire = personalBookProviderPayload(call, 'gpt-6.1-sol');
-        expect(wire.text.format.name).toContain('scene_relations_v1');
+        expect(wire.text.format.name).toContain(workpieceEdges ? 'scene_relations_v2' : 'scene_relations_v1');
+        expect(call.instructions.includes('WORKPIECE EDGES:')).toBe(workpieceEdges);
         if (call.stage === 'review') {
           expect(JSON.parse(call.input).sceneRelations).toEqual(d.sceneRelations);
           expect(call.instructions).toContain('even when the arrays are empty');
@@ -244,18 +249,33 @@ describe('prospective concurrency travels through the real storyboard flow',()=>
           return decodePersonalBookProviderOutput(call, wireReview);
         }
         expect(call.instructions).toContain("actor's upright view");
+        expect(call.instructions).toContain(relationVersion);
         const planner = structuredClone(d);
         for (const p of [...planner.plan.pages, ...planner.plan.continuity.pages, ...planner.sequence.pages]) delete p.pageNumber;
         personalBookProviderSchema(call).parse(planner);
         const absent = structuredClone(planner);
         absent.sceneRelations.frames.pop();
         expect(personalBookProviderSchema(call).safeParse(absent).success).toBe(false);
+        const wrongVersion = structuredClone(planner);
+        wrongVersion.sceneRelations.version = workpieceEdges ? SCENE_RELATIONS_VERSION : SCENE_RELATIONS_WORK_EDGES_VERSION;
+        expect(personalBookProviderSchema(call).safeParse(wrongVersion).success).toBe(false);
+        if (workpieceEdges) {
+          const missingCue = structuredClone(planner);
+          delete missingCue.sceneRelations.frames[4].orientations[0].bottomCue;
+          expect(personalBookProviderSchema(call).safeParse(missingCue).success).toBe(false);
+        }
         return decodePersonalBookProviderOutput(call, planner);
       } catch (error) { callbackFailure = error; throw error; }
       } }).catch(error => { throw callbackFailure ?? error; });
     expect(used).toEqual(['storyboard','review']);
     expect(result.status).toBe('review_supported');
     expect(result.framePackets[4].render.prompt).toContain('"feature":"held end"');
+    if (workpieceEdges) {
+      expect(result.framePackets[4].render.prompt).toContain('"plain end" at the edge by child; "striped end" across the surface');
+      const duplicateCue = structuredClone(d);
+      duplicateCue.sceneRelations.frames[4].orientations[0].bottomCue = 'STRIPED END.';
+      expect(() => compile(duplicateCue)).toThrow('storyboard_scene_relations_orientation_cues');
+    }
     const stale = review(m, book);
     stale.frames[4].checks.pop();
     expect(()=>storyboardReviewDisposition(book, stale)).toThrow();

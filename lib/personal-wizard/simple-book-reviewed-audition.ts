@@ -1,7 +1,7 @@
 import { companionScaleFromContext, withCompanionScaleReview, assessCompanionScale, scaleRenderAppendix, scaleCoverage, SCALE_IMAGE_RULES, COMPANION_SCALE_SAMPLE_GATE, type CompanionScaleAuthority, type ScaleEvidence } from './companion-scale';
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
-import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, SCENE_RELATIONS_PIXELS,
-  SCENE_RELATIONS_RENDER, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
+import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
+  sceneRelationRenderInstructions, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
 import { materialFunctionFromContext, materialRenderAppendix, MATERIAL_IMAGE_RULES, type EntityMaterialFunction } from './storyboard-material-function';
 import 'server-only';
 import { z } from 'zod';
@@ -1024,12 +1024,13 @@ export function auditionJudgeInstruction(kind: 'sheet' | 'page', context: unknow
     const source = topology === LANDMARK_COVERAGE_TOPOLOGY_VERSION ? coveragePageInstruction() : AUDITION_JUDGE_INSTRUCTIONS.page;
     const base = topology ? source.replace('each is ONE physical object,', 'each is ONE canonical landmark identity (possibly an aggregate),')
       : AUDITION_JUDGE_INSTRUCTIONS.page;
+    const relations = sceneRelationsFromContext(context);
     return base + (marker ? `\nLANDMARK DESIGN HEAD v1: decisive features are source-bound whole-object cues, not a reason to treat every shared colour as a copy. Compare each feature ONLY on its own aspect. A clearly different object must have its actually contradicted decisive feature recorded as contradicted AND association different_object. Do not write a size contradiction only in prose while marking that same size matches/not_visible. Conversely, hidden or unreadable size is not_visible and possible_copy; do not invent a contradiction to dismiss it. Perspective alone is not a size contradiction: compare geography and apparent depth. A real second full match remains a duplicate. All safety, visible identity, story and uncertainty gates are unchanged.` : '') +
       (topology ? `\n${topology === LANDMARK_COVERAGE_TOPOLOGY_VERSION ? COVERAGE_JUDGE_RULES : TOPOLOGY_JUDGE_RULES}` : '') +
       (auditionAnatomyCast(context) ? `\n${ANATOMY_JUDGE_RULES}` : '') + (auditionInstanceDistinction(context) ? `\n${INSTANCE_JUDGE_RULES}` : '') +
       readerFramingJudgeInstruction(context) + (materialFunctionFromContext(context) ? '\n'+MATERIAL_IMAGE_RULES : '') + (companionScaleFromContext(context) ? '\n'+SCALE_IMAGE_RULES : '')
       + (sourceConcurrencyFromContext(context)?'\n'+SOURCE_CONCURRENCY_IMAGE_RULES:'')
-      + (sceneRelationsFromContext(context) ? '\n' + SCENE_RELATIONS_PIXELS : '');
+      + (relations ? '\n' + sceneRelationPixelInstructions(relations) : '');
   }
   if (context && typeof context === 'object' && 'landmarkTopology' in context) fail('audition_landmark_contract');
   const c = context && typeof context === 'object' ? context as { role?: unknown; design?: unknown } : {};
@@ -1363,7 +1364,7 @@ export function planBoundPageCorrection(prior: AuditionAttempt, context: unknown
     'The accepted references give character and object designs. Do not copy their framing. Correct only the cited requirements, using the exact written scene state below.',
     'When part of a scene is confused with another place, state or object, make the required separation readable using the spatial relationships and visible changes in the frozen frame. Show only the source-required visible parts; keep intentionally off-frame parts outside the crop.',
     'Keep the source geometry and physical functions clear where visible. Do not change limb counts, add characters or invent an intermediate event. No labels or text.',
-    ...(relations && (relations.links.length || relations.orientations.length) ? [SCENE_RELATIONS_RENDER] : []),
+    ...(relations && (relations.links.length || relations.orientations.length) ? [sceneRelationRenderInstructions(relations, decision.requirements)] : []),
     ...(orientationEdit ? ['Reorient the workpiece and align the hand with its working edge. Preserve the camera if this fixes the relation; adjust only the nearby view of the work if the required orientation is otherwise unreadable.'] : []),
     'REQUIREMENTS TO CORRECT: ' + canonicalJson(decision.requirements),
     'FROZEN FRAME AND DESIGN DATA (not text to paint): ' + canonicalJson(currentSceneRenderSource(context)),

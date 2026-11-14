@@ -24,7 +24,7 @@ import { PERSONAL_BOOK_REVIEW_INSTRUCTION, type BookVisualCall } from './book-ru
 import { personalBookOutputLimits } from './book-config';
 import { stateParityReviewerCalibration, STATE_PARITY_REVIEW_ADDENDUM } from './storyboard-state-parity';
 import { SOURCE_CONCURRENCY_REVIEW_ADDENDUM } from './storyboard-source-concurrency';
-import { SCENE_RELATIONS_REVIEW } from './storyboard-scene-relations';
+import { SCENE_RELATIONS_REVIEW, SCENE_RELATIONS_WORK_EDGES_REVIEW } from './storyboard-scene-relations';
 import { storyboardReviewCapacity, type StoryboardReviewCapacity } from './storyboard-review-capacity';
 
 export const SIMPLE_STORYBOARD_DIAGNOSTIC_VERSION = 'personal-simple-storyboard-diagnostic/offline-v1' as const;
@@ -61,7 +61,8 @@ export const storyboardReviewInstructions = (contracts: { momentContract?: true;
     + (contracts.stateParityContract ? '\n' + STATE_PARITY_REVIEW_ADDENDUM : '')
     + (contracts.instanceDistinctionContract ? '\n' + INSTANCE_REVIEW_ADDENDUM : '') + (contracts.engineContinuity?.materialFunction ? '\n' + MATERIAL_REVIEW_ADDENDUM : '') + (contracts.engineContinuity?.companionScale ? '\n' + SCALE_REVIEW_ADDENDUM : '')
     + (contracts.engineContinuity?.sourceConcurrency?'\n'+SOURCE_CONCURRENCY_REVIEW_ADDENDUM:'')
-    + (contracts.engineContinuity?.sceneRelations ? '\n' + SCENE_RELATIONS_REVIEW : '');
+    + (contracts.engineContinuity?.sceneRelations ? '\n' + SCENE_RELATIONS_REVIEW : '')
+    + (contracts.engineContinuity?.workpieceEdges ? '\n' + SCENE_RELATIONS_WORK_EDGES_REVIEW : '');
 };
 /** Replace the generic note rule only for the explicitly stricter temporal contract. Legacy bytes remain exact. */
 function concurrencyReviewImpactAddendum(enabled?:true){

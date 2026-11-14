@@ -68,7 +68,8 @@ export function personalBookProviderSchema(call: BookVisualCall) {
     const schema = call.context.instanceDistinctionContract ? withLocationPopulations(draft) : draft;
     const material=engine?.materialFunction?withMaterialFunction(schema):schema;
     const concurrent=engine?.sourceConcurrency?withSourceConcurrency(material,call.context.narrativeSpreads+1):material;
-    const related = engine?.sceneRelations ? withStoryboardSceneRelations(concurrent, call.context.narrativeSpreads + 1) : concurrent;
+    const related = engine?.sceneRelations
+      ? withStoryboardSceneRelations(concurrent, call.context.narrativeSpreads + 1, engine.workpieceEdges) : concurrent;
     return withExistingChildAppearanceSchema(related,call.context.existingChildAppearance) as unknown as T;
   };
   const { narrativeSpreads: count, sourceDigest, storyboardDigest } = call.context;
@@ -166,7 +167,8 @@ export function personalBookProviderPayload(call: BookVisualCall, model: StoryMo
     const payload = { model, store: false, service_tier: 'default' as const, reasoning: { effort: 'medium' as const },
       instructions: call.instructions + '\nProvider output: ordered arrays have NO pageNumber; book/continuity start with cover. Review fixed groups have NO category/hash/pageNumber metadata.',
       input: call.input, max_output_tokens: call.maxOutputTokens, text: { format: zodTextFormat(schema,
-        `personal_book_${call.stage}${call.context.engineContinuity?.sceneRelations ? '_scene_relations_v1' : ''}`) },
+        `personal_book_${call.stage}${call.context.engineContinuity?.sceneRelations
+          ? call.context.engineContinuity.workpieceEdges ? '_scene_relations_v2' : '_scene_relations_v1' : ''}`) },
       ...(call.context.reviewCapacity ? { metadata: { storyboard_review_capacity: call.context.reviewCapacity } } : {}) };
     const capacity = storyboardReviewCapacity(call.context.reviewCapacity);
     if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > (capacity?.wireBytes ?? BOOK_LIMITS.inputBytesPerCall)) throw new BookProviderError('book_provider_input_limit');

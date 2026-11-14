@@ -28,7 +28,7 @@ import { auditionSheetDesigns, auditionSheetPrompt, illustrateReviewedAudition, 
   AUDITION_SCALE_LINEUP_PAGE_SUFFIX, AUDITION_ATTEMPT_INTERRUPTED, AUDITION_FULL_BOOK_DIAGNOSTIC_VERSION, REFERENCE_QUALIFICATION_VERSION,
   INSTANCE_JUDGE_RULES, auditionInstanceDistinction, BOUND_PAGE_RETRY_POLICY, TYPED_PAGE_CORRECTION_VERSION, planBoundPageCorrection } from '../simple-book-reviewed-audition';
 import { INSTANCE_DISTINCTION_VERSION } from '../storyboard-instance-distinction';
-import { SCENE_RELATIONS_VERSION, sceneRelationPacket, sceneRelationsFromContext } from '../storyboard-scene-relations';
+import { SCENE_RELATIONS_VERSION, SCENE_RELATIONS_WORK_EDGES_VERSION, sceneRelationPacket, sceneRelationsFromContext } from '../storyboard-scene-relations';
 import { NATIVE_BOOK_CONTINUITY_VERSION } from '../engine-continuity-contracts';
 import { COMPANION_SCALE_SAMPLE_GATE } from '../companion-scale';
 import { runNativePageProofFrames, preflightNativePageProofFrames, runNativeBookFrames, runNativeSceneBookFrames } from '../native-page-proof-frames';
@@ -3449,6 +3449,68 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         scenePackets.frame = null;
       }
   });
+  it.each(['correct', 'reversed', 'sideways', 'hidden', 'mixed', 'wrong_viewer', 'unbound', 'v10_shape', 'duplicate'] as const)(
+    'v11 native audition derives workpiece orientation from two marks for %s', async kind => {
+      const { h, input } = await proofInput(within, BOOK);
+      const relations = {
+        version: SCENE_RELATIONS_WORK_EDGES_VERSION,
+        frames: BOOK.map(n => ({ parts: [], links: [], orientations: n === 2 ? [
+          { surfaceId:'work_card', actorId:'child', mode:'working' as const, recipientId:null,
+            uprightCue:'star at the top', bottomCue:'line at the base', evidence:'Synthetic work at the card' },
+        ] : [] })),
+      };
+      input.book.sceneRelations = relations;
+      scenePackets.frame = (_book, _review, n) => ({
+        context: { pageNumber:n, sceneRelations:sceneRelationPacket(relations, Number(n)) },
+        render: { prompt:`PAGE ${n}` },
+      });
+      try {
+        const run = runNativeBookFrames({ ...input, ...retryOptions, judge: async (...args) => {
+          const reply = await input.judge(...args as Parameters<typeof input.judge>);
+          const scene = sceneRelationsFromContext(args[2]);
+          if (!scene) return reply;
+          const orientations = scene.orientations.map(x => ({
+            surfaceId:x.surfaceId, viewerId:'child', bottom:'near', top:'far', observation:'Synthetic observation of the two marks.',
+          }));
+          if (args[0] === 'page_2_0_qa' || args[0] === 'page_2_0_qa2') {
+            const edge = orientations[0];
+            if (kind === 'reversed') Object.assign(edge, { bottom:'far', top:'near' });
+            if (kind === 'sideways') Object.assign(edge, { bottom:'side', top:'side' });
+            if (kind === 'hidden') edge.top = 'unreadable';
+            if (kind === 'mixed') edge.top = 'near';
+            if (kind === 'wrong_viewer') edge.viewerId = 'companion';
+            if (kind === 'unbound') edge.surfaceId = 'other_card';
+            if (kind === 'duplicate') orientations.push({ ...edge });
+            if (kind === 'v10_shape') return { ...reply, sceneRelationEvidence:{ links:[], orientations:[
+              { surfaceId:'work_card', observed:'upright_to_actor', observation:'An unsubstantiated assertion.' },
+            ] } };
+          }
+          return { ...reply, sceneRelationEvidence:{ links:[], orientations } };
+        }});
+        if (['wrong_viewer','unbound','v10_shape','duplicate'].includes(kind)) {
+          await expect(run).rejects.toThrow('audition_review_unusable');
+          expect(h.prompts.has('page_2_1')).toBe(false);
+          expect(h.prompts.has('page_3_0')).toBe(false);
+          return;
+        }
+        await run;
+        const page = h.saved.get('page_2') as SavedPage;
+        if (kind === 'reversed' || kind === 'sideways') {
+          expect(h.prompts.get('page_2_1')).toContain('"line at the base" at the edge by child');
+          expect(h.prompts.get('page_2_1')).toContain('"star at the top" across the surface');
+          expect(h.prompts.get('page_2_1')).not.toContain('Synthetic observation of the two marks');
+          expect(page.attempts[0].assessment?.findings).toContainEqual(expect.objectContaining({
+            requirement:'work_orientation:work_card', verdict:'defect', derived:true,
+          }));
+          expect(page.attempts).toHaveLength(2);
+          expect(page.status).toBe('qa_supported');
+        } else {
+          expect(h.prompts.has('page_2_1')).toBe(false);
+          expect(page.attempts).toHaveLength(1);
+          expect(page.status).toBe(kind === 'correct' ? 'qa_supported' : 'held');
+        }
+      } finally { scenePackets.frame = null; }
+    });
   it.each(['uncertainty','identity','scale','citation','anatomy'] as const)('v9 keeps %s held without a new draw', async kind => {
     const {h,input} = await proofInput(within,BOOK);
     const m = await runNativeBookFrames({...input, ...retryOptions,

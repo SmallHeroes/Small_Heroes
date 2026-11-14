@@ -33,7 +33,9 @@ export const ENGINE_CURRENT_CUSTOMER_V8 = 'customer-current-engine/v8' as const;
 export const ENGINE_CURRENT_CUSTOMER_V9 = 'customer-current-engine/v9' as const;
 /** Binds source-approved scene connections, separations and actor-relative workpiece orientation to each page review. */
 export const ENGINE_CURRENT_CUSTOMER_V10 = 'customer-current-engine/v10' as const;
-export const ENGINE_CURRENT_VERSIONS = [ENGINE_CURRENT_CUSTOMER, ENGINE_CURRENT_CUSTOMER_V2, ENGINE_CURRENT_CUSTOMER_V3, ENGINE_CURRENT_CUSTOMER_V4, ENGINE_CURRENT_CUSTOMER_V5, ENGINE_CURRENT_CUSTOMER_V6, ENGINE_CURRENT_CUSTOMER_V7, ENGINE_CURRENT_CUSTOMER_V8, ENGINE_CURRENT_CUSTOMER_V9, ENGINE_CURRENT_CUSTOMER_V10] as const;
+/** Carries the top and bottom cues and derives orientation from both viewer-relative pixel observations. */
+export const ENGINE_CURRENT_CUSTOMER_V11 = 'customer-current-engine/v11' as const;
+export const ENGINE_CURRENT_VERSIONS = [ENGINE_CURRENT_CUSTOMER, ENGINE_CURRENT_CUSTOMER_V2, ENGINE_CURRENT_CUSTOMER_V3, ENGINE_CURRENT_CUSTOMER_V4, ENGINE_CURRENT_CUSTOMER_V5, ENGINE_CURRENT_CUSTOMER_V6, ENGINE_CURRENT_CUSTOMER_V7, ENGINE_CURRENT_CUSTOMER_V8, ENGINE_CURRENT_CUSTOMER_V9, ENGINE_CURRENT_CUSTOMER_V10, ENGINE_CURRENT_CUSTOMER_V11] as const;
 export type EngineCurrentVersion = (typeof ENGINE_CURRENT_VERSIONS)[number];
 export const ENGINE_AUTHOR_BATCH = 'anthropic-message-batch/v1' as const;
 /** The base storyboard ceiling: the first plan plus two focused repairs. No owner extension is implied. */
@@ -69,5 +71,6 @@ export function usesCorrectedLocationSpatialDirection(authority: { currentEngine
 }
 
 export function usesBoundPageRetry(authority: { currentEngine?: string }) {
-  return authority.currentEngine === ENGINE_CURRENT_CUSTOMER_V9 || authority.currentEngine === ENGINE_CURRENT_CUSTOMER_V10;
+  return authority.currentEngine === ENGINE_CURRENT_CUSTOMER_V9 || authority.currentEngine === ENGINE_CURRENT_CUSTOMER_V10 ||
+    authority.currentEngine === ENGINE_CURRENT_CUSTOMER_V11;
 }

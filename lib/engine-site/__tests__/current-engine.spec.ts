@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
 import { engineOrderAuthoritySchema } from '../contract';
-import { ENGINE_AUTHOR_BATCH, ENGINE_CURRENT_CUSTOMER, ENGINE_CURRENT_CUSTOMER_V9, ENGINE_CURRENT_CUSTOMER_V10 } from '../current-engine-policy';
+import { ENGINE_AUTHOR_BATCH, ENGINE_CURRENT_CUSTOMER, ENGINE_CURRENT_CUSTOMER_V9, ENGINE_CURRENT_CUSTOMER_V10, ENGINE_CURRENT_CUSTOMER_V11 } from '../current-engine-policy';
 import { engineProfileAuthority, engineOrderSteps, enginePolicyDigest, engineSpendPolicySchema, engineRecipeSteps } from '../platform-policy';
 import { prepareEngineAnthropic } from '../provider-plans';
 import { anthropicAuthorCost } from '../anthropic-author';
@@ -57,6 +57,14 @@ describe('current customer engine bundle', () => {
     expect(enginePreparationContracts({...a, currentEngine:ENGINE_CURRENT_CUSTOMER_V9}).engineContinuity).not.toHaveProperty('sceneRelations');
     expect(enginePreparationContracts({...a, currentEngine:ENGINE_CURRENT_CUSTOMER_V10}).engineContinuity).toHaveProperty('sceneRelations', true);
     expect(engineRecipeSteps({currentEngine:ENGINE_CURRENT_CUSTOMER_V10})).toEqual(engineRecipeSteps({currentEngine:ENGINE_CURRENT_CUSTOMER_V9}));
+  });
+  it('opts into workpiece edge evidence only on v11 and retains every render/review allowance', () => {
+    const v11 = engineSpendPolicySchema.parse({ ...policy, engineProfile: { ...policy.engineProfile, version: ENGINE_CURRENT_CUSTOMER_V11 } });
+    const a = engineOrderAuthoritySchema.parse({ ...current(), ...engineProfileAuthority(v11) });
+    expect(enginePreparationContracts(a).engineContinuity).toMatchObject({ sourceConcurrency: true, sceneRelations: true, workpieceEdges: true });
+    expect(enginePreparationContracts({ ...a, currentEngine: ENGINE_CURRENT_CUSTOMER_V10 }).engineContinuity).not.toHaveProperty('workpieceEdges');
+    expect(engineOrderSteps(v11)).toEqual(engineRecipeSteps({ currentEngine: ENGINE_CURRENT_CUSTOMER_V10 }));
+    expect(engineOrderAuthoritySchema.safeParse({ ...a, purpose: 'test' }).success).toBe(false);
   });
 });
 
