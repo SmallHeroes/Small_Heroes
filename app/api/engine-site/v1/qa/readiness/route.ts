@@ -1,14 +1,16 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { engineQaRequired, engineQaScope, engineQaMaxOrders } from '@/lib/engine-site/qa-order-policy';
+import { ENGINE_QA_SESSION_ID, ENGINE_QA_SESSION_PREFIX, engineQaRequired, engineQaScope, engineQaMaxOrders } from '@/lib/engine-site/qa-order-policy';
 import { engineSiteCheckoutEnabled } from '@/lib/engine-site/offer';
 import { engineOrderIntakeEnabled } from '@/lib/engine-site/personal-orders';
 import { configuredEngineSpendPolicy, engineProfileAuthority } from '@/lib/engine-site/platform-policy';
 import { assertEnginePrivateDatabase, assertEnginePrivateStoragePolicy } from '@/lib/engine-site/private-assets';
 import { engineFulfillmentEnabled } from '@/lib/engine-site/lifecycle-config';
+import { engineOperatorIds } from '@/lib/engine-site/reader';
 import { findProdResourceLeak } from '@/lib/generation-chunked/env-separation-guard';
 import { createClient } from '@supabase/supabase-js';
 import { ENGINE_PRIVATE_BUCKET } from '@/lib/engine-site/private-storage';
+import { engineDispatchConfigurationAvailable } from '@/lib/generation-chunked/chain-worker';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -17,8 +19,8 @@ const present = (name: string) => typeof process.env[name] === 'string' && proce
 const ok = async (check: () => unknown) => { try { await check(); return true; } catch { return false; } };
 
 /**
- * QA Preview only: booleans, never values. Lets the operator confirm the deployment's wiring (scope, database
- * privacy, policy, credentials present) before any order. 404 on every non-QA deployment.
+ * QA Preview only. Report non-secret configuration and readiness before any order.
+ * A broken QA binding must never initiate database or storage access.
  */
 export async function GET() {
   if (!engineQaRequired()) return NextResponse.json({ error: 'unavailable' }, { status: 404 });
@@ -26,22 +28,33 @@ export async function GET() {
   let policy: ReturnType<typeof configuredEngineSpendPolicy> | null = null;
   try { policy = configuredEngineSpendPolicy(); } catch { policy = null; }
   const profile = policy ? engineProfileAuthority(policy) : {};
+  const maxOrders = engineQaMaxOrders();
+  const databasePrivate = qa !== null && await ok(() => assertEnginePrivateDatabase(prisma));
+  const usedOrders = qa && databasePrivate ? await prisma.wizardSession.count({ where: { OR: [
+    { sessionId: ENGINE_QA_SESSION_ID }, { sessionId: { startsWith: ENGINE_QA_SESSION_PREFIX } },
+  ] } }).catch(() => null) : null;
+  const qaParentExists = qa && databasePrivate
+    ? await prisma.userAccount.count({ where: { id: qa.parentId } }).then(count => count === 1, () => false) : false;
   const body = {
-    qaScope: qa !== null, payment: qa?.payment ?? null, maxOrders: engineQaMaxOrders(),
+    qaScope: qa !== null, payment: qa?.payment ?? null, maxOrders,
+    availableOrders: usedOrders === null ? null : Math.max(0, maxOrders - usedOrders),
+    qaParentExists, qaParentCanReview: qa !== null && engineOperatorIds().includes(qa.parentId),
+    workerDispatchConfigured: qa !== null && engineDispatchConfigurationAvailable(),
     productionResourceLeak: findProdResourceLeak(process.env) !== null,
     flags: { checkout: engineSiteCheckoutEnabled(), intake: engineOrderIntakeEnabled(), fulfillment: engineFulfillmentEnabled() },
     spendPolicy: policy ? { valid: true, revisionMatches: true, maximumUsd: policy.maximumMicroUsd / 1e6, maximumCalls: policy.maximumCalls,
-      currentEngine: 'currentEngine' in profile, imageModel: policy.engineProfile?.imageModelPolicy ?? null } : { valid: false },
-    database: { private: await ok(() => assertEnginePrivateDatabase(prisma)), storagePolicy: await ok(() => assertEnginePrivateStoragePolicy(prisma)) },
+      currentEngine: 'currentEngine' in profile, profileVersion: policy.engineProfile?.version ?? null,
+      imageModel: policy.engineProfile?.imageModelPolicy ?? null } : { valid: false },
+    database: { private: databasePrivate, storagePolicy: qa !== null && await ok(() => assertEnginePrivateStoragePolicy(prisma)) },
     // The service-role client can see the private bucket (proves the storage credential belongs to this project).
-    privateBucket: await ok(async () => {
+    privateBucket: qa !== null && await ok(async () => {
       const url = process.env.SUPABASE_URL, key = process.env.SUPABASE_SERVICE_ROLE_KEY;
       if (!url || !key) throw Error('missing');
       const result = await createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } }).storage.getBucket(ENGINE_PRIVATE_BUCKET);
       if (result.error || result.data?.public !== false) throw Error('bucket');
     }),
     credentials: Object.fromEntries(['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ELEVENLABS_API_KEY', 'SUPABASE_SERVICE_ROLE_KEY',
-      'GENERATION_SECRET', 'DATABASE_URL', 'RESEND_API_KEY', 'VERCEL_AUTOMATION_BYPASS_SECRET'].map(name => [name, present(name)])),
+      'GENERATION_SECRET', 'DATABASE_URL', 'DIRECT_URL', 'RESEND_API_KEY', 'VERCEL_AUTOMATION_BYPASS_SECRET'].map(name => [name, present(name)])),
   };
   return NextResponse.json(body, { headers: { 'Cache-Control': 'no-store' } });
 }

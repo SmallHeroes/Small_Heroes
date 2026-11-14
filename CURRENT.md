@@ -1,5 +1,11 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-14 — Hosted Wizard v11 QA rollout
+
+- The simulated-payment route uses the existing bounded paid-job recovery path. The QA parent's status polling can recover a saved simulated payment with no job. Checkout and recovery retain the bound QA scope, payment proof, worker admission and meter.
+- The isolated Preview policy targets the exact deployed revision, customer-current-engine/v11, Sunburst LOW, 12,000,000 microUSD and 121 calls per order. The existing completed QA book occupies one slot. The rollout leaves one additional slot. The Reader and the Wizard's narration samples use the shared 1.12× playback rate.
+- Both staging pooler endpoints passed read-only Prisma checks with a dedicated QA login. The existing database and storage protections remain in force. The synthetic failure and concurrency cases, focused regression suite, and both TypeScript gates passed. Independent QA and exact Preview verification are tracked in the [rollout evidence](<C:/GNart/Work/local-current-book-20261112/QA-WIZARD-V11-ROLLOUT-20261114/DECISION.md>).
+
 ## 2026-11-14 — Shared narration pace and hosted Wizard status
 
 - Reader playback is 1.12× with pitch preservation for every narrator. The Reader now waits 500 ms to start and 800 ms after a clip before automatically advancing. The full-book listening player and samples in the Personal Wizard and personal landing page use the same rate. The parent's own recording plays at its captured speed. Existing audio URLs, file hashes and provider voice settings remain intact.

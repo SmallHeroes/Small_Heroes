@@ -4,9 +4,10 @@ import { prisma } from '@/lib/prisma';
 import { resolveUserFromRequest } from '@/lib/auth-session';
 import { engineHttpGuard, readEngineJson } from '@/lib/engine-site/order-http';
 import { confirmEngineQaFakePayment } from '@/lib/engine-site/qa-fake-payment';
+import { kickEngineQaOrder } from '@/lib/engine-site/qa-kick';
 import { engineQaScope } from '@/lib/engine-site/qa-order-policy';
 import { engineSiteCheckoutEnabled } from '@/lib/engine-site/offer';
-import { triggerGeneration } from '../../../../generate/trigger';
+import { chainGenerationWorker } from '@/lib/generation-chunked/chain-worker';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -23,7 +24,9 @@ export async function POST(req: NextRequest) {
   if (!parsed.success) return NextResponse.json({ error: 'invalid_request' }, { status: 422 });
   try {
     const result = await confirmEngineQaFakePayment(prisma, parsed.data.orderId, parent.id);
-    if (result.status === 'paid') await triggerGeneration(result.orderId, 'engine_qa_fake_payment');
+    // The payment is durable. Even if job creation is briefly unavailable, send the parent to the
+    // status page, whose polling uses the same bounded recovery path.
+    await kickEngineQaOrder(prisma, result.orderId, parent.id, chainGenerationWorker).catch(() => undefined);
     return NextResponse.json({ ...result, next: `/personal/orders/${encodeURIComponent(result.orderId)}` }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     const code = error instanceof Error ? error.message : '';

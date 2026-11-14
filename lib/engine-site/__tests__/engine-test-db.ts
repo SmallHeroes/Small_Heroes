@@ -96,6 +96,13 @@ export async function engineTestDb() {
         createMany: async (a: any) => { let count=0; for(const data of a.data) if(await create({data,skipDuplicates:a.skipDuplicates})) count++; return {count}; } };
     }
     const order = model('Order');
+    const findOrder = async ({ where, include, select }: any) => {
+      const row = await one('SELECT * FROM "Order" WHERE id=$1', [where.id]);
+      if (!row) return null;
+      return { ...row.data, ...row,
+        ...(include?.wizardSession || select?.wizardSession ? { wizardSession: await one('SELECT * FROM "WizardSession" WHERE id=$1', [row.wizardSessionId]) } : {}),
+        ...(include?.generationJob || select?.generationJob ? { generationJob: await one('SELECT * FROM "GenerationJob" WHERE "orderId"=$1', [row.id]) } : {}) };
+    };
     return {
       $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) =>
         (await q.query(strings.reduce((s, part, i) => s + (i ? `$${i}` : '') + part, ''), values)).rows,
@@ -105,10 +112,11 @@ export async function engineTestDb() {
       deliveryOutbox: model('DeliveryOutbox'), exceptionCase: model('ExceptionCase'), exceptionCaseAudit: model('ExceptionCaseAudit'), refundAttempt: model('RefundAttempt'),
       order: {
         ...order,
-        findUnique: async ({ where, include, select }: any) => {
-          const row = await one('SELECT * FROM "Order" WHERE id=$1', [where.id]);
-          if (!row) return null;
-          return { ...row.data, ...row, ...(include?.wizardSession || select?.wizardSession ? { wizardSession: await one('SELECT * FROM "WizardSession" WHERE id=$1', [row.wizardSessionId]) } : {}) };
+        findUnique: findOrder,
+        findUniqueOrThrow: async (args: any) => {
+          const row = await findOrder(args);
+          if (!row) throw Error('synthetic_order_not_found');
+          return row;
         },
       },
       generationJob: model('GenerationJob'), atomicOperationReceipt: model('AtomicOperationReceipt'),

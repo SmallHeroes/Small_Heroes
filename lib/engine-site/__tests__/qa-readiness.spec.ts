@@ -1,0 +1,68 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { GET } from '@/app/api/engine-site/v1/qa/readiness/route';
+import { syntheticEngineActivationEnv, syntheticEngineQaEnv } from './synthetic-order';
+
+const runtime = vi.hoisted(() => ({
+  query: vi.fn(), slots: vi.fn(), parents: vi.fn(), bucket: vi.fn(),
+}));
+vi.mock('@/lib/prisma', () => ({ prisma: {
+  $queryRaw: runtime.query, wizardSession: { count: runtime.slots }, userAccount: { count: runtime.parents },
+} }));
+vi.mock('@supabase/supabase-js', () => ({
+  createClient: () => ({ storage: { getBucket: runtime.bucket } }),
+}));
+
+function setQaEnvironment() {
+  const activation = syntheticEngineActivationEnv();
+  for (const [key, value] of Object.entries({
+    ...activation, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake',
+    ENGINE_SITE_QA_MAX_ORDERS: '2', ENGINE_SITE_OPERATOR_USER_IDS: '["synthetic_parent"]',
+    SUPABASE_SERVICE_ROLE_KEY: 'SYNTHETIC_STORAGE_KEY', GENERATION_SECRET: 'SYNTHETIC_GENERATION_KEY',
+    VERCEL_GIT_COMMIT_SHA: activation.ENGINE_SITE_SOURCE_REVISION,
+    ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...JSON.parse(activation.ENGINE_SITE_SPEND_POLICY),
+      maximumCalls: 121, maximumMicroUsd: 12_000_000,
+      engineProfile: { version: 'customer-current-engine/v11',
+        imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'low' } } }),
+  })) vi.stubEnv(key, value);
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.resetAllMocks();
+});
+
+describe('isolated Wizard QA read-only readiness', () => {
+  it('reports the actual runtime profile, cap and one unused slot without disclosing credentials', async () => {
+    setQaEnvironment();
+    runtime.query.mockResolvedValue([{ safe: true }]);
+    runtime.slots.mockResolvedValue(1);
+    runtime.parents.mockResolvedValue(1);
+    runtime.bucket.mockResolvedValue({ data: { public: false } });
+    const response = await GET();
+    const text = await response.text();
+    expect(response.status).toBe(200);
+    expect(JSON.parse(text)).toMatchObject({
+      qaScope: true, payment: 'fake', maxOrders: 2, availableOrders: 1, qaParentExists: true, qaParentCanReview: true,
+      workerDispatchConfigured: true, productionResourceLeak: false, flags: { checkout: true },
+      database: { private: true, storagePolicy: true }, privateBucket: true,
+      spendPolicy: { valid: true, maximumUsd: 12, maximumCalls: 121, profileVersion: 'customer-current-engine/v11' },
+    });
+    expect(text).not.toContain('SYNTHETIC_');
+    expect(text).not.toContain('synthetic_parent');
+    vi.stubEnv('VERCEL_GIT_COMMIT_SHA', 'b'.repeat(40));
+    expect(await (await GET()).json()).toMatchObject({ flags: { checkout: false }, spendPolicy: { valid: false } });
+  });
+
+  it('makes no database or bucket request when a staging deployment points to the wrong project', async () => {
+    setQaEnvironment();
+    vi.stubEnv('DATABASE_URL', 'postgresql://wrong@db.zyxwvutsrqponmlkjihg.supabase.co/postgres');
+    expect(await (await GET()).json()).toMatchObject({ qaScope: false, availableOrders: null,
+      qaParentExists: false, privateBucket: false, database: { private: false, storagePolicy: false },
+      flags: { checkout: false }, spendPolicy: { valid: false },
+    });
+    expect(runtime.query).not.toHaveBeenCalled();
+    expect(runtime.slots).not.toHaveBeenCalled();
+    expect(runtime.parents).not.toHaveBeenCalled();
+    expect(runtime.bucket).not.toHaveBeenCalled();
+  });
+});

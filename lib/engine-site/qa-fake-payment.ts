@@ -3,7 +3,7 @@ import type { PrismaClient } from '@prisma/client';
 import { engineSiteFail, ENGINE_SITE_PROTOCOL } from './contract';
 import { engineSiteCheckoutPricing } from './offer';
 import { assertEnginePrivateDatabase } from './private-assets';
-import { ENGINE_QA_FAKE_PROVIDER, engineQaFakePaymentId, engineQaScope, isEngineQaOrder } from './qa-order-policy';
+import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaFakePaymentId, engineQaScope, isEngineQaOrder } from './qa-order-policy';
 
 /**
  * QA-only simulated payment. Exists only inside a valid fake-payment QA scope (staging Preview, isolated database,
@@ -22,7 +22,8 @@ export async function confirmEngineQaFakePayment(db: PrismaClient, orderId: stri
     if (order.frozenProductVersion !== ENGINE_SITE_PROTOCOL || !engineSiteCheckoutPricing(order) ||
         !isEngineQaOrder(qa, order, order.wizardSession?.sessionId)) engineSiteFail('engine_qa_order_scope_required');
     const paymentId = engineQaFakePaymentId(order.id);
-    if (order.paymentProvider === ENGINE_QA_FAKE_PROVIDER && order.paymentId === paymentId && ['paid', 'generating', 'ready', 'needs_human_qa', 'failed'].includes(order.status))
+    if (order.paymentProvider === ENGINE_QA_FAKE_PROVIDER && engineOrderPaymentAccepted(order, order.wizardSession?.sessionId) &&
+        ['paid', 'generating', 'ready', 'needs_human_qa', 'failed'].includes(order.status))
       return { status: 'already_paid' as const, orderId };
     if (!['draft', 'pending_payment'].includes(order.status) || order.paymentProvider !== null && order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER ||
         order.paymeTransactionId !== null || order.paymentId !== null && order.paymentId !== paymentId) engineSiteFail('engine_qa_fake_payment_state');
