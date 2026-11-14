@@ -7,6 +7,7 @@ import { engineFamilyBookReady, engineOperatorIds, engineReaderEnabled, engineRe
 import { verifyEngineBookAsset } from './materialize';
 import { loadEnginePrivateAsset } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
+import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted } from './qa-order-policy';
 const headers = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
 export type EngineReaderPorts = { db: PrismaClient; storage: () => EnginePrivateStorage; enabled?: boolean;
   parent: (req: NextRequest) => Promise<{ id: string } | null>; operatorIds?: readonly string[];
@@ -53,9 +54,20 @@ export async function handleEngineBookStatus(req: NextRequest, orderId: string, 
     try { context = await loadEngineReaderBook(ports.db, ports.storage(), orderId); } catch { /* still preparing or held */ }
     const ready = !!context && (allowed.preview || await (ports.familyReady ?? engineFamilyBookReady)(ports.db, context));
     const previewQuery = allowed.preview ? '?preview=1' : '';
-    return NextResponse.json({ id: orderId, status: ready ? 'ready' : ['failed', 'refunded', 'cancelled'].includes(order.status) ? order.status : 'preparing',
+    const simulatedPayment = order.paymentProvider === ENGINE_QA_FAKE_PROVIDER &&
+      engineOrderPaymentAccepted(order, order.wizardSession?.sessionId);
+    const reviewReason = order.deliveryHoldReason;
+    const reviewRequired = !ready && simulatedPayment && order.status === 'needs_human_qa' &&
+      (reviewReason === 'engine_site_hold:infrastructure' || (context !== null && reviewReason === 'engine_site_hold:operator_review'));
+    const reviewUrl = reviewRequired && !allowed.preview &&
+      (ports.operatorIds ?? engineOperatorIds()).includes(allowed.parent.id)
+      ? `/personal/review/${encodeURIComponent(orderId)}` : null;
+    const status = ready ? 'ready' : reviewRequired ? 'awaiting_review' :
+      ['failed', 'refunded', 'cancelled'].includes(order.status) ? order.status : 'preparing';
+    return NextResponse.json({ id: orderId, status,
       readerUrl: ready ? `/personal/book/${encodeURIComponent(orderId)}${previewQuery}` : null,
       pdfUrl: ready ? `/api/engine-site/v1/books/${encodeURIComponent(orderId)}/assets/${context!.book.pdf.assetId}${previewQuery}` : null,
+      ...(reviewUrl ? { reviewUrl } : {}),
       ...(allowed.preview && context ? { bookSha256: context.bookSha256, preview: true } : {}) }, { headers });
   } catch { return NextResponse.json({ error: 'not_found' }, { status: 404, headers }); }
 }

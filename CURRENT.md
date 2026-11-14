@@ -5,6 +5,7 @@
 - The simulated-payment route uses the existing bounded paid-job recovery path. The QA parent's status polling can recover a saved simulated payment with no job. Checkout and recovery retain the bound QA scope, payment proof, worker admission and meter.
 - The isolated Preview policy targets the exact deployed revision, customer-current-engine/v11, Sunburst LOW, 12,000,000 microUSD and 121 calls per order. The existing completed QA book occupies one slot. The rollout leaves one additional slot. The Reader and the Wizard's narration samples use the shared 1.12× playback rate.
 - Both staging pooler endpoints passed read-only Prisma checks with a dedicated QA login. The existing database and storage protections remain in force. The synthetic failure and concurrency cases, focused regression suite, and both TypeScript gates passed. Independent QA and exact Preview verification are tracked in the [rollout evidence](<C:/GNart/Work/local-current-book-20261112/QA-WIZARD-V11-ROLLOUT-20261114/DECISION.md>).
+- The fake checkout summary shows the simulated charge and discloses provider costs if the owner starts generation. The QA status page links the allowlisted parent to book or infrastructure review when an authenticated simulated order requires it. Family Reader access still uses the existing publication gate.
 
 ## 2026-11-14 — Shared narration pace and hosted Wizard status
 

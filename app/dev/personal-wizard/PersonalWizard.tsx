@@ -598,10 +598,13 @@ export function PersonalWizard({ options, nativeBookPreview = false, simpleBookP
           />
         ) : null}
         {step === 4 && launchOrder ? <div className={styles.card}>
-          <p className={styles.summaryText}>כריכה + {ENGINE_SITE_LAUNCH_OFFER.narrativePages} עמודי סיפור, קריינות ו־PDF · ₪{engineSitePriceIls()}</p>
+          <p className={styles.summaryText}>כריכה + {ENGINE_SITE_LAUNCH_OFFER.narrativePages} עמודי סיפור, קריינות ו־PDF
+            {launchOrder.qaFakePayment ? ' · הזמנת בדיקה' : ` · ₪${engineSitePriceIls()}`}</p>
           {fictionalQa ? <label>
             <input type="checkbox" checked={confirmedFictional} onChange={event => setConfirmedFictional(event.target.checked)} />
-            הפרטים מתארים ילד או ילדה בדיוניים. התשלום יתבצע בכרטיס בדיקה של PayMe.
+            {launchOrder.qaFakePayment
+              ? 'הפרטים מתארים ילד או ילדה בדיוניים. התשלום מדומה. הפקת הספר משתמשת בספקים בתשלום.'
+              : 'הפרטים מתארים ילד או ילדה בדיוניים. התשלום יתבצע בכרטיס בדיקה של PayMe.'}
           </label> : null}
           <p>{photoFile ? 'התמונה תישמר באופן פרטי ותשמש להכנת הספר.' : appearanceDescription}</p>
           <p role="status" aria-live="polite">{orderState.message}</p>
