@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-15 — Hosted Wizard readiness before the first owner order
+
+- A protected fake-payment QA profile can explicitly select `hosted-responses-wait/v1`. The hosted worker starts a fixed one-hour deadline on a reserved OpenAI Responses call. It carries the same provider ID, request hash and reserve across invocations, and only polls that ID after dispatch. Expiry keeps the reserve and opens an infrastructure hold. Existing authorities and other provider timers follow their prior rules.
+- The next QA policy selects customer-current-engine/v9 and GPT Image 2.6 Sunburst with complexity `medium` and output quality `low`. The v9 engine has independent source review and paid page evidence. The v10/v11 code remains available for separate proof. The hosted v9 recipe declares 109 logical slots including all frame attempts, reviews, re-asks and narration, within the existing 121-call ceiling. The per-order $12 reservation check still applies before each dispatch.
+- Final native frame failure stops before book materialization. The QA order may show an infrastructure review link for a worker hold or an operator preview for a fully materialized book awaiting approval. The Reader and PDF still require the corresponding book and access gates.
+- Provider-denied focused validation passed 216 cases across 18 specs. The owner places the fictional order after independent re-gate of the exact Preview. This milestone creates no order and dispatches no provider call.
+
 ## 2026-11-14 — Hosted Wizard v11 QA rollout
 
 - The simulated-payment route uses the existing bounded paid-job recovery path. The QA parent's status polling can recover a saved simulated payment with no job. Checkout and recovery retain the bound QA scope, payment proof, worker admission and meter.

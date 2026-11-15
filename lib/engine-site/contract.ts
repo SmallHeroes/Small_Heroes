@@ -6,7 +6,7 @@ import { ENGINE_SITE_LAUNCH_OFFER } from './offer-definition';
 import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
 import { ENGINE_STORYBOARD_BINDING } from './storyboard-binding-policy';
 import { locationSheetPolicySchema, LOCATION_SHEET_PROJECTION_V2 } from '@/lib/personal-wizard/location-sheet-projection';
-import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH } from './current-engine-policy';
+import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from './current-engine-policy';
 import { engineImageModelPolicySchema } from './image-model-policy';
 import {localAttemptExtensionPolicySchema} from './local-attempt-extension-policy';
 import { SOURCE_CONCURRENCY_VERSION } from '@/lib/personal-wizard/storyboard-source-concurrency';
@@ -41,6 +41,8 @@ export const engineOrderAuthoritySchema = z.object({
   responsesQueuePolicy:z.literal('bounded-responses-queue/v1').optional(),
   /** Hosted customer bundle of the current proven policies; requires every member below. Absent: historical recipe. */
   currentEngine: z.enum(ENGINE_CURRENT_VERSIONS).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation. */
+  hostedResponsesWaitPolicy: z.literal(ENGINE_HOSTED_RESPONSES_WAIT_POLICY).optional(),
   /** Opus author through Message Batches (polled across invocations). Only within the current customer bundle. */
   authorTransport: z.literal(ENGINE_AUTHOR_BATCH).optional(),
   sourceRevision: z.string().regex(/^[a-f0-9]{40}$/),
@@ -70,6 +72,8 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['currentEngine'], message: 'current_engine_bundle_incomplete' });
   if (value.authorTransport !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['authorTransport'], message: 'author_transport_current_engine_only' });
+  if (value.hostedResponsesWaitPolicy !== undefined && !current)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['hostedResponsesWaitPolicy'], message: 'hosted_wait_current_engine_only' });
   if(value.responsesQueuePolicy!==undefined&&(value.purpose!=='test'||value.responseSchemaPolicy===undefined))ctx.addIssue({code:z.ZodIssueCode.custom,path:['responsesQueuePolicy'],message:'queue_policy_current_test_only'});
   if(value.storyboardConcurrencyPolicy!==undefined&&((value.purpose!=='test'&&!current)||value.responseSchemaPolicy===undefined))ctx.addIssue({code:z.ZodIssueCode.custom,path:['storyboardConcurrencyPolicy'],message:'concurrency_policy_current_test_only'});
   if(value.storyboardAttemptExtension && (value.purpose!=='test'||!value.imageModelPolicy||!value.responseSchemaPolicy||!value.storyboardBindingPolicy||!value.locationSheetPolicy)) {

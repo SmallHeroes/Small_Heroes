@@ -202,6 +202,7 @@ export function prepareEngineResponse(a: EngineOrderAuthority, step: string, bod
   const queueTiming=authority.responsesQueuePolicy?responseQueueTiming(generationTimeoutMs(body.max_output_tokens)):undefined;
   const wire = { version: queueTiming?'engine-site-responses/v3':schemaPolicy ? 'engine-site-responses/v2' : 'engine-site-responses/v1',
     ...(queueTiming?{responseQueueTiming:queueTiming}:{}),
+    ...(authority.hostedResponsesWaitPolicy ? { hostedResponsesWaitPolicy: authority.hostedResponsesWaitPolicy } : {}),
     ...(schemaPolicy ? { responseSchemaPolicy: schemaPolicy } : {}), authoritySha256: authorityDigest(authority), step, body,
     endpoint: 'https://api.openai.com/v1/responses', maxRetries: 0 };
   const call = slotCall(authority, step, wire);

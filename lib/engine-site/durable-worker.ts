@@ -8,6 +8,7 @@ import { inspectEngineOrderMeter, readEngineCallResult, reserveEngineCall, settl
 import { loadEnginePrivateAsset, persistEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
 import { ENGINE_INFRA_MAX_FAILURES, ENGINE_INFRA_BACKOFF_MS, engineDeterministicFailure, engineErrorCode, engineOwnershipLost,openEngineInfrastructureCase } from './failure-policy';
+import { ENGINE_HOSTED_RESPONSES_WAIT_MS } from './current-engine-policy';
 
 export const ENGINE_CHUNK_BUDGET_MS = 270_000;
 export const ENGINE_LONG_BUDGET_MS = 25 * 60_000;
@@ -159,6 +160,10 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       const { step, wireSha256 } = plan.call;
       if (valueHash(plan.wire) !== wireSha256) engineSiteFail('engine_worker_wire_changed');
       if(plan.responseQueueTiming||authority.responsesQueuePolicy)engineSiteFail('engine_worker_queue_policy_local_only');
+      const wire = plan.wire as { endpoint?: string; version?: string; hostedResponsesWaitPolicy?: string } | null;
+      const hostedWait = authority.hostedResponsesWaitPolicy !== undefined && wire?.endpoint === 'https://api.openai.com/v1/responses';
+      if (hostedWait && (wire.version !== 'engine-site-responses/v2' || wire.hostedResponsesWaitPolicy !== authority.hostedResponsesWaitPolicy))
+        engineSiteFail('engine_worker_response_wait_policy_changed');
       const prior = checkpoint.calls[step];
       if (prior && prior.wireSha256 !== wireSha256) engineSiteFail('engine_worker_call_changed');
       const settlement = prior ? await readEngineCallResult(db, authority, step) : null;
@@ -186,23 +191,31 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         const requestAssetId = await privateJson({ authoritySha256: authorityDigest(authority), call: plan.call, wire: plan.wire });
         const grant = await reserveEngineCall(db, { authority, call: plan.call });
         if (!grant.dispatchGranted) engineSiteFail('engine_worker_dispatch_already_claimed');
+        const waitMs = hostedWait ? ENGINE_HOSTED_RESPONSES_WAIT_MS : (plan.completionDeadlineMs ?? plan.requiredMs) + MARGIN_MS;
         checkpoint.calls[step] = { wireSha256, requestAssetId, settled: false, polls: 0,
-          deadlineAt: now() + (plan.completionDeadlineMs ?? plan.requiredMs) + MARGIN_MS }; checkpoint.waiting = null;
+          deadlineAt: now() + waitMs }; checkpoint.waiting = null;
         await persist();
       } else {
         const request = await readJson(prior.requestAssetId);
         if (request.authoritySha256 !== authorityDigest(authority) || valueHash(request.wire) !== wireSha256 || valueHash(request.call) !== valueHash(plan.call))
           engineSiteFail('engine_worker_pending_request_changed');
       }
-      await fence(); plan.revalidate?.(); freshCalls += 1;
+      const checkResponseDeadline = () => {
+        if (hostedWait && now() >= checkpoint.calls[step].deadlineAt) engineSiteFail('engine_worker_pending_deadline');
+      };
+      const dispatchFence = hostedWait ? async () => { await fence(); checkResponseDeadline(); } : fence;
+      await dispatchFence(); plan.revalidate?.(); freshCalls += 1;
+      const timeoutMs = hostedWait
+        ? Math.min(remaining - MARGIN_MS, checkpoint.calls[step].deadlineAt - now())
+        : remaining - MARGIN_MS;
       let answer: Awaited<ReturnType<PreparedEngineCall['execute']>>;
-      try { answer = await plan.execute(prior?.pendingId, AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, remaining - MARGIN_MS))]), fence); }
-      catch { engineSiteFail('engine_worker_provider_outcome_unknown'); }
+      try { answer = await plan.execute(prior?.pendingId, AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, timeoutMs))]), dispatchFence); }
+      catch { checkResponseDeadline(); engineSiteFail('engine_worker_provider_outcome_unknown'); }
       if (answer.kind === 'pending') {
         await fence();
         if (!answer.id || (prior?.pendingId && prior.pendingId !== answer.id)) engineSiteFail('engine_worker_pending_id_changed');
         checkpoint.calls[step].pendingId = answer.id; checkpoint.calls[step].polls += 1;
-        await persist(); pause = 'pending'; throw yielded;
+        await persist(); checkResponseDeadline(); pause = 'pending'; throw yielded;
       }
       const completed = answer.result.usable !== false;
       const saved = { wireSha256, completed, result: answer.result };

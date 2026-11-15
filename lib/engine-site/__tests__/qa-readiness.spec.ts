@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GET } from '@/app/api/engine-site/v1/qa/readiness/route';
+import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
+import { configuredEngineSpendPolicy, engineOrderSteps } from '../platform-policy';
 import { syntheticEngineActivationEnv, syntheticEngineQaEnv } from './synthetic-order';
 
 const runtime = vi.hoisted(() => ({
@@ -21,8 +23,8 @@ function setQaEnvironment() {
     VERCEL_GIT_COMMIT_SHA: activation.ENGINE_SITE_SOURCE_REVISION,
     ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...JSON.parse(activation.ENGINE_SITE_SPEND_POLICY),
       maximumCalls: 121, maximumMicroUsd: 12_000_000,
-      engineProfile: { version: 'customer-current-engine/v11',
-        imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'low' } } }),
+      engineProfile: { version: ENGINE_CURRENT_CUSTOMER_V9, hostedResponsesWaitPolicy: ENGINE_HOSTED_RESPONSES_WAIT_POLICY,
+        imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'medium' } } }),
   })) vi.stubEnv(key, value);
 }
 
@@ -45,12 +47,26 @@ describe('isolated Wizard QA read-only readiness', () => {
       qaScope: true, payment: 'fake', maxOrders: 2, availableOrders: 1, qaParentExists: true, qaParentCanReview: true,
       workerDispatchConfigured: true, productionResourceLeak: false, flags: { checkout: true },
       database: { private: true, storagePolicy: true }, privateBucket: true,
-      spendPolicy: { valid: true, maximumUsd: 12, maximumCalls: 121, profileVersion: 'customer-current-engine/v11' },
+      spendPolicy: { valid: true, maximumUsd: 12, maximumCalls: 121, profileVersion: ENGINE_CURRENT_CUSTOMER_V9,
+        imageModel: { model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
+        hostedResponsesWaitPolicy: ENGINE_HOSTED_RESPONSES_WAIT_POLICY, hostedResponsesWaitSeconds: 3600 },
     });
+    const policy = configuredEngineSpendPolicy(), steps = engineOrderSteps(policy);
+    expect(steps).toHaveLength(109);
+    expect(steps.filter(step => /^page_/.test(step.id))).toHaveLength(72);
+    expect(steps.length).toBeLessThanOrEqual(policy.maximumCalls);
     expect(text).not.toContain('SYNTHETIC_');
     expect(text).not.toContain('synthetic_parent');
     vi.stubEnv('VERCEL_GIT_COMMIT_SHA', 'b'.repeat(40));
     expect(await (await GET()).json()).toMatchObject({ flags: { checkout: false }, spendPolicy: { valid: false } });
+  });
+
+  it('refuses the hosted QA wait policy outside the protected fake-payment scope', () => {
+    setQaEnvironment();
+    const env = { ...syntheticEngineActivationEnv(), ENGINE_SITE_SPEND_POLICY: process.env.ENGINE_SITE_SPEND_POLICY };
+    expect(() => configuredEngineSpendPolicy(env)).toThrow('engine_hosted_wait_qa_scope_required');
+    expect(() => configuredEngineSpendPolicy({ ...env, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'payme_sandbox' }))
+      .toThrow('engine_hosted_wait_qa_scope_required');
   });
 
   it('makes no database or bucket request when a staging deployment points to the wrong project', async () => {

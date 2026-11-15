@@ -10,7 +10,7 @@ import { NATIVE_BOOK_FRAMES, NATIVE_BOOK_PAGE_ATTEMPTS } from '@/lib/personal-wi
 import { digestSchema, identifierSchema, microUsdSchema, utcSchema, engineSiteFail, type EngineOrderAuthority } from './contract';
 import {LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD} from './local-trial-recovery-policy';
 import { engineQaRequired, engineQaScope } from './qa-order-policy';
-import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, CUSTOMER_STORYBOARD_REPAIR_STEPS, usesBoundPageRetry, usesTypedCustomerCorrections, type EngineCurrentVersion } from './current-engine-policy';
+import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, ENGINE_HOSTED_RESPONSES_WAIT_POLICY, CUSTOMER_STORYBOARD_REPAIR_STEPS, usesBoundPageRetry, usesTypedCustomerCorrections, type EngineCurrentVersion } from './current-engine-policy';
 import { engineImageModelPolicySchema } from './image-model-policy';
 import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
 import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAIR_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP } from './storyboard-binding-policy';
@@ -25,16 +25,21 @@ export const engineSpendPolicySchema = z.object({
   /** A distinct explicit spend activation, never implied by the checkout flag or a proposed cap. */
   paidProviderActivation: z.literal('owner_approved_live_personal_orders'),
   /** Optional: run new orders on the current engine bundle with this exact image model. Absent: historical recipe. */
-  engineProfile: z.object({ version: z.enum(ENGINE_CURRENT_VERSIONS), imageModelPolicy: engineImageModelPolicySchema }).strict().optional(),
+  engineProfile: z.object({
+    version: z.enum(ENGINE_CURRENT_VERSIONS), imageModelPolicy: engineImageModelPolicySchema,
+    hostedResponsesWaitPolicy: z.literal(ENGINE_HOSTED_RESPONSES_WAIT_POLICY).optional(),
+  }).strict().optional(),
 }).strict();
 export type EngineSpendPolicy = z.infer<typeof engineSpendPolicySchema>;
 /** Exact authority fields a policy's profile adds to every new order (the profile names its own bundle version). */
 export function engineProfileAuthority(policy: EngineSpendPolicy) {
   if (!policy.engineProfile) return {};
+  const { hostedResponsesWaitPolicy } = policy.engineProfile;
   return { currentEngine: policy.engineProfile.version, authorTransport: ENGINE_AUTHOR_BATCH,
     responseSchemaPolicy: ENGINE_RESPONSE_SCHEMA_POLICY, storyboardBindingPolicy: ENGINE_STORYBOARD_BINDING,
     locationSheetPolicy: LOCATION_SHEET_PROJECTION_V2, storyboardConcurrencyPolicy: ENGINE_SOURCE_CONCURRENCY_POLICY,
-    imageModelPolicy: { ...policy.engineProfile.imageModelPolicy } } as const;
+    imageModelPolicy: { ...policy.engineProfile.imageModelPolicy },
+    ...(hostedResponsesWaitPolicy ? { hostedResponsesWaitPolicy } : {}) } as const;
 }
 /** `currentEngine`: the bundle's slots (`true` is v1). The typed correction bundles replace the legacy prep_storyboard_0 pair. */
 export function engineRecipeSteps(options?:{initialStoryboardRecovery?:true;currentEngine?:true|EngineCurrentVersion}) {
@@ -82,10 +87,13 @@ export function engineRecipeSteps(options?:{initialStoryboardRecovery?:true;curr
 export const engineOrderSteps = (policy: EngineSpendPolicy) => engineRecipeSteps(policy.engineProfile ? { currentEngine: policy.engineProfile.version } : undefined);
 export const enginePolicyDigest = (policy: EngineSpendPolicy) => canonicalHash({ recipe: ENGINE_RECIPE_VERSION, policy, steps: engineOrderSteps(policy) });
 export function configuredEngineSpendPolicy(env: Readonly<Record<string, string | undefined>> = process.env) {
-  if (engineQaRequired(env) && !engineQaScope(env)) engineSiteFail('engine_qa_order_scope_required');
+  const qa = engineQaRequired(env) ? engineQaScope(env) : undefined;
+  if (qa === null) engineSiteFail('engine_qa_order_scope_required');
   if (env.ENGINE_SITE_WORKER_ENABLED !== 'true' || env.ENGINE_SITE_PROVIDERS_ENABLED !== 'true') engineSiteFail('engine_runtime_disabled');
   let raw: unknown; try { raw = JSON.parse(env.ENGINE_SITE_SPEND_POLICY ?? ''); } catch { engineSiteFail('engine_spend_policy_required'); }
   const policy = engineSpendPolicySchema.parse(raw);
+  if (policy.engineProfile?.hostedResponsesWaitPolicy && qa?.payment !== 'fake')
+    engineSiteFail('engine_hosted_wait_qa_scope_required');
   const deployed = env.VERCEL_GIT_COMMIT_SHA ?? env.ENGINE_SITE_SOURCE_REVISION;
   if (deployed !== policy.sourceRevision) engineSiteFail('engine_runtime_revision_mismatch');
   return policy;
@@ -95,7 +103,7 @@ export function assertEnginePolicyCurrent(authority: EngineOrderAuthority, env: 
   if (authority.policySha256 !== enginePolicyDigest(policy) || authority.sourceRevision !== policy.sourceRevision)
     engineSiteFail('engine_runtime_policy_changed');
   const profile = engineProfileAuthority(policy) as Record<string, unknown>;
-  for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy'] as const)
+  for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy', 'hostedResponsesWaitPolicy'] as const)
     if (canonicalHash(authority[key] ?? null) !== canonicalHash(profile[key] ?? null)) engineSiteFail('engine_runtime_policy_changed');
   digestSchema.parse(authority.policySha256);
 }

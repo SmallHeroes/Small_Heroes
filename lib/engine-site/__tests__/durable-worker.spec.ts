@@ -9,6 +9,8 @@ import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
 import { syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { readEnginePrivateBytes, loadEnginePrivateAsset } from '../private-assets';
+import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
+import { prepareEngineResponse } from '../provider-plans';
 const policy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sourceRevision: 'a'.repeat(40), maximumMicroUsd: 10_000_000,
   maximumCalls: 200, approvalReference: 'SYNTHETIC_TEST_ONLY', approvedBy: 'synthetic_test', approvedAt: '2026-11-04T00:00:00.000Z',
   paidProviderActivation: 'owner_approved_live_personal_orders' };
@@ -29,6 +31,116 @@ async function setup(approvedPolicy = policy) {
     runEngineDurableInvocation(s.db, 'synthetic_order', { storage, executor: 'chunk', recipe, assertAdmission: async () => {}, ...extra });
   return { ...s, storage, checkpoint, execute, plan, invoke };
 }
+
+const hostedPolicy: EngineSpendPolicy = {
+  ...policy, maximumMicroUsd: 12_000_000, maximumCalls: 121,
+  engineProfile: { version: ENGINE_CURRENT_CUSTOMER_V9, hostedResponsesWaitPolicy: ENGINE_HOSTED_RESPONSES_WAIT_POLICY,
+    imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'medium' } },
+};
+const responsesUrl = 'https://api.openai.com/v1/responses';
+const responseId = 'resp_synthetic_hosted_wait';
+
+async function setupResponseWait(approvedPolicy = hostedPolicy) {
+  const s = await setup(approvedPolicy);
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const ports = { fetch, openAIKey: () => 'SYNTHETIC_ONLY', anthropicKey: () => 'SYNTHETIC_ONLY' };
+  const plan = () => prepareEngineResponse(s.checkpoint.authority, 'page_0_0_qa', {
+    model: 'gpt-6.1-sol', service_tier: 'default', reasoning: { effort: 'medium' },
+    instructions: 'Synthetic QA only', input: 'Synthetic data', max_output_tokens: 1000,
+    text: { format: { type: 'json_schema', name: 'synthetic', strict: true, schema: {
+      type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false,
+    } } },
+  }, value => value, ports);
+  const pending = (status = 'queued') => new Response(JSON.stringify({ id: responseId, status }));
+  const checkpoint = async () => parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
+  const meter = () => inspectEngineOrderMeter(s.db, s.checkpoint.authority);
+  return { ...s, fetch, plan, pending, checkpoint, meter };
+}
+
+describe('hosted QA Responses wait', () => {
+  it('collects one reserved background response after the old deadline across fresh worker invocations', async () => {
+    const s = await setupResponseWait(), start = Date.now();
+    let time = start;
+    s.fetch.mockImplementationOnce(async () => s.pending())
+      .mockImplementationOnce(async () => s.pending())
+      .mockImplementationOnce(async () => s.pending('in_progress'))
+      .mockImplementationOnce(async () => Response.json({
+        id: responseId, status: 'completed', model: 'gpt-6.1-sol', service_tier: 'default',
+        usage: { input_tokens: 100, output_tokens: 100 }, output_text: '{"answer":"synthetic"}',
+      }));
+    const plan = s.plan(), slot = plan.call.step;
+    const run = () => s.invoke(async r => { await r.save('checked', (await r.call(s.plan())).output); }, { now: () => time });
+    expect(plan.completionDeadlineMs! + 45_000).toBeLessThan(5 * 60_000);
+    expect(await run()).toMatchObject({ kind: 'pending' });
+    expect((await s.checkpoint()).calls[slot]).toMatchObject({
+      deadlineAt: start + 3_600_000, pendingId: responseId, wireSha256: plan.call.wireSha256, polls: 1,
+    });
+    time += 5 * 60_000;
+    expect(await run()).toMatchObject({ kind: 'pending' });
+    time += 15 * 60_000;
+    expect(await run()).toMatchObject({ kind: 'pending' });
+    expect((await s.checkpoint()).calls[slot]).toMatchObject({
+      deadlineAt: start + 3_600_000, pendingId: responseId, wireSha256: plan.call.wireSha256, polls: 3,
+    });
+    expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 1, accountedMicroUsd: plan.call.maximumMicroUsd });
+    time += 5 * 60_000;
+    expect(await run()).toMatchObject({ kind: 'progress' });
+    expect(await run()).toMatchObject({ kind: 'progress' });
+    expect(s.fetch.mock.calls.map(([url, options]) => [String(url), options?.method])).toEqual([
+      [responsesUrl, 'POST'], ...Array.from({ length: 3 }, () => [responsesUrl + '/' + responseId, 'GET']),
+    ]);
+    expect(JSON.parse(String(s.fetch.mock.calls[0][1]?.body))).toMatchObject({ background: true, store: false });
+    expect(JSON.parse(String(s.fetch.mock.calls[0][1]?.body))).not.toHaveProperty('hostedResponsesWaitPolicy');
+    expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 0, knownEstimateMicroUsd: 1200 });
+  });
+
+  it('stops exactly at the original one-hour boundary and leaves the full paid reserve counted', async () => {
+    const s = await setupResponseWait(), start = Date.now();
+    let time = start;
+    s.fetch.mockImplementation(async () => s.pending());
+    const plan = s.plan();
+    const run = () => s.invoke(async r => { await r.call(s.plan()); }, { now: () => time });
+    expect(await run()).toMatchObject({ kind: 'pending' });
+    time += 3_599_000;
+    expect(await run()).toMatchObject({ kind: 'pending' });
+    time += 1000;
+    expect(await run()).toMatchObject({ kind: 'held', code: 'engine_worker_pending_deadline' });
+    expect(await run()).toMatchObject({ kind: 'busy' });
+    expect(s.fetch.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET']);
+    expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 1, blocked: true,
+      accountedMicroUsd: plan.call.maximumMicroUsd, knownEstimateMicroUsd: 0 });
+    const checkpoint = await s.checkpoint();
+    expect(checkpoint.phase).toBe('operator');
+    expect(checkpoint.calls[plan.call.step]).toMatchObject({ deadlineAt: start + 3_600_000, pendingId: responseId, settled: false });
+  });
+
+  it('retains the earlier Responses timer for a v9 authority without the opt-in', async () => {
+    const { hostedResponsesWaitPolicy: _wait, ...engineProfile } = hostedPolicy.engineProfile!;
+    const s = await setupResponseWait({ ...hostedPolicy, engineProfile }), start = Date.now();
+    let time = start;
+    s.fetch.mockImplementation(async () => s.pending());
+    const plan = s.plan();
+    const run = () => s.invoke(async r => { await r.call(s.plan()); }, { now: () => time });
+    expect(await run()).toMatchObject({ kind: 'pending' });
+    const deadlineAt = start + plan.completionDeadlineMs! + 45_000;
+    expect((await s.checkpoint()).calls[plan.call.step].deadlineAt).toBe(deadlineAt);
+    expect(plan.wire).not.toHaveProperty('hostedResponsesWaitPolicy');
+    time = deadlineAt;
+    expect(await run()).toMatchObject({ kind: 'held', code: 'engine_worker_pending_deadline' });
+    expect(s.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the deadline for another provider on the selected QA profile', async () => {
+    const s = await setup(hostedPolicy), start = Date.now();
+    const wire = { endpoint: 'https://api.anthropic.com/v1/messages/batches', version: 'engine-site-anthropic-batch/v1' };
+    const base = s.plan('story_author');
+    const plan = { ...base, wire, call: { ...base.call, wireSha256: canonicalHash(wire) },
+      completionDeadlineMs: 600_000, execute: async () => ({ kind: 'pending' as const, id: 'msgbatch_synthetic', raw: {} }) };
+    expect(await s.invoke(async r => { await r.call(plan); }, { now: () => start })).toMatchObject({ kind: 'pending' });
+    const state = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
+    expect(state.calls.story_author.deadlineAt).toBe(start + 645_000);
+  });
+});
 
 describe('same GenerationJob + actual meter/SQL fences, synthetic providers only', () => {
   it('refuses an invalid QA database binding before reading the database', async () => {

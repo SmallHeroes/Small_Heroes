@@ -4,6 +4,7 @@ import { ENGINE_QA_SESSION_ID, ENGINE_QA_SESSION_PREFIX, engineQaRequired, engin
 import { engineSiteCheckoutEnabled } from '@/lib/engine-site/offer';
 import { engineOrderIntakeEnabled } from '@/lib/engine-site/personal-orders';
 import { configuredEngineSpendPolicy, engineProfileAuthority } from '@/lib/engine-site/platform-policy';
+import { ENGINE_HOSTED_RESPONSES_WAIT_MS } from '@/lib/engine-site/current-engine-policy';
 import { assertEnginePrivateDatabase, assertEnginePrivateStoragePolicy } from '@/lib/engine-site/private-assets';
 import { engineFulfillmentEnabled } from '@/lib/engine-site/lifecycle-config';
 import { engineOperatorIds } from '@/lib/engine-site/reader';
@@ -44,7 +45,11 @@ export async function GET() {
     flags: { checkout: engineSiteCheckoutEnabled(), intake: engineOrderIntakeEnabled(), fulfillment: engineFulfillmentEnabled() },
     spendPolicy: policy ? { valid: true, revisionMatches: true, maximumUsd: policy.maximumMicroUsd / 1e6, maximumCalls: policy.maximumCalls,
       currentEngine: 'currentEngine' in profile, profileVersion: policy.engineProfile?.version ?? null,
-      imageModel: policy.engineProfile?.imageModelPolicy ?? null } : { valid: false },
+      imageModel: policy.engineProfile?.imageModelPolicy ?? null,
+      ...(policy.engineProfile?.hostedResponsesWaitPolicy ? {
+        hostedResponsesWaitPolicy: policy.engineProfile.hostedResponsesWaitPolicy,
+        hostedResponsesWaitSeconds: ENGINE_HOSTED_RESPONSES_WAIT_MS / 1000,
+      } : {}) } : { valid: false },
     database: { private: databasePrivate, storagePolicy: qa !== null && await ok(() => assertEnginePrivateStoragePolicy(prisma)) },
     // The service-role client can see the private bucket (proves the storage credential belongs to this project).
     privateBucket: qa !== null && await ok(async () => {

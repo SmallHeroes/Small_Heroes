@@ -38,6 +38,9 @@ export const ENGINE_CURRENT_CUSTOMER_V11 = 'customer-current-engine/v11' as cons
 export const ENGINE_CURRENT_VERSIONS = [ENGINE_CURRENT_CUSTOMER, ENGINE_CURRENT_CUSTOMER_V2, ENGINE_CURRENT_CUSTOMER_V3, ENGINE_CURRENT_CUSTOMER_V4, ENGINE_CURRENT_CUSTOMER_V5, ENGINE_CURRENT_CUSTOMER_V6, ENGINE_CURRENT_CUSTOMER_V7, ENGINE_CURRENT_CUSTOMER_V8, ENGINE_CURRENT_CUSTOMER_V9, ENGINE_CURRENT_CUSTOMER_V10, ENGINE_CURRENT_CUSTOMER_V11] as const;
 export type EngineCurrentVersion = (typeof ENGINE_CURRENT_VERSIONS)[number];
 export const ENGINE_AUTHOR_BATCH = 'anthropic-message-batch/v1' as const;
+/** Hosted QA Responses calls share one deadline across every worker invocation. */
+export const ENGINE_HOSTED_RESPONSES_WAIT_POLICY = 'hosted-responses-wait/v1' as const;
+export const ENGINE_HOSTED_RESPONSES_WAIT_MS = 60 * 60_000;
 /** The base storyboard ceiling: the first plan plus two focused repairs. No owner extension is implied. */
 export const CUSTOMER_STORYBOARD_REPAIR_STEPS = Object.freeze(['initial_storyboard_repair_1', 'initial_storyboard_repair_2'] as const);
 

@@ -58,6 +58,12 @@ describe('QA Wizard order status', () => {
     });
   });
 
+  it('reports a terminal frame failure without a Reader or operator release link', async () => {
+    const status = setup({ status: 'failed', deliveryHoldReason: 'engine_site_hold:failed' });
+    saved.book.mockRejectedValue(Error('no_materialized_book'));
+    expect(await (await status([parentId])).json()).toEqual({ id: orderId, status: 'failed', readerUrl: null, pdfUrl: null });
+  });
+
   it.each([{ paymentProvider: 'payme' }, { paymentId: 'qa_fake:different_order' }, { deliveryHoldReason: 'unrelated_hold' }])(
     'does not disclose a review link for a different payment or hold (%o)', async patch => {
       const status = setup(patch);
