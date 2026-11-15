@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-15 — One hosted locations sheet correction and a visible QA hold
+
+- The protected queued QA profile can explicitly select `hosted-locations-repair/v1`. A settled first locations verdict that is supported or detail-only is used directly. A fully bound, material and correctable defect can use one LOW edit and one review of the new image. Source requirements drive the edit. Both candidates, raw reviews and the accepted sibling binding remain in the evidence chain. A repeat of the rejected image or a failed corrected review stops before any frame.
+- Preflight requires room for two calls and 1,400,000 microUSD before the edit. The existing order authority, per-call reserves, provider leases and final admission own the recovery. The v9 policy now declares 111 slots out of 121 under the existing 12,000,000 microUSD cap. The opt-in schema is scoped to protected simulated-payment queue deployments.
+- The authenticated QA owner-operator can see the location stage, disposition reason and affected requirements after a material halt. The order remains a failed order without a Reader or PDF link. Legacy profiles retain their original scope.
+- Provider-denied validation passed 155 tests in 13 specs, followed by 21 focused tests on the final source and both TypeScript gates. Independent review of the L1/L2 source and bounded Preview verification are the prerequisites for opening the single owner-run QA slot. [Decision and evidence](<C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/qa-hosted-locations-repair-20261115/DECISION.md>)
+
 ## 2026-11-15 — Durable worker wake-up for the protected Wizard QA Preview
 
 - The first owner QA order stopped at the locations reference sheet before any frame or materialization. The hosted request chain also hit Vercel HTTP 508. Browser polling was able to wake the worker after idle intervals.

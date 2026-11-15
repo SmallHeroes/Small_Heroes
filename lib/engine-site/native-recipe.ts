@@ -3,6 +3,8 @@ import { readFileSync } from 'fs';
 import { createHash } from 'crypto';
 import sharp from 'sharp';
 import { z } from 'zod';
+import { holdHostedLocations, repairHostedLocations } from './hosted-locations-repair';
+import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW } from './hosted-locations-policy';
 import { zodTextFormat } from 'openai/helpers/zod';
 import type { GenerateGPTImageInput, BookDesignReferenceRole } from '@/lib/generate-image';
 import { canonicalJson } from '@/lib/personal-wizard/request-acceptance';
@@ -357,6 +359,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     if (runtime.checkpoint.phase === 'native') {
       const designs = auditionSheetDesigns(book, texts), sheets = {} as Record<'entities' | 'locations', SavedSheet>;
       const spatial = spatialPolicy ? locationSpatialDirection(book, designs.locations, correctedSpatial) : null;
+      const views = spatial?.placements.map(row => `${row.entityId} ${row.relation.replace(/_/g, ' ')} ${row.targetId}`) ?? [];
+      const spatialCues = (views.length ? '\nSOURCE-BOUND PLACEMENT\n' + views.join('\n') : '') +
+        (spatial?.routes.length ? '\nPRIORITY SPATIAL CUES\n' + spatial.routes.map(route => blockedRouteDrawing(route)).join('\n') : '');
       for (const role of ['entities', 'locations'] as const) {
         const context = auditionSheetContext(role, designs[role]);
         const cap=locationCap, prior=cap?.[role]??currentRepair?.[role];
@@ -374,6 +379,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
           }
         }
         const repair=(cap||currentRepair)&&role==='locations'?prior:undefined;
+        const hostedRepair = role === 'locations' && authority.hostedLocationsRepairPolicy === ENGINE_HOSTED_LOCATIONS_REPAIR;
+        if (hostedRepair && (repair || !spatial || !sheets.entities))
+          engineSiteFail('engine_hosted_locations_repair_scope');
         const spatialRedraw=args.currentLocationsRepair?.boundary==='locations-spatial-direction'&&role==='locations';
         const spatialCorrection=correctedSpatial&&!!args.currentLocationsRepair&&role==='locations';
         const nextAttempt=repair?(args.currentLocationsRepair ? localCurrentLocationAttempt(localCurrentTransition(args.currentLocationsRepair.boundary).index) :
@@ -394,9 +402,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         const roles: BookDesignReferenceRole[] = reuseTarget ? ['rejected_edit_target', 'child_design_authority', 'companion_design_authority']
           : ['child_design_authority', 'companion_design_authority'];
         if (spatial && role === 'locations') {
-          const views = spatial.placements.map(row => `${row.entityId} ${row.relation.replace(/_/g, ' ')} ${row.targetId}`);
-          if (views.length) direction += '\nSOURCE-BOUND PLACEMENT\n' + views.join('\n');
-          if (spatial.routes.length) direction += '\nPRIORITY SPATIAL CUES\n' + spatial.routes.map(route => blockedRouteDrawing(route)).join('\n');
+          direction += spatialCues;
           if(spatialCorrection)direction += '\n' + pictureBookLocationCorrection(designs.locations, designs.entities, repairRequirements!, spatial.placements);
           const guide = spatialCorrection ? null : await locationSpatialGuide(spatial.routes);
           checkRepair();
@@ -410,16 +416,41 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         checkRepair();
         if(repair&&(candidate.imageSha===repair.attempt.candidate!.imageSha||
           (spatialRedraw||spatialCorrection)&&currentRepair!.previousLocations.some(a=>a.candidate?.imageSha===candidate.imageSha)))engineSiteFail('engine_locations_repair_unchanged');
-        const raw = await judged(`${step}_qa`, candidate, context.context, context.contextSha, [child, companion], null, 'sheet');
-        checkRepair();
-        const assessed = assessAuditionReview(raw, candidate.imageSha, context.contextSha, context.requirementIds);
-        const attempt: AuditionAttempt = { attempt: nextAttempt, candidate, review: assessed.review, assessment: assessed.assessment, status: 'unavailable' };
-        attempt.status = attemptStatus('sheet', attempt); const chosen = selectAuditionAttempt('sheet', [attempt]);
-        args.observeReferenceSheet?.(structuredClone({...context,role,attempt,candidateB64:bytesOf(candidate).toString('base64')}));
-        if (!chosen || attempt.status !== 'qa_supported') engineSiteFail('engine_reference_sheet_held');
+        const reviewSheet = async (name: string, image: AuditionImage, index: number): Promise<AuditionAttempt> => {
+          const raw = await judged(name, image, context.context, context.contextSha, [child, companion], null, 'sheet');
+          checkRepair();
+          let assessed: ReturnType<typeof assessAuditionReview>;
+          try {
+            assessed = assessAuditionReview(raw, image.imageSha, context.contextSha, context.requirementIds);
+          } catch (error) {
+            if (hostedRepair) holdHostedLocations(runtime, index === 1 ? 1 : 0, 'invalid_review');
+            throw error;
+          }
+          const attempt: AuditionAttempt = { attempt: index, candidate: image, ...assessed, status: 'unavailable' };
+          attempt.status = attemptStatus('sheet', attempt);
+          args.observeReferenceSheet?.(structuredClone({ ...context, role, attempt, candidateB64: bytesOf(image).toString('base64') }));
+          return attempt;
+        };
+        const first = await reviewSheet(`${step}_qa`, candidate, nextAttempt);
+        const attempts = [first];
+        if (hostedRepair && first.status !== 'qa_supported') {
+          attempts.push(await repairHostedLocations({
+            db: args.db, runtime, first, contextSha: context.contextSha,
+            sourceDigest: book.sourceDigest, storyboardDigest: book.storyboardDigest,
+            child, companion, acceptedEntities: sheets.entities.chosen.candidate,
+            edit: requirements => render(HOSTED_LOCATIONS_EDIT,
+              pictureBookLocationPrompt(designs.locations, designs.entities, requirements) + spatialCues + '\n' +
+                pictureBookLocationCorrection(designs.locations, designs.entities, requirements, spatial!.placements),
+              [candidate, child, companion], 'book_design',
+              ['rejected_edit_target', 'child_design_authority', 'companion_design_authority']),
+            review: edited => reviewSheet(HOSTED_LOCATIONS_REVIEW, edited, 1),
+          }));
+        }
+        const chosen = selectAuditionAttempt('sheet', attempts);
+        if (!chosen || chosen.status !== 'qa_supported') engineSiteFail('engine_reference_sheet_held');
         const previous = repair ? (currentRepair ? [...currentRepair.previousLocations, repair.attempt]
           : args.locationsV2RepairPreparation?.previousLocationAttempts ?? [repair.attempt]) : [];
-        sheets[role] = { ...context, chosen, attempts: [...structuredClone(previous),attempt], status: attempt.status };
+        sheets[role] = { ...context, chosen, attempts: [...structuredClone(previous), ...attempts], status: chosen.status };
       }
       const spentReviewReasks=args.currentLocationsRepair?localSpentReviewReasks(args.currentLocationsRepair):undefined;
       const replayAttempts=args.currentLocationsRepair?localReplayAttempts(args.currentLocationsRepair):undefined;

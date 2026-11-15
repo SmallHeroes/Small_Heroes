@@ -3,6 +3,7 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { lockEngineOrder } from './order-meter';
 import { lockOrderForExceptionCase,openExceptionCase } from '@/lib/generation-chunked/exception-case';
 import { recordEngineOperatorNotice } from './operator-notices';
+import { HOSTED_LOCATIONS_HELD } from './hosted-locations-policy';
 
 export const ENGINE_INFRA_SCOPE = 'engine_site_infrastructure';
 /** Caller already owns the Order fence. This is a manual case, never an automatic refund/redrive. */
@@ -36,7 +37,7 @@ export function engineDeterministicFailure(error: unknown) {
       'engine_worker_input_changed', 'engine_worker_call_changed',
       'engine_worker_wire_changed', 'engine_worker_output_changed', 'engine_worker_result_changed',
       'engine_worker_saved_result_invalid', 'engine_worker_provider_result_unusable', 'engine_worker_saved_result_unusable',
-      'engine_native_book_held', 'engine_child_style_held', 'engine_reference_sheet_held',
+      'engine_native_book_held', 'engine_child_style_held', 'engine_reference_sheet_held', HOSTED_LOCATIONS_HELD,
       'engine_operator_rejected', 'engine_automatic_acceptance_held','engine_narration_media_invalid'].includes(code);
 }
 export const engineRecoveryKey = (orderId: string, domain: string) => `engine-site-recovery/v1/${orderId}/${domain}`;

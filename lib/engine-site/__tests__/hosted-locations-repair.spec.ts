@@ -1,0 +1,243 @@
+import type { PrismaClient } from '@prisma/client';
+import sharp from 'sharp';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { canonicalHash } from '@/lib/canonical-json';
+import { QUALITY_CATEGORIES } from '@/lib/local-preview-quality';
+import type { SavedSheet } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import { createEngineNativeRecipe } from '../native-recipe';
+import type { EngineCheckpoint, EngineProviderResult, EngineRuntime, PreparedEngineCall } from '../durable-worker';
+import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
+import { configuredEngineSpendPolicy, ENGINE_QA_QUEUE_DISPATCH, engineOrderSteps, engineSpendPolicySchema } from '../platform-policy';
+import { engineOrderAuthoritySchema } from '../contract';
+import { engineCustomerAuthority } from '../personal-jobs';
+import { ENGINE_SITE_LAUNCH_OFFER } from '../offer-definition';
+import { assetBytesSha256 } from '../private-assets';
+import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_HELD, HOSTED_LOCATIONS_REPAIR_PARENT,
+  HOSTED_LOCATIONS_REVIEW, HOSTED_LOCATIONS_REPAIR_STEPS } from '../hosted-locations-policy';
+import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
+import { hash } from './fixtures';
+
+const stages = vi.hoisted(() => ({
+  meter: vi.fn(), pages: vi.fn(),
+  plan: {
+    actorAppearance: { child: { clothing: ['synthetic coat'] } },
+    recurringProps: [{ id: 'bell', design: 'A round brass bell.' }],
+    locations: [{ id: 'yard', design: 'A bridge next to a recessed path.' }],
+    continuity: {
+      entities: [
+        { id: 'bell', kind: 'prop', invariants: [{ attribute: 'material', value: 'brass' }] },
+        { id: 'bridge', kind: 'landmark', invariants: [{ attribute: 'material', value: 'wood' }] },
+      ],
+      pages: [],
+    },
+  },
+}));
+// The story/child is already admitted at this stage. Keep actual sheet design, prompt, provider-plan,
+// raw review and attempt selection code in the fixture. Observe the handoff to the real frame producer.
+vi.mock('@/lib/personal-wizard/storyboard', async load => ({
+  ...await load<typeof import('@/lib/personal-wizard/storyboard')>(),
+  prepareCurrentPersonalStoryboard: () => ({ companionDescription: 'synthetic' }),
+  compilePersonalStoryboard: () => ({ plan: stages.plan, sequence: { mutableAttributes: [], pages: [] },
+    sourceDigest: 'a'.repeat(64), storyboardDigest: 'b'.repeat(64) }),
+  storyboardReviewDisposition: () => ({ disposition: 'review_supported' }),
+}));
+vi.mock('@/lib/personal-wizard/existing-child-appearance', async load => ({
+  ...await load<typeof import('@/lib/personal-wizard/existing-child-appearance')>(),
+  admitExistingChildAppearance: () => ({ originalSourceDigest: 'a'.repeat(64), originalStoryboardDigest: 'b'.repeat(64),
+    child: { clothing: ['synthetic coat'] } }),
+}));
+vi.mock('../storyboard-binding', async load => ({
+  ...await load<typeof import('../storyboard-binding')>(),
+  admitEngineBindingParent: (_r: unknown, _snapshot: unknown, _source: unknown, origin: { draft: unknown }) =>
+    ({ draftSha256: canonicalHash(origin.draft) }),
+  engineBindingOrigin: () => ({ synthetic: true }),
+  assertEngineBoundWorld: () => {},
+}));
+vi.mock('@/lib/personal-wizard/location-spatial-direction', async load => ({
+  ...await load<typeof import('@/lib/personal-wizard/location-spatial-direction')>(),
+  locationSpatialDirection: () => ({ routes: [], placements: [{ entityId: 'bridge', targetId: 'yard', relation: 'at' }] }),
+}));
+vi.mock('@/lib/personal-wizard/native-page-proof-frames', () => ({ runNativeBookFrames: stages.pages }));
+vi.mock('../order-meter', async load => ({
+  ...await load<typeof import('../order-meter')>(), inspectEngineOrderMeter: stages.meter,
+}));
+
+type ReviewCase = 'pass' | 'detail' | 'material' | 'uncertain' | 'unbound' | 'safety' | 'wrong_candidate';
+const denied = () => { throw Error('provider_or_database_forbidden'); };
+const handoffBoundary = Error('synthetic_pages_boundary');
+const invocationBoundary = Error('synthetic_invocation_boundary');
+const opts = { imageQuality: 'low' as const, optionsSha256: hash('c'), offerSha256: canonicalHash(ENGINE_SITE_LAUNCH_OFFER) };
+const activate = syntheticEngineActivationEnv();
+const oldPolicy = engineSpendPolicySchema.parse({
+  ...JSON.parse(activate.ENGINE_SITE_SPEND_POLICY), maximumMicroUsd: 12_000_000, maximumCalls: 121, qaWorkerDispatch: ENGINE_QA_QUEUE_DISPATCH,
+  engineProfile: { version: ENGINE_CURRENT_CUSTOMER_V9, hostedResponsesWaitPolicy: ENGINE_HOSTED_RESPONSES_WAIT_POLICY,
+    imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'medium' } },
+});
+const newPolicy = engineSpendPolicySchema.parse({ ...oldPolicy, engineProfile: {
+  ...oldPolicy.engineProfile, hostedLocationsRepairPolicy: ENGINE_HOSTED_LOCATIONS_REPAIR,
+} });
+
+async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
+  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean } = {}) {
+  const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), options.legacy ? oldPolicy : newPolicy);
+  const [entities, locations, correction, child, companion] = await Promise.all(['green', 'red', 'yellow', 'blue', 'purple'].map(background =>
+    sharp({ create: { width: 1024, height: 1024, channels: 3, background } }).png().toBuffer()));
+  const image = (bytes: Buffer, step: string) => ({ imageName: step + '.png', imageSha: assetBytesSha256(bytes) });
+  const prepared = { child: image(child, 'reference_child'), childB64: child.toString('base64'),
+    companion: image(companion, 'reference_companion'), companionB64: companion.toString('base64'),
+    source: { manuscript: { pages: [{ text: 'synthetic page' }] } }, sourceDigest: hash(), storyboardDigest: hash('b'),
+    draft: {}, initialDraft: {}, bindingParent: { synthetic: true } };
+  const snapshot = { ownerId: 'synthetic_parent', ...syntheticEngineOrderInput('dad_v2'), options: {} as never };
+  const checkpoint: EngineCheckpoint = { authority, version: 'engine-site-job/v1', ownerId: snapshot.ownerId,
+    snapshotSha256: hash('d'), draftId: snapshot.request.draftId, phase: 'native', calls: {}, outputs: {}, waiting: null };
+  const receipts = new Map<string, EngineProviderResult>(), records = new Map<string, unknown>();
+  const fresh: PreparedEngineCall[] = [];
+  let interrupt = options.interruptBeforeRepairReview === true;
+  stages.meter.mockResolvedValue({ blocked: false, logicalCalls: 16, accountedMicroUsd: 2_000_000 });
+  stages.pages.mockRejectedValue(handoffBoundary);
+  const runtime: EngineRuntime = {
+    checkpoint, check() {}, signal: new AbortController().signal,
+    load: async name => name === 'prepared_source' ? prepared : null, result: denied, advance: async () => denied(),
+    save: async (name, value) => {
+      if (records.has(name)) expect(records.get(name)).toEqual(value);
+      else records.set(name, structuredClone(value));
+    },
+    async call(plan) {
+      plan.revalidate?.();
+      const { step, wireSha256 } = plan.call;
+      const prior = receipts.get(step);
+      if (prior) { expect(checkpoint.calls[step].wireSha256).toBe(wireSha256); return prior; }
+      if (interrupt && step === HOSTED_LOCATIONS_REVIEW) { interrupt = false; throw invocationBoundary; }
+      fresh.push(plan);
+      let output: unknown;
+      if (step.endsWith('_qa')) {
+        const wire = plan.wire as { body: { input: Array<{ content: Array<{ text: string }> }> } };
+        const { contextSha, candidateSha } = JSON.parse(wire.body.input[0].content[0].text);
+        const verdict = step === 'sheet_entities_0_qa' ? 'pass' : step === HOSTED_LOCATIONS_REVIEW ? second : first;
+        output = {
+          candidateSha: verdict === 'wrong_candidate' ? hash('e') : candidateSha, contextSha,
+          checks: QUALITY_CATEGORIES.map(category => {
+            const applies = verdict !== 'pass' && verdict !== 'wrong_candidate' && category === (verdict === 'safety' ? 'safety' : 'environment');
+            return { category, observation: 'synthetic observation', correction: applies ? 'UNTRUSTED_DIRECTION_SENTINEL' : '',
+              verdict: applies ? verdict === 'uncertain' ? 'uncertain' : 'defect' : 'pass',
+              issues: applies ? [{ impact: verdict === 'detail' ? 'detail' : verdict === 'safety' ? 'safety' : 'continuity',
+                requirement: verdict === 'unbound' ? 'design:different_yard' : verdict === 'safety' ? 'safety' : 'design:yard',
+                note: 'UNTRUSTED_NOTE_SENTINEL' }] : [] };
+          }),
+        };
+      } else {
+        const bytes = step === 'sheet_entities_0' ? entities :
+          step === 'sheet_locations_0' || options.unchanged ? locations : correction;
+        output = { b64: bytes.toString('base64'), ...image(bytes, step) };
+      }
+      const result = { output, raw: output, estimatedMicroUsd: 100, usable: true };
+      receipts.set(step, result);
+      checkpoint.calls[step] = { wireSha256, requestAssetId: '00000000-0000-4000-8000-000000000000', deadlineAt: 1,
+        polls: 0, settled: true };
+      return result;
+    },
+  };
+  const recipe = createEngineNativeRecipe({ snapshot, db: {} as PrismaClient, storage: { put: denied, read: denied, sign: denied },
+    ports: { fetch: denied, openAIKey: denied, anthropicKey: denied, image: denied } });
+  return { run: () => recipe(runtime), checkpoint, fresh, records, image, entities, locations, correction, child, companion };
+}
+const initial = ['sheet_entities_0', 'sheet_entities_0_qa', 'sheet_locations_0', 'sheet_locations_0_qa'];
+const steps = (plans: PreparedEngineCall[]) => plans.map(plan => plan.call.step);
+const lastLocations = () => stages.pages.mock.calls.slice(-1)[0]?.[0].reuseSheets.locations as SavedSheet;
+
+afterEach(() => { vi.clearAllMocks(); });
+
+describe('hosted sheet correction in the actual native recipe', () => {
+  it.each(['pass', 'detail'] as const)('uses the first sheet after %s without an edit', async result => {
+    const f = await fixture(result);
+    await expect(f.run()).rejects.toBe(handoffBoundary);
+    expect(steps(f.fresh)).toEqual(initial);
+    expect(lastLocations().chosen.attempt).toBe(0);
+    expect(f.records.size).toBe(0);
+    expect(stages.meter).not.toHaveBeenCalled();
+  });
+
+  it('edits once with source requirements and ordered references, reviews the exact new image, and passes both attempts on', async () => {
+    const f = await fixture('material');
+    await expect(f.run()).rejects.toBe(handoffBoundary);
+    expect(steps(f.fresh)).toEqual([...initial, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW]);
+    const edit = f.fresh[4].wire as { mode: string; references: string[]; body: { prompt: string; quality: string; size: string } };
+    expect(edit.mode).toBe('images.edit');
+    expect(edit.references).toEqual([f.locations, f.child, f.companion].map(assetBytesSha256));
+    expect(edit.body).toMatchObject({ quality: 'low', size: '1024x1024' });
+    expect(edit.body.prompt).toContain('design:yard');
+    expect(edit.body.prompt).toContain('A bridge next to a recessed path.');
+    expect(edit.body.prompt).not.toContain('UNTRUSTED_');
+    expect(lastLocations().attempts.map(a => a.status)).toEqual(['held', 'qa_supported']);
+    expect(lastLocations().chosen.candidate.imageSha).toBe(assetBytesSha256(f.correction));
+    expect(lastLocations().chosen.review).toMatchObject({ candidateSha: assetBytesSha256(f.correction), contextSha: lastLocations().contextSha });
+    expect(f.records.get(HOSTED_LOCATIONS_REPAIR_PARENT)).toMatchObject({
+      rejectedSha: assetBytesSha256(f.locations), acceptedEntitiesSha: assetBytesSha256(f.entities),
+      childSha: assetBytesSha256(f.child), requirements: ['design:yard'], contextSha: lastLocations().contextSha,
+    });
+  });
+
+  it.each([['uncertain', 'uncertain'], ['unbound', 'invalid_review'], ['wrong_candidate', 'invalid_review'], ['safety', 'safety']] as const)(
+    'holds for %s without dispatching a repair', async (review, reason) => {
+      const f = await fixture(review);
+      await expect(f.run()).rejects.toThrow(HOSTED_LOCATIONS_HELD);
+      expect(steps(f.fresh)).toEqual(initial);
+      expect(stages.pages).not.toHaveBeenCalled();
+      expect(f.checkpoint.locationsSheetHold).toMatchObject({ attempt: 0, reason });
+    });
+
+  it.each([{ logicalCalls: 120, accountedMicroUsd: 2_000_000 }, { logicalCalls: 16, accountedMicroUsd: 10_600_001 }])(
+    'requires enough capacity for both calls before editing (%o)', async meter => {
+      const f = await fixture('material');
+      stages.meter.mockResolvedValue({ ...meter, blocked: false });
+      await expect(f.run()).rejects.toThrow(HOSTED_LOCATIONS_HELD);
+      expect(steps(f.fresh)).toEqual(initial);
+      expect(f.checkpoint.locationsSheetHold?.reason).toBe('budget');
+    });
+
+  it('holds with the new finding after the single corrected attempt', async () => {
+    const f = await fixture('material', 'material');
+    await expect(f.run()).rejects.toThrow(HOSTED_LOCATIONS_HELD);
+    expect(f.checkpoint.locationsSheetHold).toEqual({ attempt: 1, reason: 'material',
+      findings: [{ requirement: 'design:yard', note: 'UNTRUSTED_NOTE_SENTINEL' }] });
+    expect(steps(f.fresh)).toEqual([...initial, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW]);
+    expect(stages.pages).not.toHaveBeenCalled();
+  });
+
+  it('does not buy a review of identical pixels', async () => {
+    const f = await fixture('material', 'pass', { unchanged: true });
+    await expect(f.run()).rejects.toThrow(HOSTED_LOCATIONS_HELD);
+    expect(f.checkpoint.locationsSheetHold).toMatchObject({ attempt: 1, reason: 'unchanged_image' });
+    expect(steps(f.fresh)).toEqual([...initial, HOSTED_LOCATIONS_EDIT]);
+  });
+
+  it('continues from the recorded edit after interruption without a fresh edit or a second reservation check', async () => {
+    const f = await fixture('material', 'pass', { interruptBeforeRepairReview: true });
+    await expect(f.run()).rejects.toBe(invocationBoundary);
+    await expect(f.run()).rejects.toBe(handoffBoundary);
+    expect(steps(f.fresh)).toEqual([...initial, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW]);
+    expect(stages.meter).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the pre-opt-in behavior on an older authority', async () => {
+    const f = await fixture('material', 'pass', { legacy: true });
+    await expect(f.run()).rejects.toThrow('engine_reference_sheet_held');
+    expect(steps(f.fresh)).toEqual(initial);
+    expect(f.checkpoint.locationsSheetHold).toBeUndefined();
+  });
+
+  it('adds exactly the two declared slots on the protected current bundle', () => {
+    expect(engineOrderSteps(oldPolicy)).toHaveLength(109);
+    expect(engineOrderSteps(newPolicy)).toHaveLength(111);
+    expect(engineOrderSteps(newPolicy).filter(s => !engineOrderSteps(oldPolicy).some(p => p.id === s.id))).toEqual(HOSTED_LOCATIONS_REPAIR_STEPS);
+    const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), newPolicy);
+    expect(engineOrderAuthoritySchema.safeParse({ ...a,
+      budget: { ...a.budget, steps: a.budget.steps.filter(step => step.id !== HOSTED_LOCATIONS_REVIEW) } }).success).toBe(false);
+    const env = { ...activate, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake', GENERATION_SECRET: 'synthetic-only',
+      VERCEL_DEPLOYMENT_ID: 'dpl_synthetic', ENGINE_SITE_SPEND_POLICY: JSON.stringify(newPolicy) };
+    expect(configuredEngineSpendPolicy(env)).toEqual(newPolicy);
+    expect(() => configuredEngineSpendPolicy({ ...env,
+      ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...newPolicy, qaWorkerDispatch: undefined }) })).toThrow('engine_hosted_locations_repair_scope');
+    expect(() => configuredEngineSpendPolicy({ ...env, VERCEL_ENV: 'production' })).toThrow('engine_qa_order_scope_required');
+  });
+});

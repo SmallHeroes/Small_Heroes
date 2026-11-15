@@ -47,6 +47,9 @@ export async function GET() {
     spendPolicy: policy ? { valid: true, revisionMatches: true, maximumUsd: policy.maximumMicroUsd / 1e6, maximumCalls: policy.maximumCalls,
       currentEngine: 'currentEngine' in profile, profileVersion: policy.engineProfile?.version ?? null,
       imageModel: policy.engineProfile?.imageModelPolicy ?? null,
+      ...(policy.engineProfile?.hostedLocationsRepairPolicy ? {
+        hostedLocationsRepairPolicy: policy.engineProfile.hostedLocationsRepairPolicy,
+      } : {}),
       ...(policy.engineProfile?.hostedResponsesWaitPolicy ? {
         hostedResponsesWaitPolicy: policy.engineProfile.hostedResponsesWaitPolicy,
         hostedResponsesWaitSeconds: ENGINE_HOSTED_RESPONSES_WAIT_MS / 1000,

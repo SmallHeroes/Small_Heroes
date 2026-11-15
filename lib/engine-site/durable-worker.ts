@@ -9,6 +9,7 @@ import { loadEnginePrivateAsset, persistEnginePrivateAsset, readEnginePrivateByt
 import type { EnginePrivateStorage } from './private-storage';
 import { ENGINE_INFRA_MAX_FAILURES, ENGINE_INFRA_BACKOFF_MS, engineDeterministicFailure, engineErrorCode, engineOwnershipLost,openEngineInfrastructureCase } from './failure-policy';
 import { ENGINE_HOSTED_RESPONSES_WAIT_MS } from './current-engine-policy';
+import { hostedLocationsHoldSchema } from './hosted-locations-policy';
 
 export const ENGINE_CHUNK_BUDGET_MS = 270_000;
 export const ENGINE_LONG_BUDGET_MS = 25 * 60_000;
@@ -18,6 +19,7 @@ const checkpointSchema = z.object({
   ownerId: z.string().min(1), draftId: z.string().min(1), snapshotSha256: z.string().length(64),
   phase: z.enum(['story', 'native', 'materialize', 'accept', 'held', 'operator', 'done']),
   progressAt: z.number().int().positive().optional(),
+  locationsSheetHold: hostedLocationsHoldSchema.optional(),
   recovery: z.object({ failures: z.number().int().nonnegative(), nextAt: z.number().int().nonnegative(),
     resumePhase: z.enum(['story','native','materialize','accept']).optional() }).strict().optional(),
   calls: z.record(z.object({ wireSha256: z.string().length(64), requestAssetId: z.string().uuid(),

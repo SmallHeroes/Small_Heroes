@@ -7,6 +7,7 @@ import { companionScaleFromContext } from '@/lib/personal-wizard/companion-scale
 import type { SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { engineSiteFail } from './contract';
 import { enginePictureBookReview } from './current-engine-policy';
+import { HOSTED_LOCATIONS_REPAIR_PARENT } from './hosted-locations-policy';
 import { createEngineNativeRecipe } from './native-recipe';
 import type { EngineRuntime, EngineProviderResult } from './durable-worker';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
@@ -82,13 +83,19 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
     },
     async save(name, value) {
       if (name === 'native_book') {
-        const book = value as { pages: SavedPage[] }, prior = await load(name) as { pages: SavedPage[] } | null;
+        const book = value as { pages: SavedPage[]; saved?: Record<string, unknown> };
+        const prior = await load(name) as typeof book | null;
         if (!prior || canonicalHash(book.pages) !== canonicalHash(prior.pages)) engineSiteFail('engine_readmission_native_changed');
+        if (checkpoint.authority.hostedLocationsRepairPolicy &&
+            (!book.saved?.sheet_locations || !prior.saved?.sheet_locations ||
+              canonicalHash(book.saved.sheet_locations) !== canonicalHash(prior.saved.sheet_locations)))
+          engineSiteFail('engine_readmission_locations_sheet_changed');
         final = book.pages; return;
       }
       const prior = await load(name);
       if (prior !== null && canonicalHash(value) !== canonicalHash(prior)) engineSiteFail('engine_readmission_output_changed');
       if (name === 'prepared_source' && prior === null) engineSiteFail('engine_readmission_source_missing');
+      if (name === HOSTED_LOCATIONS_REPAIR_PARENT && prior === null) engineSiteFail('engine_readmission_locations_parent_missing');
     },
     async advance(phase) { checkpoint.phase = phase; },
   };

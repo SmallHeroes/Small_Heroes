@@ -8,6 +8,8 @@ import { verifyEngineBookAsset } from './materialize';
 import { loadEnginePrivateAsset } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted } from './qa-order-policy';
+import { parseEngineCheckpoint } from './durable-worker';
+import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_HELD } from './hosted-locations-policy';
 const headers = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
 export type EngineReaderPorts = { db: PrismaClient; storage: () => EnginePrivateStorage; enabled?: boolean;
   parent: (req: NextRequest) => Promise<{ id: string } | null>; operatorIds?: readonly string[];
@@ -64,10 +66,25 @@ export async function handleEngineBookStatus(req: NextRequest, orderId: string, 
       ? `/personal/review/${encodeURIComponent(orderId)}` : null;
     const status = ready ? 'ready' : reviewRequired ? 'awaiting_review' :
       ['failed', 'refunded', 'cancelled'].includes(order.status) ? order.status : 'preparing';
+    let locationsSheetHold;
+    if (status === 'failed' && simulatedPayment && reviewReason === 'engine_site_hold:failed' &&
+        order.lastError === HOSTED_LOCATIONS_HELD && allowed.parent.id === allowed.loaded.snapshot.ownerId &&
+        (ports.operatorIds ?? engineOperatorIds()).includes(allowed.parent.id)) {
+      try {
+        const job = await ports.db.generationJob.findUnique({ where: { orderId }, select: { pipelineCache: true } });
+        const checkpoint = parseEngineCheckpoint(job?.pipelineCache);
+        if (checkpoint.phase === 'held' && checkpoint.authority.orderId === orderId &&
+            checkpoint.authority.hostedLocationsRepairPolicy === ENGINE_HOSTED_LOCATIONS_REPAIR &&
+            checkpoint.ownerId === allowed.parent.id && checkpoint.snapshotSha256 === allowed.loaded.inputSha256 &&
+            checkpoint.authority.requestSha256 === allowed.loaded.inputSha256)
+          locationsSheetHold = checkpoint.locationsSheetHold;
+      } catch { /* The order remains visible if diagnostics cannot be loaded. */ }
+    }
     return NextResponse.json({ id: orderId, status,
       readerUrl: ready ? `/personal/book/${encodeURIComponent(orderId)}${previewQuery}` : null,
       pdfUrl: ready ? `/api/engine-site/v1/books/${encodeURIComponent(orderId)}/assets/${context!.book.pdf.assetId}${previewQuery}` : null,
       ...(reviewUrl ? { reviewUrl } : {}),
+      ...(locationsSheetHold ? { locationsSheetHold } : {}),
       ...(allowed.preview && context ? { bookSha256: context.bookSha256, preview: true } : {}) }, { headers });
   } catch { return NextResponse.json({ error: 'not_found' }, { status: 404, headers }); }
 }
