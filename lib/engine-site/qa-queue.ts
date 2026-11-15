@@ -1,0 +1,114 @@
+import 'server-only';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { send } from '@vercel/queue';
+import type { PrismaClient } from '@prisma/client';
+import { z } from 'zod';
+import { canonicalHash } from '@/lib/canonical-json';
+import { ENGINE_SITE_PROTOCOL } from './contract';
+import { parseEngineCheckpoint } from './durable-worker';
+import { ENGINE_ORDER_ABSOLUTE_DEADLINE_MS, engineAbsoluteDeadlineExpired } from './execution-deadlines';
+import { recordEngineInfrastructureFault } from './failure-policy';
+import { failEngineOrder, recoverEnginePaidJob } from './fulfillment';
+import { reconcileEngineGeneration } from './generation-backstop';
+import { engineSiteCheckoutEnabled } from './offer';
+import { startEnginePersonalJob } from './personal-jobs';
+import { configuredEngineSpendPolicy, ENGINE_QA_QUEUE_DISPATCH, engineQaQueueBinding, type EngineQaQueueBinding, type EngineSpendPolicy } from './platform-policy';
+import { runQueuedQaPersonalWorker } from './production-worker';
+import { matchesEngineQaQueuePayment } from './qa-fake-payment';
+import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope } from './qa-order-policy';
+
+export const ENGINE_QA_QUEUE_TOPIC = 'engine-qa-book-v1';
+const POLL_SECONDS = 15;
+const BACKOFF_SECONDS = 30;
+const MAX_SECONDS = ENGINE_ORDER_ABSOLUTE_DEADLINE_MS / 1000;
+
+const wakeSchema = z.object({
+  version: z.literal(ENGINE_QA_QUEUE_DISPATCH),
+  deploymentId: z.string().regex(/^dpl_[A-Za-z0-9]+$/),
+  policySha256: z.string().regex(/^[a-f0-9]{64}$/),
+  orderId: z.string().regex(/^[A-Za-z0-9_-]{1,120}$/),
+  hop: z.number().int().min(0).max(MAX_SECONDS),
+}).strict();
+type Wake = z.infer<typeof wakeSchema>;
+const signedWakeSchema = z.object({ wake: wakeSchema, mac: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+
+function mac(wake: Wake) {
+  return createHmac('sha256', process.env.GENERATION_SECRET!.trim()).update(canonicalHash(wake)).digest();
+}
+
+async function publish(wake: Wake, delaySeconds: number) {
+  await send(ENGINE_QA_QUEUE_TOPIC, { wake, mac: mac(wake).toString('hex') }, {
+    idempotencyKey: canonicalHash(wake), delaySeconds, retentionSeconds: MAX_SECONDS + 3600,
+  });
+}
+
+export function enqueueEngineQaOrder(orderId: string, binding: EngineQaQueueBinding) {
+  return publish(wakeSchema.parse({ ...binding, orderId, hop: 0 }), 0);
+}
+
+async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy, binding: EngineQaQueueBinding): Promise<number | null> {
+  const order = await db.order.findUnique({ where: { id: wake.orderId }, include: {
+    wizardSession: { select: { sessionId: true } }, generationJob: true,
+  } });
+  if (!order || order.frozenProductVersion !== ENGINE_SITE_PROTOCOL || order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER ||
+      !engineOrderPaymentAccepted(order, order.wizardSession?.sessionId) ||
+      !await matchesEngineQaQueuePayment(db, order.id, binding))
+    return null;
+
+  const id = order.id, job = order.generationJob;
+  const checkpoint = job ? parseEngineCheckpoint(job.pipelineCache) : null;
+  if (checkpoint && (checkpoint.authority.orderId !== id || checkpoint.authority.policySha256 !== binding.policySha256 ||
+      checkpoint.authority.sourceRevision !== policy.sourceRevision)) return null;
+  if (job?.lockedBy && job.leaseExpiresAt && job.leaseExpiresAt.getTime() > Date.now()) return POLL_SECONDS;
+  // A delivery lost after the terminal checkpoint should still finalize this order once.
+  if (checkpoint?.phase === 'held' && order.deliveryHoldReason === 'engine_site_hold:worker_failed') {
+    await failEngineOrder(db, id, order.lastError ?? 'engine_worker_failed');
+    return null;
+  }
+  if (!['paid', 'generating'].includes(order.status) || order.deliveryHoldReason !== null || order.manualReviewRequired) return null;
+  if (!job) {
+    if (engineAbsoluteDeadlineExpired(order.createdAt)) {
+      await failEngineOrder(db, id, 'engine_generation_deadline');
+      return null;
+    }
+    if (!engineSiteCheckoutEnabled()) return null;
+    const recovered = await recoverEnginePaidJob(db, id, orderId => startEnginePersonalJob(db, orderId, policy), () => {});
+    return recovered.status === 'job_recovered' ? 2 :
+      ['retry_scheduled', 'busy'].includes(recovered.status) ? BACKOFF_SECONDS : null;
+  }
+
+  if (checkpoint?.phase !== 'accept') {
+    const gate = await reconcileEngineGeneration(db, id, new Date(), policy.sourceRevision);
+    if (gate.status === 'long') {
+      const fault = await recordEngineInfrastructureFault(db, id, 'qa_queue_executor', Error('engine_qa_queue_unexpected_long_step'));
+      return ['retry_scheduled', 'busy'].includes(fault.status) ? BACKOFF_SECONDS : null;
+    }
+    if (gate.status === 'busy' || gate.status === 'retry_scheduled') return BACKOFF_SECONDS;
+    if (gate.status !== 'dispatch') return null;
+  } else if (engineAbsoluteDeadlineExpired(job.createdAt)) {
+    const fault = await recordEngineInfrastructureFault(db, id, 'fulfillment', Error('engine_qa_queue_acceptance_deadline'));
+    return ['retry_scheduled', 'busy'].includes(fault.status) ? BACKOFF_SECONDS : null;
+  }
+
+  const result = await runQueuedQaPersonalWorker(db, id);
+  if (result.kind === 'progress') return result.phase === 'accept' || result.phase === 'done' ? null : 2;
+  if (result.kind === 'pending' || result.kind === 'busy') return POLL_SECONDS;
+  if (result.kind === 'held') return result.terminalWritten ? null : BACKOFF_SECONDS;
+  // The runnable stage may now be the long-executor park. The backstop reports it on the next delivery.
+  return result.kind === 'long_step_required' ? BACKOFF_SECONDS : null;
+}
+
+/** Ack the current wake only after its successor is durably enqueued. The DB owns paid-call deduplication. */
+export async function handleEngineQaQueueWake(db: PrismaClient, payload: unknown) {
+  const parsed = signedWakeSchema.safeParse(payload);
+  if (!parsed.success || engineQaScope()?.payment !== 'fake') return;
+  let policy: EngineSpendPolicy;
+  try { policy = configuredEngineSpendPolicy(); } catch { return; }
+  const binding = engineQaQueueBinding(policy);
+  const { wake, mac: signature } = parsed.data;
+  if (!binding || wake.deploymentId !== binding.deploymentId || wake.policySha256 !== binding.policySha256 ||
+      !timingSafeEqual(mac(wake), Buffer.from(signature, 'hex'))) return;
+
+  const delay = await nextDelay(db, wake, policy, binding);
+  if (delay !== null) await publish(wakeSchema.parse({ ...wake, hop: wake.hop + 1 }), delay);
+}

@@ -17,6 +17,8 @@ const STALE_MS = 90_000;
 export async function kickEngineQaOrder(db: PrismaClient, orderId: string, userId: string, wake: (orderId: string) => void, now = Date.now()) {
   const qa = engineQaScope();
   if (!qa || userId !== qa.parentId) return 'not_qa' as const;
+  const policy = (() => { try { return configuredEngineSpendPolicy(); } catch { return null; } })();
+  if (!policy || policy.qaWorkerDispatch) return 'idle' as const;
   const order = await db.order.findUnique({ where: { id: orderId }, select: {
     id: true, frozenProductVersion: true, userId: true, selectedVoice: true, status: true,
     paymentProvider: true, paymentId: true, paymeTransactionId: true,
@@ -31,7 +33,7 @@ export async function kickEngineQaOrder(db: PrismaClient, orderId: string, userI
         !engineOrderPaymentAccepted(order, sessionId) || !engineSiteCheckoutEnabled()) return 'idle' as const;
     const { recoverEnginePaidJob } = await import('./fulfillment');
     const recovery = await recoverEnginePaidJob(db, orderId,
-      id => startEnginePersonalJob(db, id, configuredEngineSpendPolicy()), wake);
+      id => startEnginePersonalJob(db, id, policy), wake);
     return recovery.status;
   }
   if (!['pending', 'running'].includes(job.status) || TERMINAL.has(job.currentStage ?? '')) return 'idle' as const;

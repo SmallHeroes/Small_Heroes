@@ -18,12 +18,14 @@ import { LOCATION_SHEET_PROJECTION_V2 } from '@/lib/personal-wizard/location-she
 import { SOURCE_CONCURRENCY_VERSION as ENGINE_SOURCE_CONCURRENCY_POLICY } from '@/lib/personal-wizard/storyboard-source-concurrency';
 
 export const ENGINE_RECIPE_VERSION = 'engine-site-native-production/v1';
+export const ENGINE_QA_QUEUE_DISPATCH = 'vercel-qa-queue/v1' as const;
 export const engineSpendPolicySchema = z.object({
   version: z.literal('engine-site-spend-policy/v1'), sourceRevision: z.string().regex(/^[a-f0-9]{40}$/),
   maximumMicroUsd: microUsdSchema.refine(n => n > 0), maximumCalls: z.number().int().min(1).max(1000),
   approvalReference: identifierSchema, approvedBy: identifierSchema, approvedAt: utcSchema,
   /** A distinct explicit spend activation, never implied by the checkout flag or a proposed cap. */
   paidProviderActivation: z.literal('owner_approved_live_personal_orders'),
+  qaWorkerDispatch: z.literal(ENGINE_QA_QUEUE_DISPATCH).optional(),
   /** Optional: run new orders on the current engine bundle with this exact image model. Absent: historical recipe. */
   engineProfile: z.object({
     version: z.enum(ENGINE_CURRENT_VERSIONS), imageModelPolicy: engineImageModelPolicySchema,
@@ -94,10 +96,21 @@ export function configuredEngineSpendPolicy(env: Readonly<Record<string, string 
   const policy = engineSpendPolicySchema.parse(raw);
   if (policy.engineProfile?.hostedResponsesWaitPolicy && qa?.payment !== 'fake')
     engineSiteFail('engine_hosted_wait_qa_scope_required');
+  if (policy.qaWorkerDispatch && (qa?.payment !== 'fake' || !policy.engineProfile || env.VERCEL_ENV !== 'preview' ||
+      !/^dpl_[A-Za-z0-9]+$/.test(env.VERCEL_DEPLOYMENT_ID ?? '') || !env.GENERATION_SECRET?.trim()))
+    engineSiteFail('engine_qa_queue_scope_required');
   const deployed = env.VERCEL_GIT_COMMIT_SHA ?? env.ENGINE_SITE_SOURCE_REVISION;
   if (deployed !== policy.sourceRevision) engineSiteFail('engine_runtime_revision_mismatch');
   return policy;
 }
+export type EngineQaQueueBinding = { version: typeof ENGINE_QA_QUEUE_DISPATCH; deploymentId: string; policySha256: string };
+
+export function engineQaQueueBinding(policy: EngineSpendPolicy, env: Readonly<Record<string, string | undefined>> = process.env): EngineQaQueueBinding | null {
+  return policy.qaWorkerDispatch ? {
+    version: policy.qaWorkerDispatch, deploymentId: env.VERCEL_DEPLOYMENT_ID!, policySha256: enginePolicyDigest(policy),
+  } : null;
+}
+
 export function assertEnginePolicyCurrent(authority: EngineOrderAuthority, env: Readonly<Record<string, string | undefined>> = process.env) {
   const policy = configuredEngineSpendPolicy(env);
   if (authority.policySha256 !== enginePolicyDigest(policy) || authority.sourceRevision !== policy.sourceRevision)

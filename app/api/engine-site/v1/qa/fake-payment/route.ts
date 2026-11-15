@@ -7,6 +7,7 @@ import { confirmEngineQaFakePayment } from '@/lib/engine-site/qa-fake-payment';
 import { kickEngineQaOrder } from '@/lib/engine-site/qa-kick';
 import { engineQaScope } from '@/lib/engine-site/qa-order-policy';
 import { engineSiteCheckoutEnabled } from '@/lib/engine-site/offer';
+import { configuredEngineSpendPolicy, engineQaQueueBinding } from '@/lib/engine-site/platform-policy';
 import { chainGenerationWorker } from '@/lib/generation-chunked/chain-worker';
 
 export const runtime = 'nodejs';
@@ -23,10 +24,19 @@ export async function POST(req: NextRequest) {
   const parsed = z.object({ orderId: z.string().regex(/^[A-Za-z0-9_-]{1,120}$/) }).strict().safeParse(await readEngineJson(req).catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: 'invalid_request' }, { status: 422 });
   try {
-    const result = await confirmEngineQaFakePayment(prisma, parsed.data.orderId, parent.id);
-    // The payment is durable. Even if job creation is briefly unavailable, send the parent to the
-    // status page, whose polling uses the same bounded recovery path.
-    await kickEngineQaOrder(prisma, result.orderId, parent.id, chainGenerationWorker).catch(() => undefined);
+    const dispatch = engineQaQueueBinding(configuredEngineSpendPolicy());
+    const result = await confirmEngineQaFakePayment(prisma, parsed.data.orderId, parent.id, dispatch);
+    if (dispatch) {
+      try {
+        const { enqueueEngineQaOrder } = await import('@/lib/engine-site/qa-queue');
+        await enqueueEngineQaOrder(result.orderId, dispatch);
+      } catch {
+        // The Wizard can safely retry the same simulated payment. Its first enqueue key is stable.
+        return NextResponse.json({ error: 'engine_qa_queue_unavailable' }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+      }
+    } else {
+      await kickEngineQaOrder(prisma, result.orderId, parent.id, chainGenerationWorker).catch(() => undefined);
+    }
     return NextResponse.json({ ...result, next: `/personal/orders/${encodeURIComponent(result.orderId)}` }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     const code = error instanceof Error ? error.message : '';

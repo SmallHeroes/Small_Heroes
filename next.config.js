@@ -1,3 +1,5 @@
+const QA_QUEUE_ROUTE = '/api/queues/engine-qa-book';
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   /** Keep native ffmpeg/ffprobe installers out of the webpack bundle */
@@ -65,6 +67,7 @@ const nextConfig = {
       '!/?*': [...STYLE01_COMPANION_SHEETS, ...STYLE01_REFS, './backend/assets/fonts/**/*', './public/Images/personal-companions/**/*', './public/voice-samples/**/*'],
       '!/!(app)': [...STYLE01_COMPANION_SHEETS, ...STYLE01_REFS, './backend/assets/fonts/**/*', './public/Images/personal-companions/**/*', './public/voice-samples/**/*'],
       '/api/engine-site/v1/**': [...STYLE01_COMPANION_SHEETS, ...STYLE01_REFS, './backend/assets/fonts/**/*', './node_modules/@ffmpeg-installer/**/*', './node_modules/@ffprobe-installer/**/*'],
+      [QA_QUEUE_ROUTE]: [...STYLE01_COMPANION_SHEETS, ...STYLE01_REFS, './backend/assets/fonts/**/*', './node_modules/@ffmpeg-installer/**/*', './node_modules/@ffprobe-installer/**/*'],
       '/personal/book/**': [...STYLE01_COMPANION_SHEETS, ...STYLE01_REFS, './backend/assets/fonts/**/*', './node_modules/@ffmpeg-installer/**/*', './node_modules/@ffprobe-installer/**/*'],
       '/personal/review/**': [...STYLE01_COMPANION_SHEETS, ...STYLE01_REFS, './backend/assets/fonts/**/*', './node_modules/@ffmpeg-installer/**/*', './node_modules/@ffprobe-installer/**/*'],
       '/api/generate/cron/outbox': [...STYLE01_COMPANION_SHEETS, ...STYLE01_REFS, './backend/assets/fonts/**/*', './node_modules/@ffmpeg-installer/**/*', './node_modules/@ffprobe-installer/**/*'],
@@ -105,7 +108,7 @@ const nextConfig = {
       '/api/orders/[orderId]/power-card': ['./story-bank/**/*', './node_modules/@sparticuz/chromium/**/*'],
     };
     const engineAssets = [...STYLE01_COMPANION_SHEETS, ...STYLE01_REFS, './backend/assets/fonts/**/*', './public/Images/personal-companions/**/*', './public/voice-samples/**/*'];
-    for (const route of ['/api/engine-site/v1/**', '/personal/book/**', '/personal/review/**', '/wizard/personal', '/personal/orders/**', '/api/checkout', '/api/generate/worker', '/api/generate/cron/**']) {
+    for (const route of ['/api/engine-site/v1/**', '/personal/book/**', '/personal/review/**', '/wizard/personal', '/personal/orders/**', '/api/checkout', '/api/generate/worker', '/api/generate/cron/**', QA_QUEUE_ROUTE]) {
       includes[route] = [...new Set([...(includes[route] || []), ...engineAssets])];
     }
     return includes;
@@ -245,10 +248,10 @@ const nextConfig = {
     ];
     // Personal routes previously had includes only. Keep their real runtime authority families/media,
     // not the unrelated UI, retired Style02 or historical design candidates pulled in by dynamic fs reads.
-    const ENGINE_ROUTES = ['/api/engine-site/v1/**', '/personal/book/**', '/personal/review/**', '/wizard/personal', '/personal/orders/**', '/api/checkout', '!/?*', '!/!(app)'];
+    const ENGINE_ROUTES = ['/api/engine-site/v1/**', '/personal/book/**', '/personal/review/**', '/wizard/personal', '/personal/orders/**', '/api/checkout', '!/?*', '!/!(app)', QA_QUEUE_ROUTE];
     for (const route of ENGINE_ROUTES) excludes[route] = [...HEADLESS, ...COMPANIONS_SOURCE_JPGS, ...STYLE02,
       ...STYLE01_HISTORICAL, ...UNUSED_OPTION_UI, ...ALL_OUTPUTS,
-      ...(['/api/engine-site/v1/**', '/personal/book/**', '/personal/review/**'].includes(route) ? ['./story-bank/**/*'] : [])];
+      ...(['/api/engine-site/v1/**', '/personal/book/**', '/personal/review/**', QA_QUEUE_ROUTE].includes(route) ? ['./story-bank/**/*'] : [])];
     // Shared workers still need the legacy bank and native media; trim historical style candidates only.
     excludes['/api/generate'].push(...STYLE01_HISTORICAL);
     return excludes;

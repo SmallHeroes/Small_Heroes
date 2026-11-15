@@ -22,7 +22,7 @@ describe('R3 actual deployment command and paid-path package contract',()=>{
    expect(actualNextRoot.some(key=>picomatch(key,{contains:true,dot:true})(route))).toBe(false);
   for(const route of ['/api/payme/return','/api/my-books','/api/debug/storyboard-prompts','/api/checkout'])expect(rootOnly.some(key=>picomatch(key,{contains:true,dot:true})(route))).toBe(false);
  });
- it.each(['/','/wizard/personal','/personal/orders/[orderId]','/api/checkout'])('classifies actual paid-path route %s',route=>{
+ it.each(['/','/wizard/personal','/personal/orders/[orderId]','/api/checkout','/api/queues/engine-qa-book'])('classifies actual paid-path route %s',route=>{
   expect(policy.isEngineRoute(route)).toBe(true);
  });
  it.each([{NODE_ENV:'production'},{NODE_ENV:'test',VERCEL:'1'}])('refuses raw installer fallback in deployed mode %j',env=>{
@@ -35,7 +35,7 @@ describe('R3 actual deployment command and paid-path package contract',()=>{
   expect(exclude(path.resolve('public/Images/personal-companions/elephant_momo.webp').replace(/\\/g,'/'))).toBe(false);
  });
  it('includes actual option assets in worker and every shared reconciliation route',()=>{
-  for(const route of ['/app/api/generate/worker','/app/api/generate/cron/exceptions','/app/api/generate/cron/human-qa-reconcile','/app/api/generate/cron/operator-notifications']) {
+  for(const route of ['/app/api/generate/worker','/app/api/generate/cron/exceptions','/app/api/generate/cron/human-qa-reconcile','/app/api/generate/cron/operator-notifications','/app/api/queues/engine-qa-book']) {
    const includes=Object.entries(config.outputFileTracingIncludes as Record<string,string[]>).filter(([key])=>picomatch(key,{contains:true,dot:true})(route)).flatMap(([,files])=>files);
    expect(includes,route).toContain('./public/Images/personal-companions/**/*');
    expect(includes,route).toContain('./public/voice-samples/**/*');

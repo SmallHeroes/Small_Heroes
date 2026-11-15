@@ -1,16 +1,29 @@
 import 'server-only';
 import type { PrismaClient } from '@prisma/client';
+import { canonicalHash } from '@/lib/canonical-json';
+import type { EngineQaQueueBinding } from './platform-policy';
 import { engineSiteFail, ENGINE_SITE_PROTOCOL } from './contract';
 import { engineSiteCheckoutPricing } from './offer';
 import { assertEnginePrivateDatabase } from './private-assets';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaFakePaymentId, engineQaScope, isEngineQaOrder } from './qa-order-policy';
+
+const QUEUE_PAYMENT_KIND = 'engine_site_qa_queue_payment_v1';
+const queuePaymentKey = (orderId: string) => `engine-site/v1/${orderId}/qa-queue-payment`;
+const queuePaymentHash = (orderId: string, dispatch: EngineQaQueueBinding) => canonicalHash({ orderId, dispatch });
+
+export async function matchesEngineQaQueuePayment(db: Pick<PrismaClient, 'atomicOperationReceipt'>, orderId: string, dispatch: EngineQaQueueBinding | null) {
+  const receipt = await db.atomicOperationReceipt.findUnique({ where: { operationKey: queuePaymentKey(orderId) } });
+  if (!dispatch) return receipt === null;
+  return receipt?.orderId === orderId && receipt.kind === QUEUE_PAYMENT_KIND &&
+    receipt.payloadHash === queuePaymentHash(orderId, dispatch) && canonicalHash(receipt.result) === canonicalHash(dispatch);
+}
 
 /**
  * QA-only simulated payment. Exists only inside a valid fake-payment QA scope (staging Preview, isolated database,
  * staging access gate, QA parent). It marks ONE fictional QA order paid exactly once; no PayMe call, no money,
  * no refund liability. The book then runs on the same engine, meter and gates as a paid customer order.
  */
-export async function confirmEngineQaFakePayment(db: PrismaClient, orderId: string, parentId: string) {
+export async function confirmEngineQaFakePayment(db: PrismaClient, orderId: string, parentId: string, dispatch: EngineQaQueueBinding | null = null) {
   const qa = engineQaScope();
   if (!qa || qa.payment !== 'fake') engineSiteFail('engine_qa_fake_payment_unavailable');
   if (parentId !== qa.parentId) engineSiteFail('engine_qa_parent_required');
@@ -23,10 +36,17 @@ export async function confirmEngineQaFakePayment(db: PrismaClient, orderId: stri
         !isEngineQaOrder(qa, order, order.wizardSession?.sessionId)) engineSiteFail('engine_qa_order_scope_required');
     const paymentId = engineQaFakePaymentId(order.id);
     if (order.paymentProvider === ENGINE_QA_FAKE_PROVIDER && engineOrderPaymentAccepted(order, order.wizardSession?.sessionId) &&
-        ['paid', 'generating', 'ready', 'needs_human_qa', 'failed'].includes(order.status))
+        ['paid', 'generating', 'ready', 'needs_human_qa', 'failed'].includes(order.status)) {
+      // Retrying a failed enqueue cannot attach a new deployment/authority to an existing payment.
+      if (!await matchesEngineQaQueuePayment(tx, orderId, dispatch)) engineSiteFail('engine_qa_queue_payment_binding');
       return { status: 'already_paid' as const, orderId };
+    }
     if (!['draft', 'pending_payment'].includes(order.status) || order.paymentProvider !== null && order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER ||
         order.paymeTransactionId !== null || order.paymentId !== null && order.paymentId !== paymentId) engineSiteFail('engine_qa_fake_payment_state');
+    if (dispatch) await tx.atomicOperationReceipt.create({ data: {
+      operationKey: queuePaymentKey(orderId), orderId, kind: QUEUE_PAYMENT_KIND,
+      payloadHash: queuePaymentHash(orderId, dispatch), result: dispatch,
+    } });
     await tx.order.update({ where: { id: orderId }, data: { status: 'paid', paymentProvider: ENGINE_QA_FAKE_PROVIDER, paymentId,
       checkoutAttemptToken: null, checkoutAttemptAt: null } });
     return { status: 'paid' as const, orderId };

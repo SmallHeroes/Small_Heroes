@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-15 — Durable worker wake-up for the protected Wizard QA Preview
+
+- The first owner QA order stopped at the locations reference sheet before any frame or materialization. The hosted request chain also hit Vercel HTTP 508. Browser polling was able to wake the worker after idle intervals.
+- Explicit `vercel-qa-queue/v1` transport pins its initial wake to a simulated-payment receipt, exact source policy and Vercel deployment. The successful response follows queue acknowledgment. The queue advances the existing durable worker. Its successors are acknowledged only after scheduling, and redelivery retains the existing lease, provider call and budget fences. The queue route carries the same pinned drawing and native media assets as the book runtime.
+- Provider-denied validation ran 14 callbacks through the real QA payment and worker code with a synthetic order and provider. The earlier regression run passed 223 tests. The final receipt and packaging regression passed 91 tests and both TypeScript checks. A separate Vercel transport fixture recorded all 12 callbacks from one start, and the ordinary HTTP consumer path returned 404.
+- The practical locations correction is a separate proposal for one source-bound edit and one new review. The failed order remains terminal. Independent review of the frozen source and the protected Preview is pending. The real paid Wizard flow still needs an eligible owner-authorized test after the gate. [Evidence and decision](<C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/qa-order-recovery-20261115/DECISION.md>)
+
 ## 2026-11-15 — Hosted Wizard readiness before the first owner order
 
 - A protected fake-payment QA profile can explicitly select `hosted-responses-wait/v1`. The hosted worker starts a fixed one-hour deadline on a reserved OpenAI Responses call. It carries the same provider ID, request hash and reserve across invocations, and only polls that ID after dispatch. Expiry keeps the reserve and opens an infrastructure hold. Existing authorities and other provider timers follow their prior rules.

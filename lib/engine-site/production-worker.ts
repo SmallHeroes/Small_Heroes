@@ -1,6 +1,6 @@
 import 'server-only';
 import type { PrismaClient } from '@prisma/client';
-import { assertEnginePolicyCurrent, configuredEngineSpendPolicy } from './platform-policy';
+import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, enginePolicyDigest } from './platform-policy';
 import { productionEnginePrivateStorage } from './private-storage';
 import { loadEngineOrderSnapshot, startEnginePersonalJob } from './personal-jobs';
 import { runEngineDurableInvocation, parseEngineCheckpoint, type EngineRuntime } from './durable-worker';
@@ -8,18 +8,44 @@ import { createEngineNativeRecipe } from './native-recipe';
 import { engineSiteFail } from './contract';
 import { createEngineMaterializer } from './materialize';
 import { engineFulfillmentEnabled, reconcileEngineBook, failEngineOrder, engineSiteOrigin } from './fulfillment';
+import { assertEnvSeparation, assertProdGenerationAllowed } from '@/lib/generation-chunked/env-separation-guard';
 
 export async function startProductionPersonalJob(db: PrismaClient, orderId: string) {
-  return startEnginePersonalJob(db, orderId, configuredEngineSpendPolicy());
+  const policy = configuredEngineSpendPolicy();
+  if (policy.qaWorkerDispatch) engineSiteFail('engine_qa_queue_worker_required');
+  return startEnginePersonalJob(db, orderId, policy);
 }
-export async function runProductionPersonalWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 'long' = 'chunk',
-  finishing?: { materialize: (r: EngineRuntime) => Promise<void>; accept: (r: EngineRuntime) => Promise<void> }) {
+type Finishing = { materialize: (r: EngineRuntime) => Promise<void>; accept: (r: EngineRuntime) => Promise<void> };
+
+export function runProductionPersonalWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 'long' = 'chunk', finishing?: Finishing) {
+  return runWorker(db, orderId, executor, finishing, false);
+}
+
+export function runQueuedQaPersonalWorker(db: PrismaClient, orderId: string) {
+  assertProdGenerationAllowed();
+  assertEnvSeparation();
+  return runWorker(db, orderId, 'chunk', undefined, true);
+}
+
+async function runWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 'long', finishing: Finishing | undefined, queued: boolean) {
   // Admission before storage construction or deferred credential access. No .env/file-based key fallback.
   const policy = configuredEngineSpendPolicy();
-  const job = await db.generationJob.findUnique({where:{orderId}});
-  if(job && parseEngineCheckpoint(job.pipelineCache).authority.sourceRevision !== policy.sourceRevision)
-    return {kind:'skipped' as const,code:'engine_executor_revision_mismatch'};
+  if (queued !== Boolean(policy.qaWorkerDispatch))
+    return { kind: 'skipped' as const, code: 'engine_qa_queue_transport_mismatch' };
+  const job = await db.generationJob.findUnique({ where: { orderId } });
+  const checkpoint = job ? parseEngineCheckpoint(job.pipelineCache) : null;
+  if (checkpoint && (checkpoint.authority.sourceRevision !== policy.sourceRevision ||
+      queued && checkpoint.authority.policySha256 !== enginePolicyDigest(policy)))
+    return { kind: 'skipped' as const, code: 'engine_executor_revision_mismatch' };
   const loaded = await loadEngineOrderSnapshot(db, orderId), storage = productionEnginePrivateStorage();
+  const reconcile = async () => {
+    const result = await reconcileEngineBook(db, orderId, { storage, origin: engineSiteOrigin() });
+    return ['retry_scheduled', 'busy'].includes(result.status);
+  };
+  // Queue redelivery can resume free acceptance after the worker sealed the book.
+  if (queued && engineFulfillmentEnabled() && checkpoint?.phase === 'accept')
+    return await reconcile() ? { kind: 'pending' as const, phase: 'accept' as const } :
+      { kind: 'progress' as const, phase: 'accept' as const };
   const key = (name: 'OPENAI_API_KEY' | 'ANTHROPIC_API_KEY') => {
     const value = process.env[name]; if (!value || /\s/.test(value)) engineSiteFail('engine_provider_credential_unavailable'); return value;
   };
@@ -36,7 +62,10 @@ export async function runProductionPersonalWorker(db: PrismaClient, orderId: str
   // The paid worker lease is released before free acceptance/publication takes its Order/policy locks.
   if (engineFulfillmentEnabled()) {
     if (result.kind === 'held' && result.terminalWritten) await failEngineOrder(db, orderId, result.code);
-    else if (result.kind === 'progress' && result.phase === 'accept') await reconcileEngineBook(db, orderId, { storage, origin: engineSiteOrigin() });
+    else if (result.kind === 'progress' && result.phase === 'accept') {
+      const retry = await reconcile();
+      if (queued && retry) return { kind: 'pending' as const, phase: 'accept' as const };
+    }
   }
   return result;
 }

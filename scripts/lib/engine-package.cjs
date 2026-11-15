@@ -16,7 +16,7 @@ function forbiddenPath(file) {
 function isEngineRoute(route) {
   return /^\/api\/engine-site\/v1(?:\/|$)/.test(route) || /^\/personal\/(?:book|review)(?:\/|$)/.test(route) ||
     route === '/' || route === '/wizard/personal' || /^\/personal\/orders(?:\/|$)/.test(route) || route === '/api/checkout' ||
-    route === '/api/generate/worker' || /^\/api\/generate\/cron\/(?:outbox|exceptions|sweep|human-qa-reconcile|operator-notifications)$/.test(route);
+    route === '/api/generate/worker' || route === '/api/queues/engine-qa-book' || /^\/api\/generate\/cron\/(?:outbox|exceptions|sweep|human-qa-reconcile|operator-notifications)$/.test(route);
 }
 const needsMedia = route => route === '/api/orders/[orderId]/video' || /^\/api\/dev\/personal-wizard\/intake\/(?:audio|status)$/.test(route) ||
   isEngineRoute(route) && !['/', '/wizard/personal', '/api/checkout'].includes(route) && !route.startsWith('/personal/orders/') &&

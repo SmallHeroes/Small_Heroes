@@ -10,15 +10,35 @@ import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orde
 import { parseEngineCheckpoint } from '../durable-worker';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
 
+import { canonicalHash } from '@/lib/canonical-json';
+import { ENGINE_QA_QUEUE_DISPATCH, configuredEngineSpendPolicy, engineOrderSteps } from '../platform-policy';
+import { handleEngineQaQueueWake } from '../qa-queue';
+import { runProductionPersonalWorker } from '../production-worker';
+import { inspectEngineOrderMeter } from '../order-meter';
+import type { EngineRecipe, PreparedEngineCall } from '../durable-worker';
+
 const route = vi.hoisted(() => ({
   db: null as PrismaClient | null,
   parent: 'synthetic_parent',
   wake: vi.fn(),
   start: vi.fn(),
+  send: vi.fn(),
+  recipe: (async () => {}) as EngineRecipe,
+  objects: new Map<string, Buffer>(),
 }));
 vi.mock('@/lib/prisma', () => ({ get prisma() { return route.db; } }));
 vi.mock('@/lib/auth-session', () => ({ resolveUserFromRequest: async () => ({ user: { id: route.parent } }) }));
 vi.mock('@/lib/generation-chunked/chain-worker', () => ({ chainGenerationWorker: route.wake }));
+vi.mock('@vercel/queue', () => ({ send: route.send }));
+vi.mock('../native-recipe', () => ({ createEngineNativeRecipe: () => route.recipe }));
+vi.mock('../private-storage', async importOriginal => ({
+  ...await importOriginal<typeof import('../private-storage')>(),
+  productionEnginePrivateStorage: () => ({
+    put: async (key: string, bytes: Buffer) => { route.objects.set(key, bytes); },
+    read: async (key: string) => route.objects.get(key)!,
+    sign: async () => { throw Error('external_storage_forbidden'); },
+  }),
+}));
 vi.mock('../personal-jobs', async importOriginal => {
   const jobs = await importOriginal<typeof import('../personal-jobs')>();
   return { ...jobs, startEnginePersonalJob: route.start.mockImplementation(jobs.startEnginePersonalJob) };
@@ -62,6 +82,9 @@ afterEach(async () => {
   route.parent = 'synthetic_parent';
   route.start.mockClear();
   route.wake.mockReset();
+  route.send.mockReset();
+  route.recipe = async () => {};
+  route.objects.clear();
   vi.unstubAllEnvs();
 });
 
@@ -129,5 +152,155 @@ describe('hosted simulated payment and missing-job recovery', () => {
     expect((await payment()).status).toBe(404);
     expect(route.start).not.toHaveBeenCalled();
     expect(route.wake).not.toHaveBeenCalled();
+  });
+});
+
+function queueEnv() {
+  vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticQARun');
+  vi.stubEnv('GENERATION_SECRET', 'SYNTHETIC_QUEUE_SIGNING_KEY');
+  vi.stubEnv('ENGINE_SITE_SPEND_POLICY', JSON.stringify({
+    ...configuredEngineSpendPolicy(), qaWorkerDispatch: ENGINE_QA_QUEUE_DISPATCH,
+  }));
+  const pending = new Map<string, unknown>();
+  route.send.mockImplementation(async (_topic: string, payload: unknown, options: { idempotencyKey: string }) => {
+    if (!pending.has(options.idempotencyKey)) pending.set(options.idempotencyKey, payload);
+  });
+  return pending;
+}
+
+function fakeProviderCall(execute: PreparedEngineCall['execute']): PreparedEngineCall {
+  const step = 'story_author', wire = { step, synthetic: true };
+  const slot = engineOrderSteps(configuredEngineSpendPolicy()).find(s => s.id === step)!;
+  return { wire, call: { maximumMicroUsd: slot.maximumMicroUsd, step, wireSha256: canonicalHash(wire) }, requiredMs: 20_000, completionDeadlineMs: 3_600_000, execute };
+}
+
+describe('deployment-bound hosted QA queue', () => {
+  it('advances from the real payment route through 14 independent callbacks and a quality hold, without a status poll', async () => {
+    const { db } = await setup();
+    const pending = queueEnv();
+    let polls = 0;
+    const execute = vi.fn<PreparedEngineCall['execute']>().mockImplementation(async pendingId => {
+      if (pendingId) expect(pendingId).toBe('synthetic-paid-call');
+      if (polls++ < 12) return { kind: 'pending', id: 'synthetic-paid-call', raw: {} };
+      return { kind: 'completed', result: { output: {}, raw: {}, estimatedMicroUsd: 123 } };
+    });
+    route.recipe = async runtime => {
+      await runtime.call(fakeProviderCall(execute));
+      throw Error('engine_reference_sheet_held');
+    };
+    const initial = await payment();
+    expect(initial.status).toBe(200);
+    expect(await db.generationJob.findUnique({ where: { orderId } })).toBeNull();
+    const delivered = new Set<string>();
+    for (const [key, payload] of pending) {
+      expect(delivered.size).toBeLessThan(15);
+      delivered.add(key);
+      await handleEngineQaQueueWake(db, payload);
+    }
+    expect(delivered.size).toBe(14);
+    expect(route.send.mock.calls.every(([topic]) => topic === 'engine-qa-book-v1')).toBe(true);
+    expect(route.wake).not.toHaveBeenCalled();
+    expect(execute.mock.calls.map(([prior]) => prior)).toEqual([undefined, ...Array(12).fill('synthetic-paid-call')]);
+    const job = await db.generationJob.findUnique({ where: { orderId } });
+    const checkpoint = parseEngineCheckpoint(job?.pipelineCache);
+    expect(checkpoint.phase).toBe('held');
+    expect(await inspectEngineOrderMeter(db, checkpoint.authority)).toMatchObject({ logicalCalls: 1, pendingCalls: 0, knownEstimateMicroUsd: 123 });
+    expect(await db.order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'failed', lastError: 'engine_reference_sheet_held' });
+    const lastDelivery = [...pending.values()].slice(-1)[0];
+    await handleEngineQaQueueWake(db, lastDelivery);
+    expect(route.send).toHaveBeenCalledTimes(14);
+  });
+
+  it('returns 503 if the initial enqueue fails and retries the same payment and key on the original deployment', async () => {
+    const { db, kick } = await setup();
+    queueEnv();
+    route.send.mockRejectedValueOnce(Error('synthetic_queue_unavailable'));
+    expect((await payment()).status).toBe(503);
+    const paid = await db.order.findUnique({ where: { id: orderId } });
+    expect(paid).toMatchObject({ status: 'paid', paymentId: engineQaFakePaymentId(orderId) });
+    const receipts = await db.atomicOperationReceipt.findMany({ where: { orderId } });
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({ kind: 'engine_site_qa_queue_payment_v1',
+      result: { version: ENGINE_QA_QUEUE_DISPATCH, deploymentId: 'dpl_syntheticQARun' } });
+    expect(await kick()).toBe('idle');
+    expect(await db.generationJob.findUnique({ where: { orderId } })).toBeNull();
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_foreignQA');
+    expect((await payment()).status).toBe(409);
+    expect(route.send).toHaveBeenCalledTimes(1);
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticQARun');
+    expect(await (await payment()).json()).toMatchObject({ status: 'already_paid' });
+    expect(route.send.mock.calls[0]).toEqual(route.send.mock.calls[1]);
+    expect(await db.order.findUnique({ where: { id: orderId } })).toEqual(paid);
+    expect(await db.atomicOperationReceipt.findMany({ where: { orderId } })).toEqual(receipts);
+    expect(route.wake).not.toHaveBeenCalled();
+  });
+
+  it('reschedules an active lease without provider work, and rejects a forged, foreign or HTTP delivery', async () => {
+    const { db } = await setup();
+    const pending = queueEnv();
+    await payment();
+    const first = [...pending.values()][0] as { wake: { hop: number }; mac: string };
+    await handleEngineQaQueueWake(db, { wake: { ...first.wake, hop: 2 }, mac: first.mac });
+    expect(await db.generationJob.findUnique({ where: { orderId } })).toBeNull();
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_foreignQA');
+    await handleEngineQaQueueWake(db, first);
+    expect(await db.generationJob.findUnique({ where: { orderId } })).toBeNull();
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticQARun');
+    await handleEngineQaQueueWake(db, first);
+    const execute = vi.fn<EngineRecipe>();
+    route.recipe = execute;
+    await db.generationJob.update({ where: { orderId }, data: { lockedBy: 'owned_elsewhere', leaseExpiresAt: new Date(Date.now() + 60_000) } });
+    await handleEngineQaQueueWake(db, [...pending.values()][1]);
+    expect(pending.size).toBe(3);
+    expect(route.send.mock.calls[2][2]).toMatchObject({ delaySeconds: 15 });
+    expect(await runProductionPersonalWorker(db, orderId)).toMatchObject({ kind: 'skipped', code: 'engine_qa_queue_transport_mismatch' });
+    expect(execute).not.toHaveBeenCalled();
+    expect(await db.generationJob.findUnique({ where: { orderId } })).toMatchObject({ lockedBy: 'owned_elsewhere' });
+  });
+
+  it('redelivers a lost successor enqueue without re-dispatching the same paid call', async () => {
+    const { db } = await setup();
+    const pending = queueEnv();
+    const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue({ kind: 'pending', id: 'synthetic-paid-call', raw: {} });
+    route.recipe = async runtime => { await runtime.call(fakeProviderCall(execute)); };
+    await payment();
+    await handleEngineQaQueueWake(db, [...pending.values()][0]);
+    const firstWork = [...pending.values()][1];
+    route.send.mockRejectedValueOnce(Error('synthetic_successor_enqueue_lost'));
+    await expect(handleEngineQaQueueWake(db, firstWork)).rejects.toThrow('synthetic_successor_enqueue_lost');
+    await handleEngineQaQueueWake(db, firstWork);
+    expect(route.send.mock.calls[2]).toEqual(route.send.mock.calls[3]);
+    expect(execute.mock.calls.map(([prior]) => prior)).toEqual([undefined, 'synthetic-paid-call']);
+    const cp = parseEngineCheckpoint((await db.generationJob.findUnique({ where: { orderId } }))?.pipelineCache);
+    expect(await inspectEngineOrderMeter(db, cp.authority)).toMatchObject({ logicalCalls: 1, pendingCalls: 1, blocked: true });
+  });
+
+  it('parks an ambiguous provider result and preserves the reservation across queue deliveries', async () => {
+    const { db } = await setup();
+    const pending = queueEnv();
+    const execute = vi.fn<PreparedEngineCall['execute']>().mockRejectedValue(Error('synthetic_provider_ambiguous'));
+    const plan = fakeProviderCall(execute);
+    route.recipe = async runtime => { await runtime.call(plan); };
+    await payment();
+    for (const payload of pending.values()) {
+      expect(pending.size).toBeLessThanOrEqual(3);
+      await handleEngineQaQueueWake(db, payload);
+    }
+    expect(execute).toHaveBeenCalledTimes(1);
+    const cp = parseEngineCheckpoint((await db.generationJob.findUnique({ where: { orderId } }))?.pipelineCache);
+    expect(cp.phase).toBe('operator');
+    expect(await inspectEngineOrderMeter(db, cp.authority)).toMatchObject({
+      logicalCalls: 1, pendingCalls: 1, blocked: true, accountedMicroUsd: plan.call.maximumMicroUsd,
+    });
+    expect(await db.order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'needs_human_qa', manualReviewRequired: true });
+  });
+
+  it.each(['production', 'development'])('rejects queue configuration on %s outside the protected Preview', async mode => {
+    await setup();
+    queueEnv();
+    vi.stubEnv('VERCEL_ENV', mode);
+    expect(() => configuredEngineSpendPolicy()).toThrow('engine_qa_order_scope_required');
+    expect((await payment()).status).toBe(404);
+    expect(route.send).not.toHaveBeenCalled();
   });
 });
