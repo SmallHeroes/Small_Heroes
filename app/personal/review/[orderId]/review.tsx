@@ -1,7 +1,13 @@
 'use client';
 import { useEffect, useState } from 'react';
-import type { QaStoryboardReview } from '@/lib/engine-site/qa-storyboard-reviews';
+import type { QaStoryboardIssue, QaStoryboardReview } from '@/lib/engine-site/qa-storyboard-reviews';
 const STORYBOARD_HOLD_CODE = 'engine_storyboard_held';
+const impactLabels: Record<QaStoryboardIssue['impact'], string> = {
+  safety: 'בטיחות', story: 'עלילה', identity: 'זהות', continuity: 'רצף', evidence: 'ביסוס בטקסט', detail: 'פרט משני',
+};
+const basisLabels: Record<NonNullable<QaStoryboardIssue['basis']>, string> = {
+  contradiction: 'סתירה', unsupported: 'טענה לא מבוססת', inference: 'הסקה', setting: 'בחירת בימוי',
+};
 type PaymentCase={caseId:string;noticeSha256:string;code:string;createdAt:string};
 export function PaymentNoticeList({cases,dismiss,disabled}:{cases:PaymentCase[];dismiss:(item:PaymentCase)=>void;disabled:boolean}){
  return cases.length?<section aria-label="התראות אימות תשלום"><h2>התראות אימות תשלום</h2><p>סגירת התראה מתעדת טיפול בלבד; היא אינה מאשרת תשלום או מסירת ספר.</p>
@@ -61,6 +67,15 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
           : findings.length ? <ul>{findings.map((finding, i) => <li key={i}>
             {finding.scope==='book' ? 'כל הספר' : finding.pageNumber===0 ? 'כריכה' : 'עמוד ' + finding.pageNumber}
             {' · '}{finding.verdict==='contradiction' ? 'סתירה' : 'אי־ודאות'}{' · '}{finding.observation}
+            {finding.issues?.length ? <ul>{finding.issues.map((issue, issueIndex) => <li key={issueIndex}>
+              <strong>סיווג הבודק</strong>{' · '}{impactLabels[issue.impact]}
+              {issue.basis && <> · {basisLabels[issue.basis]}</>}
+              {' · '}{issue.note}
+              {issue.whyNotMaterial && <div>הנימוק של הבודק · {issue.whyNotMaterial}</div>}
+              <small>מזהה הממצא · <bdi>{issue.ref}</bdi>
+                {issue.citation && <> · סימוכין · <bdi>{issue.citation}</bdi></>}
+              </small>
+            </li>)}</ul> : <div>לא נשמר סיווג לממצא הזה.</div>}
           </li>)}</ul> : <p>בביקורת הזאת לא נרשמו סתירות או אי־ודאות.</p>}
       </details>) : <p>ממצאי הביקורות השמורות אינם זמינים כרגע.</p>}
     <label>סיבת הפעולה <textarea value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} rows={3}/></label>

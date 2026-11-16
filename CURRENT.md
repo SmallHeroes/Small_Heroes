@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-16 — Independent storyboard-hold PASS and archived issue display
+
+- Claude Code independently passed `bd64ee16..53c7e48c`. It ran 21 cases with the provider-denied wrapper and root TypeScript, confirmed the historical order remained held, and reported no blocking issue. This exact PASS is archived with the original report hash. A separate prior Claude Code PASS on `0d7fe228..bd64ee16` covered both the queue and the locations-sheet correction. The earlier reviewer verified source and existing logs; independently rerunning its suites was outside that session's execution permissions.
+- The QA operator can now see each recorded issue's impact, basis, reference, citation and notes, after the same receipt and owner checks. Unknown or untyped historical issues receive no inferred classification. The projection does not interpret the severity policy, reclassify a finding, approve a board or authorize another attempt.
+- Offline regression passed 22 cases in two specs. The initial root typecheck required an explicit common check type for the versioned review shapes. The two exact final receipt regressions then passed, and final root TypeScript exited 0. Review of this display-only delta and the release decision remain separate. No hosted deployment, order, storage or provider change. [Scope and evidence](<C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/qa-storyboard-review-issues-20261116/DECISION.md>)
+
+
 ## 2026-11-16 — Hosted Wizard storyboard hold and review evidence
 
 - The protected QA order `cmwj2tcjo0002l808ao9p20rp` reached `engine_storyboard_held` after one storyboard and two chained repairs, each reviewed. Its 10 provider calls settled at an estimated 957,700 microUSD with none unresolved. The worker misclassified the same saved decision as a transient failure and reached its three-failure operator limit. The order produced no book assets. The exact semantic findings are in the private reviews and remained inaccessible from the external SQL read and browser session during this investigation.

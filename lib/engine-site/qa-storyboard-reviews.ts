@@ -7,6 +7,8 @@ import {
   personalStoryboardReviewSchema, sceneRelationsStoryboardReviewSchema,
 } from '@/lib/personal-wizard/storyboard';
 import { storyboardRepairFindings, type StoryboardRepairFinding } from '@/lib/personal-wizard/storyboard-repair';
+import type { CalibrationIssue } from '@/lib/personal-wizard/storyboard-calibration';
+import type { StoryboardReviewIssue } from '@/lib/personal-wizard/storyboard-review-impact';
 import { authorityDigest, ENGINE_STORYBOARD_HELD } from './contract';
 import { CUSTOMER_STORYBOARD_REPAIR_STEPS } from './current-engine-policy';
 import { parseEngineCheckpoint } from './durable-worker';
@@ -26,7 +28,26 @@ const archivedReview = z.union([
   calibrationStoryboardReviewSchema, sceneRelationsStoryboardReviewSchema,
 ]);
 
-export type QaStoryboardReview = { step: string; findings: StoryboardRepairFinding[] | null };
+export type QaStoryboardIssue = StoryboardReviewIssue & Partial<Pick<CalibrationIssue, 'basis' | 'citation'>>;
+type QaStoryboardFinding = StoryboardRepairFinding & { issues?: QaStoryboardIssue[] };
+type ArchivedCheck = { category: string; verdict: StoryboardRepairFinding['verdict']; issues?: QaStoryboardIssue[] };
+export type QaStoryboardReview = { step: string; findings: QaStoryboardFinding[] | null };
+
+function archivedFindings(review: z.infer<typeof archivedReview>): QaStoryboardFinding[] {
+  return storyboardRepairFindings(review).map(finding => {
+    const checks: ArchivedCheck[] = finding.scope === 'book' ? review.bookChecks
+      : review.frames.filter(frame => frame.pageNumber === finding.pageNumber).flatMap<ArchivedCheck>(frame => frame.checks);
+    const matches = checks.filter(check => check.category === finding.category && check.verdict === finding.verdict);
+    const [check] = matches;
+    if (matches.length !== 1 || check?.issues === undefined) return finding;
+    const issues = check.issues.map(issue => ({
+      impact: issue.impact, ref: issue.ref, note: issue.note, whyNotMaterial: issue.whyNotMaterial,
+      ...(issue.basis === undefined ? {} : { basis: issue.basis }),
+      ...(issue.citation === undefined ? {} : { citation: issue.citation }),
+    }));
+    return { ...finding, issues };
+  });
+}
 
 /** An operator's view of the existing receipts, using the same finding projection as the repair input. */
 export async function readQaStoryboardReviews(db: PrismaClient, storage: () => EnginePrivateStorage,
@@ -56,7 +77,7 @@ export async function readQaStoryboardReviews(db: PrismaClient, storage: () => E
       if (canonicalHash(saved) !== settled.receiptSha256 || saved.wireSha256 !== call.wireSha256 ||
           saved.completed !== true || saved.result?.estimatedMicroUsd !== settled.estimatedMicroUsd)
         return { step, findings: null };
-      return { step, findings: storyboardRepairFindings(archivedReview.parse(saved.result.output)) };
+      return { step, findings: archivedFindings(archivedReview.parse(saved.result.output)) };
     } catch {
       return { step, findings: null };
     }

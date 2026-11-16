@@ -224,52 +224,63 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
     expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 1, knownEstimateMicroUsd: 30, blocked: false });
   });
 
-  it('parks an exhausted storyboard on its first quality hold, with no redrive, and shows only its bound QA reviews', async () => {
-    const s = await setup(hostedPolicy, true);
-    const checks = STORYBOARD_FRAME_CHECKS.map(category => ({ category, verdict: 'supported', observation: 'Supported' }));
-    const output = {
-      sourceDigest: 'a'.repeat(64), storyboardDigest: 'b'.repeat(64),
-      bookChecks: STORYBOARD_BOOK_CHECKS.map(category => ({ category, verdict: 'supported', observation: 'Supported' })),
-      frames: Array.from({ length: 9 }, (_, pageNumber) => ({ pageNumber,
-        checks: pageNumber !== 4 ? checks : checks.map(c => c.category === 'physical_state'
-          ? { ...c, verdict: 'uncertain', observation: 'The chosen moment does not establish the object’s position.' } : c),
-      })),
-    };
-    s.execute.mockResolvedValueOnce({ kind: 'completed', result: { output, raw: { synthetic: true }, estimatedMicroUsd: 20 } });
-    const run = async (r: EngineRuntime) => {
-      await r.call(s.plan('initial_storyboard_review'));
-      engineSiteFail(ENGINE_STORYBOARD_HELD);
-    };
-    expect(await s.invoke(run)).toMatchObject({ kind: 'held', code: ENGINE_STORYBOARD_HELD, terminalWritten: false });
-    const job = await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } });
-    const checkpoint = parseEngineCheckpoint(job!.pipelineCache);
-    expect(checkpoint.phase).toBe('operator');
-    expect(checkpoint.recovery).toBeUndefined();
-    const view = (await readEngineInfrastructureReview(s.db, 'synthetic_order'))!;
-    expect(view).toMatchObject({ canResume: false, code: ENGINE_STORYBOARD_HELD, resumeBlockedReason: ENGINE_STORYBOARD_HELD });
-    await expect(decideEngineInfrastructure(s.db, 'synthetic_order', {
-      action: 'resume', expectedHoldSha256: view.holdSha256, idempotencyKey: 'no-storyboard-replay', reason: 'Synthetic QA',
-    }, s.parent.id)).rejects.toThrow(ENGINE_STORYBOARD_HELD);
+  it.each(['legacy', 'typed'] as const)(
+    'parks an exhausted storyboard on its first quality hold, with no redrive, and shows only its bound %s QA review',
+    async format => {
+      const s = await setup(hostedPolicy, true);
+      const isTyped = format === 'typed';
+      const reviewIssues = [
+        { impact: 'evidence', basis: 'unsupported', ref: 'p4:object', note: 'The stated position lacks support.', whyNotMaterial: '', citation: '' },
+        { impact: 'detail', basis: 'setting', ref: 'p4:light', note: 'The daylight comes from the left.', whyNotMaterial: 'The event is unchanged.', citation: 'p4:s2' },
+      ];
+      const emptyIssues = isTyped ? { issues: [] } : {};
+      const checks = STORYBOARD_FRAME_CHECKS.map(category => ({ category, verdict: 'supported', observation: 'Supported', ...emptyIssues }));
+      const output = {
+        sourceDigest: 'a'.repeat(64), storyboardDigest: 'b'.repeat(64),
+        bookChecks: STORYBOARD_BOOK_CHECKS.map(category => ({ category, verdict: 'supported', observation: 'Supported', ...emptyIssues })),
+        frames: Array.from({ length: 9 }, (_, pageNumber) => ({ pageNumber,
+          checks: pageNumber !== 4 ? checks : checks.map(c => c.category === 'physical_state'
+            ? { ...c, verdict: 'uncertain', observation: 'The chosen moment does not establish the object’s position.',
+              ...(isTyped ? { issues: reviewIssues } : {}) } : c),
+        })),
+      };
+      s.execute.mockResolvedValueOnce({ kind: 'completed', result: { output, raw: { synthetic: true }, estimatedMicroUsd: 20 } });
+      const run = async (r: EngineRuntime) => {
+        await r.call(s.plan('initial_storyboard_review'));
+        engineSiteFail(ENGINE_STORYBOARD_HELD);
+      };
+      expect(await s.invoke(run)).toMatchObject({ kind: 'held', code: ENGINE_STORYBOARD_HELD, terminalWritten: false });
+      const job = await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } });
+      const checkpoint = parseEngineCheckpoint(job!.pipelineCache);
+      expect(checkpoint.phase).toBe('operator');
+      expect(checkpoint.recovery).toBeUndefined();
+      const view = (await readEngineInfrastructureReview(s.db, 'synthetic_order'))!;
+      expect(view).toMatchObject({ canResume: false, code: ENGINE_STORYBOARD_HELD, resumeBlockedReason: ENGINE_STORYBOARD_HELD });
+      await expect(decideEngineInfrastructure(s.db, 'synthetic_order', {
+        action: 'resume', expectedHoldSha256: view.holdSha256, idempotencyKey: 'no-storyboard-replay', reason: 'Synthetic QA',
+      }, s.parent.id)).rejects.toThrow(ENGINE_STORYBOARD_HELD);
 
-    const storage = vi.fn(() => s.storage);
-    const read = (actor = s.parent.id, origin = syntheticQaOrigin) =>
-      readQaStoryboardReviews(s.db, storage, 'synthetic_order', actor, origin);
-    expect(await read('different_operator')).toBeUndefined();
-    expect(await read(s.parent.id, 'https://other.example.invalid')).toBeUndefined();
-    expect(storage).not.toHaveBeenCalled();
-    expect(await read()).toEqual([{ step: 'initial_storyboard_review', findings: [{
-      scope: 'page', pageNumber: 4, category: 'physical_state', verdict: 'uncertain',
-      observation: 'The chosen moment does not establish the object’s position.',
-    }] }]);
+      const storage = vi.fn(() => s.storage);
+      const read = (actor = s.parent.id, origin = syntheticQaOrigin) =>
+        readQaStoryboardReviews(s.db, storage, 'synthetic_order', actor, origin);
+      expect(await read('different_operator')).toBeUndefined();
+      expect(await read(s.parent.id, 'https://other.example.invalid')).toBeUndefined();
+      expect(storage).not.toHaveBeenCalled();
+      expect(await read()).toEqual([{ step: 'initial_storyboard_review', findings: [{
+        scope: 'page', pageNumber: 4, category: 'physical_state', verdict: 'uncertain',
+        observation: 'The chosen moment does not establish the object’s position.',
+        ...(isTyped ? { issues: reviewIssues } : {}),
+      }] }]);
 
-    storage.mockReturnValueOnce({ ...s.storage, read: async () => Buffer.from('{}') });
-    expect(await read()).toEqual([{ step: 'initial_storyboard_review', findings: null }]);
-    expect(await s.invoke(run)).toMatchObject({ kind: 'busy' });
-    expect(s.execute).toHaveBeenCalledTimes(1);
-    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({
-      logicalCalls: 1, knownEstimateMicroUsd: 20, pendingCalls: 0,
-    });
-  });
+      storage.mockReturnValueOnce({ ...s.storage, read: async () => Buffer.from('{}') });
+      expect(await read()).toEqual([{ step: 'initial_storyboard_review', findings: null }]);
+      expect(await s.invoke(run)).toMatchObject({ kind: 'busy' });
+      expect(s.execute).toHaveBeenCalledTimes(1);
+      expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({
+        logicalCalls: 1, knownEstimateMicroUsd: 20, pendingCalls: 0,
+      });
+    },
+  );
 
   it('UNKNOWN transport stops with no automatic paid retry', async () => {
     const s = await setup(); s.execute.mockRejectedValueOnce(Error('synthetic_timeout'));
