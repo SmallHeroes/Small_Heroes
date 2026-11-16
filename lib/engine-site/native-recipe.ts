@@ -34,7 +34,7 @@ import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
 import { READER_PORTRAIT_FRAMING_VERSION } from '@/lib/storybook-scene-framing';
 import { canonicalHash } from '@/lib/canonical-json';
 import { ENGINE_SITE_LAUNCH_OFFER } from './offer-definition';
-import { engineSiteFail } from './contract';
+import { ENGINE_STORYBOARD_HELD, engineSiteFail } from './contract';
 import { loadEnginePrivateAsset, readEnginePrivateBytes, assetBytesSha256, type EnginePrivateAsset } from './private-assets';
 import { prepareEngineImage, prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime, EngineProviderResult, EngineRecipe } from './durable-worker';
@@ -66,7 +66,7 @@ function restoreBoard(snapshot: OrderSnapshot, sourceResult: unknown, rawDraft: 
     true, true, true, undefined, true, true, repair, true, true, true, true, true, true, true, true, true,
     (authority?enginePreparationContracts(authority):PREPARATION_CONTRACTS).engineContinuity, existing);
   const book = compilePersonalStoryboard(source, rawDraft, { selfCheckNames: true, stagingFields: true, selfCheckSourceSpans: true });
-  if (!supported(storyboardReviewDisposition(book, rawReview).disposition)) engineSiteFail('engine_storyboard_held');
+  if (!supported(storyboardReviewDisposition(book, rawReview).disposition)) engineSiteFail(ENGINE_STORYBOARD_HELD);
   return { book, source };
 }
 async function fiveViews(bytes: Buffer) {
@@ -228,7 +228,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
       const parent=admitEngineBindingParent(runtime,snapshot,data.source,cap.initialPreparation.initial,data.initialRepair);
       const final=await prepareEngineBoundStoryboard(runtime,snapshot,data.source,ports,parent,existing);
       assertEngineChildBindingPreparation(cap,authority,runtime.checkpoint,undefined,snapshot);
-      if(!engineStoryboardSupported(final.diagnostic.status))engineSiteFail('engine_storyboard_held');
+      if(!engineStoryboardSupported(final.diagnostic.status))engineSiteFail(ENGINE_STORYBOARD_HELD);
       const companion=companionIdentityReference(snapshot.request.companion.id),companionBytes=readFileSync(companion.file);
       const companionImage={imageName:'reference_companion.png',imageSha:companion.sha256};put(companionImage,companionBytes);
       prepared={...data,childBindingParent:cap.origin,bindingParent:final.bindingParent,draft:final.draft,review:final.diagnostic.rawReview,
@@ -253,7 +253,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
           initial=await prepareEngineStoryboard(runtime,snapshot,source,ports,prefix,undefined,initialRepair);
         }
       }
-      if(!engineStoryboardSupported(initial.diagnostic.status))engineSiteFail('engine_storyboard_held');
+      if(!engineStoryboardSupported(initial.diagnostic.status))engineSiteFail(ENGINE_STORYBOARD_HELD);
       let design: string;
       let photo: { image: AuditionImage; asset: EnginePrivateAsset } | null = null;
       if (snapshot.appearance.kind === 'private_photo') {
@@ -319,7 +319,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         const repaired=await prepareEngineBoundRepair(runtime,snapshot,source,ports,parent,existing,final);
         bindingRepair=repaired.repair;final={diagnostic:repaired.diagnostic,draft:repaired.draft,bindingParent:repaired.bindingParent};
       }
-      if(!engineStoryboardSupported(final.diagnostic.status))engineSiteFail('engine_storyboard_held');
+      if(!engineStoryboardSupported(final.diagnostic.status))engineSiteFail(ENGINE_STORYBOARD_HELD);
       const companion = companionIdentityReference(snapshot.request.companion.id);
       const companionImage = { imageName: 'reference_companion.png', imageSha: companion.sha256 };
       const companionBytes = readFileSync(companion.file); put(companionImage, companionBytes);

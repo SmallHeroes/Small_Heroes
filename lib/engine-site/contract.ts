@@ -13,6 +13,7 @@ import {localAttemptExtensionPolicySchema} from './local-attempt-extension-polic
 import { SOURCE_CONCURRENCY_VERSION } from '@/lib/personal-wizard/storyboard-source-concurrency';
 
 export const ENGINE_SITE_PROTOCOL = 'engine-site/v1' as const;
+export const ENGINE_STORYBOARD_HELD = 'engine_storyboard_held' as const;
 export const ENGINE_SITE_FRAMES = Object.freeze([0, 1, 2, 3, 4, 5, 6, 7, 8]);
 export const digestSchema = z.string().regex(/^[a-f0-9]{64}$/);
 export const identifierSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/);

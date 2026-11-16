@@ -2,12 +2,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { canonicalHash } from '@/lib/canonical-json';
 import { engineTestDb } from './engine-test-db';
 import { startEnginePersonalJob, loadEngineOrderSnapshot } from '../personal-jobs';
-import { engineRecipeSteps, assertEnginePolicyCurrent, configuredEngineSpendPolicy, type EngineSpendPolicy } from '../platform-policy';
+import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, type EngineSpendPolicy } from '../platform-policy';
 import { parseEngineCheckpoint, runEngineDurableInvocation, ENGINE_CHUNK_BUDGET_MS, ENGINE_LONG_BUDGET_MS, type PreparedEngineCall } from '../durable-worker';
 import { inspectEngineOrderMeter } from '../order-meter';
 import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
-import { syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
+import { syntheticEngineOrderInput, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
+import type { EngineRuntime } from '../durable-worker';
+import { ENGINE_STORYBOARD_HELD, engineSiteFail } from '../contract';
+import { decideEngineInfrastructure, readEngineInfrastructureReview } from '../infrastructure-review';
+import { readQaStoryboardReviews } from '../qa-storyboard-reviews';
+import { STORYBOARD_BOOK_CHECKS, STORYBOARD_FRAME_CHECKS } from '@/lib/personal-wizard/storyboard';
 import { readEnginePrivateBytes, loadEnginePrivateAsset } from '../private-assets';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
 import { prepareEngineResponse } from '../provider-plans';
@@ -16,16 +21,29 @@ const policy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sour
   paidProviderActivation: 'owner_approved_live_personal_orders' };
 const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
 afterEach(async () => { for (const s of stores.splice(0)) await s.pg.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
-async function setup(approvedPolicy = policy) {
+async function setup(approvedPolicy = policy, fictional = false) {
   const s = await engineTestDb(); stores.push(s);
   const objects = new Map<string, Buffer>();
   const storage: EnginePrivateStorage = { put: async (key, bytes) => { objects.set(key, bytes); }, read: async key => objects.get(key)!, sign: async () => { throw Error('not_used'); } };
+
+  if (fictional) {
+    for (const [key, value] of Object.entries(syntheticEngineQaEnv())) vi.stubEnv(key, value);
+    vi.stubEnv('ENGINE_SITE_QA_PAYMENT', 'fake');
+    const qa = prepareEngineOrder({ ...syntheticEngineOrderInput('dad_v2'), fictionalQa: true }, s.parent, resolveEngineWizardOptions());
+    await s.pg.query('UPDATE "WizardSession" SET "sessionId"=$1,data=$2 WHERE id=$3',
+      [qa.sessionId, JSON.stringify({ ...qa.snapshot, inputSha256: qa.inputSha256 }), 'synthetic_session']);
+    await s.pg.exec('ALTER TABLE "Order" ADD COLUMN "paymentId" text, ADD COLUMN "userId" text, ADD COLUMN "selectedVoice" text');
+    await s.pg.query('UPDATE "Order" SET "paymentId"=$1, "userId"=$2, "selectedVoice"=$3 WHERE id=$4',
+      ['qa_fake:synthetic_order', s.parent.id, 'dad_v2', 'synthetic_order']);
+    await s.pg.query('UPDATE "Order" SET "paymentProvider"=$1, "paymeTransactionId"=NULL, data=data || $2::jsonb WHERE id=$3',
+      ['qa_fake', JSON.stringify({ storySourceHash: qa.inputSha256, selectedVoice: 'dad_v2', paymentId: 'qa_fake:synthetic_order' }), 'synthetic_order']);
+  }
   await startEnginePersonalJob(s.db, 'synthetic_order', approvedPolicy);
   const checkpoint = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
-  const execute = vi.fn(async () => ({ kind: 'completed' as const, result: { output: { synthetic: true }, raw: { synthetic: true }, estimatedMicroUsd: 20 } }));
+  const execute = vi.fn<PreparedEngineCall['execute']>(async () => ({ kind: 'completed' as const, result: { output: { synthetic: true }, raw: { synthetic: true }, estimatedMicroUsd: 20 } }));
   const plan = (step = 'page_0_0', requiredMs = 60_000): PreparedEngineCall => {
     const wire = { synthetic: true, step };
-    return { wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: engineRecipeSteps().find(s => s.id === step)!.maximumMicroUsd }, requiredMs, execute };
+    return { wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: checkpoint.authority.budget.steps.find(s => s.id === step)!.maximumMicroUsd }, requiredMs, execute };
   };
   const invoke = (recipe: Parameters<typeof runEngineDurableInvocation>[2]['recipe'], extra: Partial<Parameters<typeof runEngineDurableInvocation>[2]> = {}) =>
     runEngineDurableInvocation(s.db, 'synthetic_order', { storage, executor: 'chunk', recipe, assertAdmission: async () => {}, ...extra });
@@ -205,6 +223,54 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
     expect(calls).toEqual([undefined, 'resp_synthetic']);
     expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 1, knownEstimateMicroUsd: 30, blocked: false });
   });
+
+  it('parks an exhausted storyboard on its first quality hold, with no redrive, and shows only its bound QA reviews', async () => {
+    const s = await setup(hostedPolicy, true);
+    const checks = STORYBOARD_FRAME_CHECKS.map(category => ({ category, verdict: 'supported', observation: 'Supported' }));
+    const output = {
+      sourceDigest: 'a'.repeat(64), storyboardDigest: 'b'.repeat(64),
+      bookChecks: STORYBOARD_BOOK_CHECKS.map(category => ({ category, verdict: 'supported', observation: 'Supported' })),
+      frames: Array.from({ length: 9 }, (_, pageNumber) => ({ pageNumber,
+        checks: pageNumber !== 4 ? checks : checks.map(c => c.category === 'physical_state'
+          ? { ...c, verdict: 'uncertain', observation: 'The chosen moment does not establish the object’s position.' } : c),
+      })),
+    };
+    s.execute.mockResolvedValueOnce({ kind: 'completed', result: { output, raw: { synthetic: true }, estimatedMicroUsd: 20 } });
+    const run = async (r: EngineRuntime) => {
+      await r.call(s.plan('initial_storyboard_review'));
+      engineSiteFail(ENGINE_STORYBOARD_HELD);
+    };
+    expect(await s.invoke(run)).toMatchObject({ kind: 'held', code: ENGINE_STORYBOARD_HELD, terminalWritten: false });
+    const job = await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } });
+    const checkpoint = parseEngineCheckpoint(job!.pipelineCache);
+    expect(checkpoint.phase).toBe('operator');
+    expect(checkpoint.recovery).toBeUndefined();
+    const view = (await readEngineInfrastructureReview(s.db, 'synthetic_order'))!;
+    expect(view).toMatchObject({ canResume: false, code: ENGINE_STORYBOARD_HELD, resumeBlockedReason: ENGINE_STORYBOARD_HELD });
+    await expect(decideEngineInfrastructure(s.db, 'synthetic_order', {
+      action: 'resume', expectedHoldSha256: view.holdSha256, idempotencyKey: 'no-storyboard-replay', reason: 'Synthetic QA',
+    }, s.parent.id)).rejects.toThrow(ENGINE_STORYBOARD_HELD);
+
+    const storage = vi.fn(() => s.storage);
+    const read = (actor = s.parent.id, origin = syntheticQaOrigin) =>
+      readQaStoryboardReviews(s.db, storage, 'synthetic_order', actor, origin);
+    expect(await read('different_operator')).toBeUndefined();
+    expect(await read(s.parent.id, 'https://other.example.invalid')).toBeUndefined();
+    expect(storage).not.toHaveBeenCalled();
+    expect(await read()).toEqual([{ step: 'initial_storyboard_review', findings: [{
+      scope: 'page', pageNumber: 4, category: 'physical_state', verdict: 'uncertain',
+      observation: 'The chosen moment does not establish the object’s position.',
+    }] }]);
+
+    storage.mockReturnValueOnce({ ...s.storage, read: async () => Buffer.from('{}') });
+    expect(await read()).toEqual([{ step: 'initial_storyboard_review', findings: null }]);
+    expect(await s.invoke(run)).toMatchObject({ kind: 'busy' });
+    expect(s.execute).toHaveBeenCalledTimes(1);
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({
+      logicalCalls: 1, knownEstimateMicroUsd: 20, pendingCalls: 0,
+    });
+  });
+
   it('UNKNOWN transport stops with no automatic paid retry', async () => {
     const s = await setup(); s.execute.mockRejectedValueOnce(Error('synthetic_timeout'));
     expect(await s.invoke(async r => { await r.call(s.plan()); })).toMatchObject({ kind: 'held' });

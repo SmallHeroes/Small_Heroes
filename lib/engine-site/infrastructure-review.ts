@@ -3,7 +3,7 @@ import type { Prisma,PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
 import { runAtomicOperation,hashOperationPayload } from '@/lib/generation-pipeline/atomic-operation';
-import { identifierSchema,digestSchema,engineOrderAuthoritySchema,engineSiteFail } from './contract';
+import { identifierSchema,digestSchema,ENGINE_STORYBOARD_HELD,engineOrderAuthoritySchema,engineSiteFail } from './contract';
 import { lockEngineOrder,inspectEngineOrderMeter } from './order-meter';
 import { parseEngineCheckpoint } from './durable-worker';
 import { assertEnginePrivateDatabase } from './private-assets';
@@ -30,6 +30,7 @@ async function state(tx:Tx,orderId:string) {
 }
 async function snapshot(db:PrismaClient,orderId:string) {return db.$transaction(async tx=>{await lockEngineOrder(tx,orderId);return state(tx,orderId);});}
 async function resumeAllowed(db:PrismaClient,s:Awaited<ReturnType<typeof state>>) {
+  if (s.order.lastError === ENGINE_STORYBOARD_HELD) return {allowed:false,reason:ENGINE_STORYBOARD_HELD};
   try {
     if(s.job&&engineAbsoluteDeadlineExpired(s.job.createdAt))return {allowed:false,reason:'engine_operator_absolute_deadline'};
     if(s.job?.lockedBy&&s.job.leaseExpiresAt&&s.job.leaseExpiresAt>new Date())return {allowed:false,reason:'engine_operator_active_lease'};

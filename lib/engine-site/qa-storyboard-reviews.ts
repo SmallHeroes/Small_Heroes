@@ -1,0 +1,64 @@
+import 'server-only';
+import type { PrismaClient } from '@prisma/client';
+import { z } from 'zod';
+import { canonicalHash } from '@/lib/canonical-json';
+import {
+  calibrationStoryboardReviewSchema, claimBasisStoryboardReviewSchema, impactStoryboardReviewSchema,
+  personalStoryboardReviewSchema, sceneRelationsStoryboardReviewSchema,
+} from '@/lib/personal-wizard/storyboard';
+import { storyboardRepairFindings, type StoryboardRepairFinding } from '@/lib/personal-wizard/storyboard-repair';
+import { authorityDigest, ENGINE_STORYBOARD_HELD } from './contract';
+import { CUSTOMER_STORYBOARD_REPAIR_STEPS } from './current-engine-policy';
+import { parseEngineCheckpoint } from './durable-worker';
+import { readEngineCallResult } from './order-meter';
+import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
+import type { EnginePrivateStorage } from './private-storage';
+import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope } from './qa-order-policy';
+import { ENGINE_BOUND_REPAIR_REVIEW_STEP, ENGINE_BOUND_REVIEW_STEP } from './storyboard-binding-policy';
+
+const steps = [
+  'initial_storyboard_review', ...CUSTOMER_STORYBOARD_REPAIR_STEPS.map(step => step + '_review'),
+  'prep_storyboard_0_review', ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP,
+];
+
+const archivedReview = z.union([
+  personalStoryboardReviewSchema, impactStoryboardReviewSchema, claimBasisStoryboardReviewSchema,
+  calibrationStoryboardReviewSchema, sceneRelationsStoryboardReviewSchema,
+]);
+
+export type QaStoryboardReview = { step: string; findings: StoryboardRepairFinding[] | null };
+
+/** An operator's view of the existing receipts, using the same finding projection as the repair input. */
+export async function readQaStoryboardReviews(db: PrismaClient, storage: () => EnginePrivateStorage,
+  orderId: string, actorId: string, origin: string): Promise<QaStoryboardReview[] | undefined> {
+  const qa = engineQaScope();
+  if (qa?.payment !== 'fake' || qa.parentId !== actorId || qa.origin !== origin) return;
+  const order = await db.order.findUnique({ where: { id: orderId }, include: { wizardSession: true, generationJob: true } });
+  if (order?.status !== 'needs_human_qa' || order.deliveryHoldReason !== 'engine_site_hold:infrastructure' ||
+      order.lastError !== ENGINE_STORYBOARD_HELD ||
+      order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER ||
+      !engineOrderPaymentAccepted(order, order.wizardSession?.sessionId) || !order.generationJob) return;
+  const cp = parseEngineCheckpoint(order.generationJob.pipelineCache);
+  if (cp.phase !== 'operator' || cp.authority.orderId !== orderId || cp.ownerId !== actorId) return;
+
+  return Promise.all(steps.filter(step => cp.calls[step]).map(async step => {
+    const call = cp.calls[step];
+    try {
+      const settled = await readEngineCallResult(db, cp.authority, step);
+      if (!call.settled || !settled?.completed || !settled.privateResultAssetId ||
+          settled.privateResultAssetId !== call.resultAssetId || settled.wireSha256 !== call.wireSha256 ||
+          settled.step !== step || settled.authoritySha256 !== authorityDigest(cp.authority) ||
+          settled.estimatedMicroUsd === null) return { step, findings: null };
+      const asset = await loadEnginePrivateAsset(db, settled.privateResultAssetId);
+      if (asset.kind !== 'receipt' || asset.orderId !== orderId || asset.ownerId !== cp.ownerId ||
+          asset.draftId !== cp.draftId || asset.contentType !== 'application/json') return { step, findings: null };
+      const saved = JSON.parse((await readEnginePrivateBytes(storage(), asset)).toString('utf8'));
+      if (canonicalHash(saved) !== settled.receiptSha256 || saved.wireSha256 !== call.wireSha256 ||
+          saved.completed !== true || saved.result?.estimatedMicroUsd !== settled.estimatedMicroUsd)
+        return { step, findings: null };
+      return { step, findings: storyboardRepairFindings(archivedReview.parse(saved.result.output)) };
+    } catch {
+      return { step, findings: null };
+    }
+  }));
+}

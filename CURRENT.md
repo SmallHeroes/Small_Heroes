@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-16 — Hosted Wizard storyboard hold and review evidence
+
+- The protected QA order `cmwj2tcjo0002l808ao9p20rp` reached `engine_storyboard_held` after one storyboard and two chained repairs, each reviewed. Its 10 provider calls settled at an estimated 957,700 microUSD with none unresolved. The worker misclassified the same saved decision as a transient failure and reached its three-failure operator limit. The order produced no book assets. The exact semantic findings are in the private reviews and remained inaccessible from the external SQL read and browser session during this investigation.
+- A known storyboard quality hold goes directly to the existing operator state without automatic replay. Ordinary infrastructure resume refuses that stop code, including an existing hold. The allowlisted fictional QA order owner can see the archived observations through the operator view at the configured protected origin. Before returning an observation the server verifies the settled meter record, request hash, private asset ownership and hash, and archived review schema. Failure to read the evidence remains visible. Repair limits, prompts, verdicts and the spend policy stay intact.
+- Local checks on synthetic data cover no redrive, resume refusal, the saved review display, wrong actor or origin, tampered bytes, and existing unknown-charge behavior. The first five-spec run had 30 pass and one failure from missing fake-payment columns in the PGlite fixture. The corrected durable-worker run passed 18/18 (including the new control); the other four specs passed 13/13. Root and story TypeScript both exited 0. Full repository check was not run. Independent QA is required before a hosted rollout. [Decision and evidence](<C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/qa-hosted-storyboard-hold-20261116/DECISION.md>)
+
+
 ## 2026-11-15 — One hosted locations sheet correction and a visible QA hold
 
 - The protected queued QA profile can explicitly select `hosted-locations-repair/v1`. A settled first locations verdict that is supported or detail-only is used directly. A fully bound, material and correctable defect can use one LOW edit and one review of the new image. Source requirements drive the edit. Both candidates, raw reviews and the accepted sibling binding remain in the evidence chain. A repeat of the rejected image or a failed corrected review stops before any frame.

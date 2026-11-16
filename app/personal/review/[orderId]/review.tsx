@@ -1,5 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
+import type { QaStoryboardReview } from '@/lib/engine-site/qa-storyboard-reviews';
+const STORYBOARD_HOLD_CODE = 'engine_storyboard_held';
 type PaymentCase={caseId:string;noticeSha256:string;code:string;createdAt:string};
 export function PaymentNoticeList({cases,dismiss,disabled}:{cases:PaymentCase[];dismiss:(item:PaymentCase)=>void;disabled:boolean}){
  return cases.length?<section aria-label="התראות אימות תשלום"><h2>התראות אימות תשלום</h2><p>סגירת התראה מתעדת טיפול בלבד; היא אינה מאשרת תשלום או מסירת ספר.</p>
@@ -9,7 +11,7 @@ type BookReview = { kind?: 'book'; paymentCases?:PaymentCase[]; bookSha256: stri
   policy: { mode: 'required' | 'off' }; readiness: string; holdReason: string | null; previewUrl: string; pdfUrl: string;
   history: { actorId: string; decidedAt: string; decision: string; bookSha256: string; reason: string }[] };
 type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];holdSha256:string;canResume:boolean;resumeBlockedReason?:string|null;holdReason:string;code:string;caseId:string|null;
-  actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
+  storyboardReviews?: QaStoryboardReview[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
 type Review=BookReview|InfrastructureReview|PaymentProofReview;
 export function PersonalBookReview({ orderId }: { orderId: string }) {
@@ -47,6 +49,23 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     <h1>אימות התשלום דורש בדיקה</h1><p>הספק או ההודעה החתומה לא עברו את בדיקת ההתאמה להזמנה. אין כאן אישור תשלום או הרשאה ליצירת ספר.</p>
     <p>יש לבדוק את הגדרות ערוץ התשלום ואת הרשומה המאומתת של הספק. הוכחה תקינה במסלול הרגיל תסגור התראות על ניסיון התשלום; התראה על חיוב נוסף דורשת טיפול מתועד נפרד.</p>
     <label>סיבה מתועדת לסגירת ההתראה <input value={reason} onChange={event=>setReason(event.target.value)}/></label>{notices}<p role="status">{message}</p><a href="/personal/review">חזרה לתור המפעיל</a>
+  </main>;
+
+  if(data?.kind==='infrastructure' && data.code===STORYBOARD_HOLD_CODE)return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
+    <h1>לוח האיורים דורש תיקון</h1>{notices}<p role="status">{message}</p>
+    <p>הביקורת על לוח האיורים עצרה את ההזמנה. חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
+    {data.storyboardReviews?.length ? data.storyboardReviews.map(({step, findings}, index, reviews) =>
+      <details key={step} open={index===reviews.length-1}>
+        <summary>{'ביקורת ' + (index+1) + ' מתוך ' + reviews.length}</summary>
+        {findings===null ? <p>ממצאי הביקורת השמורה אינם זמינים כרגע.</p>
+          : findings.length ? <ul>{findings.map((finding, i) => <li key={i}>
+            {finding.scope==='book' ? 'כל הספר' : finding.pageNumber===0 ? 'כריכה' : 'עמוד ' + finding.pageNumber}
+            {' · '}{finding.verdict==='contradiction' ? 'סתירה' : 'אי־ודאות'}{' · '}{finding.observation}
+          </li>)}</ul> : <p>בביקורת הזאת לא נרשמו סתירות או אי־ודאות.</p>}
+      </details>) : <p>ממצאי הביקורות השמורות אינם זמינים כרגע.</p>}
+    <label>סיבת הפעולה <textarea value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} rows={3}/></label>
+    <p><button disabled={busy||!reason.trim()} onClick={()=>void act('fail')}>עצירה והעברה להחזר</button></p>
+    <h2>פעולות מתועדות</h2><ol>{data.actions.map((r,n)=><li key={n}>{r.result.value.action} · {r.result.value.decidedAt} · {r.result.value.reason}</li>)}</ol>
   </main>;
   if(data?.kind==='infrastructure')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
     <h1>הזמנה שממתינה לטיפול בתקלת תשתית</h1>{notices}<p role="status">{message}</p><p>הספר נשמר ללא מסירה. סיבת העצירה: {data.code}</p>
