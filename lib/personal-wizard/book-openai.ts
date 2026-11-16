@@ -66,7 +66,7 @@ export function personalBookProviderSchema(call: BookVisualCall) {
       !call.context.calibrationContract || call.stage === 'review' && !call.context.reviewImpactPolicy)) throw new BookProviderError('book_provider_context');
   const located = <T extends z.AnyZodObject>(draft: T): T => {
     const schema = call.context.instanceDistinctionContract ? withLocationPopulations(draft) : draft;
-    const material=engine?.materialFunction?withMaterialFunction(schema):schema;
+    const material=engine?.materialFunction?withMaterialFunction(schema, engine.materialFunctionPolicy):schema;
     const concurrent=engine?.sourceConcurrency?withSourceConcurrency(material,call.context.narrativeSpreads+1):material;
     const related = engine?.sceneRelations
       ? withStoryboardSceneRelations(concurrent, call.context.narrativeSpreads + 1, engine.workpieceEdges) : concurrent;

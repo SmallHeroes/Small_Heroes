@@ -30,7 +30,8 @@ function input(snapshot:StorySnapshot, source:unknown, repair?:StoryboardRepair,
   true,true,true,true,true,true,true,true,true,(authority?enginePreparationContracts(authority):PREPARATION_CONTRACTS).engineContinuity,existing);
 }
 function scope(runtime:EngineRuntime){const c=runtime.checkpoint,a=c.authority;return {orderId:a.orderId,requestSha256:a.requestSha256,optionsSha256:a.optionsSha256,ownerId:c.ownerId,draftId:c.draftId,
- ...(a.storyboardConcurrencyPolicy?{storyboardConcurrencyPolicy:a.storyboardConcurrencyPolicy}:{})};}
+ ...(a.storyboardConcurrencyPolicy?{storyboardConcurrencyPolicy:a.storyboardConcurrencyPolicy}:{}),
+ ...(a.materialFunctionPolicy?{materialFunctionPolicy:a.materialFunctionPolicy}:{})};}
 /** The caller must have obtained source/initial through its live runtime or complete raw receipt replay.
  * This compiler rechecks the actual draft + bound review; a supplied diagnostic alone is never authority. */
 export function admitEngineBindingParent(runtime:EngineRuntime,snapshot:StorySnapshot,source:unknown,

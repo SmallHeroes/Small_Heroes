@@ -1,6 +1,6 @@
 import { runSimpleWizardBook } from '../simple-book-flow';
-import { personalBookProviderSchema } from '../book-openai';
-import { assertEngineContinuityOptions } from '../engine-continuity-contracts';
+import { personalBookProviderPayload, personalBookProviderSchema } from '../book-openai';
+import { assertEngineContinuityOptions, ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
 import { vi } from 'vitest';
 import { prepareSimpleStory, writeSimpleStory, type SimpleStoryDraft } from '../simple-story-engine';
 import { createCurrentSimpleStorySource } from '../simple-story-source';
@@ -133,7 +133,11 @@ describe('material/function production compiler and image projection (no provide
 
 
 describe('material/function actual diagnostic boundary with injected text transports only',()=>{
-  it.each([false,true])('propagates the contract across every await; held=%s',async held=>{
+  it.each([
+    { policy: undefined, held: false }, { policy: undefined, held: true },
+    { policy: ENTITY_MATERIAL_FUNCTION_V2, held: false }, { policy: ENTITY_MATERIAL_FUNCTION_V2, held: true },
+  ])('propagates the contract across every await, $policy held=$held', async ({ policy, held }) => {
+    const engineContinuity = { materialFunction: true as const, ...(policy ? { materialFunctionPolicy: policy } : {}) };
     const f=await personalStoryboardFixture(),options=textCanonOptions(resolvePersonalWizardOptions()),plan=f.result.plan;
     const prepared=prepareSimpleStory(f.request,options,'material-diagnostic-fixture');
     const draft:SimpleStoryDraft={title:plan.title,childGoal:plan.childGoal,companionWant:plan.companionWant,comicPromise:plan.comicPromise,
@@ -151,21 +155,114 @@ describe('material/function actual diagnostic boundary with injected text transp
     },{model:'claude-opus-5-5',reservedUsd:2});
     const writerResult=createCurrentSimpleStorySource(f.request,generated,records as {author:unknown;editor:unknown},options);
     const flags=Array(16).fill(undefined);flags[2]=true;flags[15]=true;
-    const source=prepareCurrentPersonalStoryboard(...([f.request,writerResult,options,...flags,{materialFunction:true}] as unknown as Parameters<typeof prepareCurrentPersonalStoryboard>));
+    const source=prepareCurrentPersonalStoryboard(...([f.request,writerResult,options,...flags,engineContinuity] as unknown as Parameters<typeof prepareCurrentPersonalStoryboard>));
     const annotated=structuredClone(f.draft) as any;
     for(const l of annotated.plan.locations)l.population=[];
-    for(const e of annotated.plan.continuity.entities){e.invariants.push({attribute:'kind',value:e.id==='hut'?'hut':'ribbon'});e.builtFrom=null;}
+    if (policy) annotated.plan.recurringProps[0].design = held ? 'a metal ribbon used as a magnet' : 'one red ribbon';
+    for (const e of annotated.plan.continuity.entities) {
+      e.invariants.push({ attribute: 'kind', value: e.id === 'hut' ? 'hut' : 'ribbon' });
+      if (policy) e.construction = { kind: e.id === 'ribbon' ? 'source_unspecified' : 'no_component_claim' };
+      else e.builtFrom = null;
+    }
     const book=compilePersonalStoryboard(source,annotated),review={...structuredClone(f.review),sourceDigest:book.sourceDigest,storyboardDigest:book.storyboardDigest};
-    if(held)Object.assign(review.bookChecks.find(c=>c.category==='continuity')!,{verdict:'contradiction',observation:'Source construction is not supported.'});
+    if(held)Object.assign(review.bookChecks.find(c=>c.category==='continuity')!,{verdict:'contradiction',observation: policy ? 'The invented magnetic material changes the action.' : 'Source construction is not supported.'});
     const generate=vi.fn(async(call:SimpleStoryboardDiagnosticCall)=>structuredClone(call.stage==='storyboard'?annotated:review));
     const result=await runSimpleStoryboardDiagnostic({request:f.request,writerResult,options,signal:new AbortController().signal,generate,
-      landmarkKindContract:true,instanceDistinctionContract:true,engineContinuity:{materialFunction:true}});
+      landmarkKindContract:true,instanceDistinctionContract:true,engineContinuity});
     expect(generate).toHaveBeenCalledTimes(2);
     expect(JSON.parse(generate.mock.calls[0][0].input).materialSourceSpans.p1).toBeDefined();
     expect(generate.mock.calls.every(([call])=>call.context.engineContinuity?.materialFunction)).toBe(true);
-    expect(generate.mock.calls[1][0].instructions).toContain('ENTITY MATERIAL/FUNCTION CONTRACT');
+    const [planner, reviewer] = generate.mock.calls.map(([call]) => call);
+    expect(reviewer.instructions).toContain('ENTITY MATERIAL/FUNCTION CONTRACT');
+    const wire = personalBookProviderPayload(planner, 'gpt-6.1-sol');
+    expect(JSON.stringify(wire.text.format)).toContain(policy ? '"construction"' : '"builtFrom"');
+    if (policy) {
+      const v2Rule = 'When the story leaves material or component makeup open';
+      expect(planner.instructions).toContain(v2Rule);
+      expect(reviewer.instructions).toContain(v2Rule);
+      expect(reviewer.instructions).not.toContain('Missing, invented or ambiguous lineage holds');
+      expect(JSON.parse(reviewer.input).materialFunction.unspecified).toEqual(['ribbon']);
+      expect(generate.mock.calls.every(([call]) => call.context.engineContinuity?.materialFunctionPolicy === policy)).toBe(true);
+    } else {
+      expect(reviewer.instructions).toContain('Missing, invented or ambiguous lineage holds');
+      expect(wire.instructions).not.toContain('source_unspecified');
+    }
     expect(JSON.parse(generate.mock.calls[1][0].input).materialFunction).toEqual(book.materialFunction);
     expect(result.status).toBe(held?'held_contradiction':'review_supported');
     expect(result.framePackets.length).toBe(held?0:book.narrativeSpreads+1);
+  });
+});
+
+describe('entity-material-function/v2, source-unspecified construction', () => {
+  const engineContinuity = { materialFunction: true, materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 } as const;
+
+  it('compiles only the declared components and keeps explicit unspecified IDs', () => {
+    const annotations = [
+      { id: 'court', construction: { kind: 'source_bound', builtFrom: lineage() } },
+      { id: 'block', construction: { kind: 'source_unspecified' } },
+    ];
+    expect(compileMaterialFunction(plan, instances, texts, annotations, ENTITY_MATERIAL_FUNCTION_V2)).toEqual({
+      version: ENTITY_MATERIAL_FUNCTION_V2, entities: [{ id: 'court', builtFrom: lineage() }], unspecified: ['block'],
+    });
+    for (const invalid of [rows(), annotations.slice(0, 1), [...annotations, annotations[1]],
+      [{ id: 'court', construction: { kind: 'source_unspecified', builtFrom: lineage() } }, annotations[1]],
+      [{ id: 'court', construction: { kind: 'source_bound', builtFrom: lineage([{ entityId: 'missing' }]) } }, annotations[1]],
+      [{ id: 'court', construction: { kind: 'source_bound', builtFrom: { ...lineage(), evidence: { citation: 'p1:s1', quote: 'A different sentence.' } } } }, annotations[1]]]) {
+      expect(() => compileMaterialFunction(plan, instances, texts, invalid, ENTITY_MATERIAL_FUNCTION_V2)).toThrow(E);
+    }
+    expect(() => compileMaterialFunction(plan, instances, texts, annotations)).toThrow(E);
+    expect(() => assertEngineContinuityOptions({ materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 }, true)).toThrow('engine_continuity_policy');
+    expect(() => materialRenderAppendix({ materialFunction: {
+      version: ENTITY_MATERIAL_FUNCTION_V2, entities: [{ id: 'court', builtFrom: lineage() }], unspecified: ['court'],
+    } })).toThrow('personal_storyboard_material_function_coverage');
+  });
+
+  it('keeps the same declaration in review and scopes both sheets and pages without inventing a material check', async () => {
+    const f = await personalStoryboardFixture(), options = resolvePersonalWizardOptions();
+    const prepare = (policy: typeof engineContinuity | { materialFunction: true }) => {
+      const args: Parameters<typeof preparePersonalStoryboard> = [f.request, f.result, options];
+      args[5] = true; // landmarkKindContract
+      args[18] = true; // instanceDistinctionContract
+      args[19] = policy;
+      return preparePersonalStoryboard(...args);
+    };
+    const v1Source = prepare({ materialFunction: true }), source = prepare(engineContinuity);
+    const draft = structuredClone(f.draft) as any;
+    for (const location of draft.plan.locations) location.population = [];
+    draft.plan.recurringProps[0].design = 'one red ribbon';
+    for (const e of draft.plan.continuity.entities) {
+      e.invariants.push({ attribute: 'kind', value: e.id === 'hut' ? 'hut' : 'ribbon' });
+      e.construction = { kind: e.id === 'ribbon' ? 'source_unspecified' : 'no_component_claim' };
+    }
+    const book = compilePersonalStoryboard(source, draft);
+    const oldDraft = structuredClone(splitMaterialFunction(draft, ENTITY_MATERIAL_FUNCTION_V2).draft) as typeof draft;
+    for (const e of oldDraft.plan.continuity.entities) e.builtFrom = null;
+    const v1 = compilePersonalStoryboard(v1Source, oldDraft);
+    expect(v1.materialFunction).toEqual({ version: ENTITY_MATERIAL_FUNCTION_VERSION, entities: [] });
+    expect(book.plan).toEqual(v1.plan);
+    expect(book.sourceDigest).not.toBe(v1.sourceDigest);
+    expect(book.storyboardDigest).not.toBe(v1.storyboardDigest);
+    expect(() => compilePersonalStoryboard(v1Source, draft)).toThrow();
+    expect(() => compilePersonalStoryboard(source, oldDraft)).toThrow();
+    const mixed = structuredClone(draft);
+    mixed.plan.continuity.entities[0].builtFrom = null;
+    expect(() => compilePersonalStoryboard(source, mixed)).toThrow();
+    const oldReview = { ...f.review, sourceDigest: v1.sourceDigest, storyboardDigest: v1.storyboardDigest };
+    expect(() => storyboardReviewDisposition(book, oldReview)).toThrow();
+
+    const packet = { version: ENTITY_MATERIAL_FUNCTION_V2, entities: [], unspecified: ['ribbon'] };
+    expect(personalStoryboardReviewInput(book).materialFunction).toEqual(packet);
+    expect(book.plan.continuity!.entities.find(e => e.id === 'hut')?.invariants).toContainEqual({ attribute: 'material', value: 'wood' });
+    const designs = simpleReferenceDesigns(book, true, true, f.result.manuscript.pages.map(p => p.text), true);
+    const entities = auditionSheetContext('entities', designs.entities);
+    const locations = auditionSheetContext('locations', designs.locations);
+    expect(entities.context.materialFunction).toEqual(packet);
+    expect(locations.context.materialFunction).toEqual({ ...packet, unspecified: [] });
+    expect(materialRenderAppendix(entities.context)).toContain('visually neutral surface');
+    expect(auditionJudgeInstruction('sheet', entities.context)).toContain('ordinary paint, shading or texture alone');
+    expect(auditionPageChecks(book, 0, 'synthetic companion').materialFunction).toEqual(packet);
+    const hidden = auditionPageChecks(book, 2, 'synthetic companion');
+    expect(hidden.materialFunction).toEqual({ ...packet, unspecified: [] });
+    expect(hidden.requirementIds).not.toContain('material:ribbon');
   });
 });

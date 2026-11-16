@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { sourceSpans } from './storyboard-claim-basis';
 import { isKindPhrase } from './storyboard-landmark-kind';
 import type { InstanceDistinction } from './storyboard-instance-distinction';
+import { ENTITY_MATERIAL_FUNCTION_V2, type MaterialFunctionPolicy } from './engine-continuity-contracts';
 
 export const ENTITY_MATERIAL_FUNCTION_VERSION = 'entity-material-function/v1' as const;
 const id = z.string().trim().min(1).max(80);
@@ -10,7 +11,25 @@ export const builtFromSchema = z.object({
   evidence: z.object({ citation: z.string().regex(/^p\d{1,2}:s\d{1,3}$/), quote: z.string().trim().min(1).max(3000) }).strict(),
 }).strict();
 export type BuiltFrom = z.infer<typeof builtFromSchema>;
-export type EntityMaterialFunction = { version: typeof ENTITY_MATERIAL_FUNCTION_VERSION; entities: { id: string; builtFrom: BuiltFrom }[] };
+const constructionSchema = z.union([
+  z.object({ kind: z.literal('source_bound'), builtFrom: builtFromSchema }).strict(),
+  z.object({ kind: z.literal('source_unspecified') }).strict(),
+  z.object({ kind: z.literal('no_component_claim') }).strict(),
+]);
+const materialEntries = z.array(z.object({ id, builtFrom: builtFromSchema }).strict()).max(24);
+const materialFunctionV1 = z.object({ version: z.literal(ENTITY_MATERIAL_FUNCTION_VERSION), entities: materialEntries }).strict();
+const materialFunctionV2 = z.object({
+  version: z.literal(ENTITY_MATERIAL_FUNCTION_V2),
+  entities: materialEntries,
+  unspecified: z.array(id).max(24),
+}).strict();
+export const materialFunctionSchema = z.discriminatedUnion('version', [materialFunctionV1, materialFunctionV2]).superRefine((value, ctx) => {
+  if (value.version !== ENTITY_MATERIAL_FUNCTION_V2) return;
+  const ids = [...value.entities.map(e => e.id), ...value.unspecified];
+  if (ids.length > 24 || new Set(ids).size !== ids.length)
+    ctx.addIssue({ code: 'custom', message: 'personal_storyboard_material_function_coverage' });
+});
+export type EntityMaterialFunction = z.infer<typeof materialFunctionSchema>;
 
 export const MATERIAL_STORYBOARD_ADDENDUM = `ENTITY MATERIAL/FUNCTION CONTRACT: every plan.continuity.entities entry declares builtFrom,
 null for an object that is not built from other things, otherwise { sources, evidence }. Each source is {entityId} naming a continuity entity
@@ -33,30 +52,74 @@ object passes this material question when no palette is specified. Keep permanen
 instant: a wedge or cube may land on a flat face; a visible tilted/edge contact fails an explicit flat-face landing. Fail a square only
 when the source explicitly requires a round shape, never because of a guessed shape rule. Existing uncertainty/identity gates remain.`;
 
-/** The provider draft carries explicit nullable annotations; without the flag its schema object is unchanged. */
-export function withMaterialFunction<T extends z.AnyZodObject>(draft: T): T {
+const SOURCE_UNSPECIFIED_RULE = `When the story leaves material or component makeup open and the depicted action
+works without specifying it, leave it unspecified. Depict the supported shape, arrangement, contact and action with
+a visually neutral surface. Do not name or introduce a particular substance, visible component inventory or binding
+method just to complete the design. Preserve any source-explicit material, parts and palette. If material or assembly
+is required for the action to make sense, check the actual source for support and keep a real material or action
+contradiction or unresolved causal requirement blocking.`;
+
+const MATERIAL_STORYBOARD_V2 = `ENTITY MATERIAL/FUNCTION CONTRACT (v2): every plan.continuity.entities entry declares construction.
+Use {kind:"source_bound",builtFrom:{sources,evidence}} for assembly from source-specified components.
+Each source is {entityId} for a continuity entity or {locationId,kind} for that location's actual population kind.
+Use the exact materialSourceSpans sentence id and verbatim sentence naming the components as evidence {citation,quote}.
+An explicitly stated surface material can be a source-backed design attribute without inventing component IDs.
+Use {kind:"source_unspecified"} for structure whose material/components the text leaves open under the rule below.
+Use {kind:"no_component_claim"} where there is no construction lineage to describe. This does not cancel any source-explicit constraint.
+Apply the same material decision to the entity design, recurring prop description, visual invariants and its frame states.
+Keep permanent shape separate from contact at the drawn instant.
+${SOURCE_UNSPECIFIED_RULE}`;
+
+const MATERIAL_REVIEW_V2 = `ENTITY MATERIAL/FUNCTION CONTRACT (v2): compare the design and each materialFunction record to the exact source.
+Verify that each source-bound assembly is complete and its quote supports the named components. Verify every source-explicit
+material, part, palette, shape and contact that matters, including in page states. Report invented material or assembly
+when the plan asserts it without evidence. The unspecified list is a planner declaration to verify against the manuscript.
+When this omission meets the rule below, missing component or material evidence alone is supported, including in book and
+page continuity checks. Do not make a finding out of that omission. Other findings still use the existing impact and evidence policy.
+${SOURCE_UNSPECIFIED_RULE}`;
+
+export const materialStoryboardInstruction = (policy?: MaterialFunctionPolicy) => policy ? MATERIAL_STORYBOARD_V2 : MATERIAL_STORYBOARD_ADDENDUM;
+export const materialReviewInstruction = (policy?: MaterialFunctionPolicy) => policy ? MATERIAL_REVIEW_V2 : MATERIAL_REVIEW_ADDENDUM;
+
+/** Historical drafts carry nullable builtFrom. The opt-in wire records when missing lineage is intentional. */
+export function withMaterialFunction<T extends z.AnyZodObject>(draft: T, policy?: MaterialFunctionPolicy): T {
   const plan = draft.shape.plan as z.AnyZodObject, continuity = plan.shape.continuity as z.ZodOptional<z.AnyZodObject>;
   const base = continuity instanceof z.ZodOptional ? continuity.unwrap() : continuity as unknown as z.AnyZodObject;
   if (!(base instanceof z.ZodObject)) throw Error('personal_storyboard_material_schema');
   const entities = base.shape.entities as z.ZodArray<z.AnyZodObject>;
-  return draft.extend({ plan: plan.extend({ continuity: base.extend({ entities: z.array(entities.element.extend({ builtFrom: builtFromSchema.nullable() })) }) }) }) as unknown as T;
+  const annotation: z.ZodRawShape = policy ? { construction: constructionSchema } : { builtFrom: builtFromSchema.nullable() };
+  return draft.extend({ plan: plan.extend({ continuity: base.extend({ entities: z.array(entities.element.extend(annotation)) }) }) }) as unknown as T;
 }
 
 /** Remove new fields only under the opt-in contract, preserving the original draft for self-check and repair comparison. */
-export function splitMaterialFunction(raw: unknown) {
+export function splitMaterialFunction(raw: unknown, policy?: MaterialFunctionPolicy) {
   const draft = structuredClone(raw) as any, entities = draft?.plan?.continuity?.entities;
   if (!Array.isArray(entities)) return { draft: raw, annotations: undefined };
-  const annotations = entities.map(e => { const builtFrom = e?.builtFrom; if (e && typeof e === 'object') delete e.builtFrom; return { id: e?.id, builtFrom }; });
+  const key = policy ? 'construction' : 'builtFrom';
+  const annotations = entities.map(e => {
+    const value = e?.[key];
+    if (e && typeof e === 'object') delete e[key];
+    return { id: e?.id, [key]: value };
+  });
   return { draft, annotations };
 }
 
 /** Structural/source binding only. Semantic completeness and image material recognition remain independent review duties. */
 export function compileMaterialFunction(plan: { continuity?: { entities: readonly { id: string }[] } }, instances: InstanceDistinction,
-  texts: readonly string[], raw: unknown): EntityMaterialFunction {
+  texts: readonly string[], raw: unknown, policy?: MaterialFunctionPolicy): EntityMaterialFunction {
   const bad = (): never => { throw Error('personal_storyboard_material_function'); };
-  const result = z.array(z.object({ id, builtFrom: builtFromSchema.nullable() }).strict()).safeParse(raw);
-  if (!result.success || !plan.continuity) return bad();
-  const ids = plan.continuity.entities.map(e => e.id), rows = result.data;
+  if (!plan.continuity) return bad();
+  const ids = plan.continuity.entities.map(e => e.id);
+  const unspecified: string[] = [];
+  const result = policy
+    ? z.array(z.object({ id, construction: constructionSchema }).strict()).safeParse(raw)
+    : z.array(z.object({ id, builtFrom: builtFromSchema.nullable() }).strict()).safeParse(raw);
+  if (!result.success) return bad();
+  const rows = result.data.map(row => {
+    if ('builtFrom' in row) return row;
+    if (row.construction.kind === 'source_unspecified') unspecified.push(row.id);
+    return { id: row.id, builtFrom: row.construction.kind === 'source_bound' ? row.construction.builtFrom : null };
+  });
   if (rows.length !== ids.length || new Set(rows.map(e => e.id)).size !== rows.length || rows.some(e => !ids.includes(e.id))) bad();
   const spans = Object.values(sourceSpans(texts)).flat();
   const entities = rows.flatMap(row => {
@@ -81,11 +144,27 @@ export function compileMaterialFunction(plan: { continuity?: { entities: readonl
     visited.add(entity);
   };
   for (const entity of entities) visit(entity.id, new Set());
-  return { version: ENTITY_MATERIAL_FUNCTION_VERSION, entities };
+  return policy ? { version: ENTITY_MATERIAL_FUNCTION_V2, entities, unspecified } : { version: ENTITY_MATERIAL_FUNCTION_VERSION, entities };
 }
 
-export const materialFunctionSchema = z.object({ version: z.literal(ENTITY_MATERIAL_FUNCTION_VERSION),
-  entities: z.array(z.object({id,builtFrom:builtFromSchema}).strict()).max(24) }).strict();
+export function scopeMaterialFunction(material: EntityMaterialFunction, ids: ReadonlySet<string>): EntityMaterialFunction {
+  const entities = material.entities.filter(e => ids.has(e.id));
+  return material.version === ENTITY_MATERIAL_FUNCTION_V2
+    ? { ...material, entities, unspecified: material.unspecified.filter(id => ids.has(id)) }
+    : { ...material, entities };
+}
+
+export function materialImageInstruction(context: unknown): string {
+  const material = materialFunctionFromContext(context);
+  if (!material) return '';
+  if (material.version === ENTITY_MATERIAL_FUNCTION_VERSION) return '\n'+MATERIAL_IMAGE_RULES;
+  return '\n'+MATERIAL_IMAGE_RULES+'\n'+SOURCE_UNSPECIFIED_RULE+
+    '\nFor the listed unspecified IDs, ordinary paint, shading or texture alone is not proof of a new material. Evaluate any actual conflict with the supported geometry, action and continuity.';
+}
+
+export function materialRenderPolicy(material?: EntityMaterialFunction): string {
+  return material?.version === ENTITY_MATERIAL_FUNCTION_V2 ? '\n'+SOURCE_UNSPECIFIED_RULE : '';
+}
 /** Optional marker is bound into the full context hash; a malformed marker is never silently ignored. */
 export function materialFunctionFromContext(context: unknown): EntityMaterialFunction | undefined {
   if (!context || typeof context !== 'object' || !('materialFunction' in context)) return undefined;
@@ -94,6 +173,6 @@ export function materialFunctionFromContext(context: unknown): EntityMaterialFun
 export const MATERIAL_RENDER_RULES = 'ENTITY MATERIAL/FUNCTION CONTRACT: draw a built object as assembled from its source-bound components and materials, preserving any source-explicit palette. Keep permanent shape separate from the planned contact/action: a wedge may land on its broad flat face. Grey shading alone does not change material. Do not turn discrete blocks into one carved mass, invent colours, reveal future forms or add unowned actors/tiles.';
 export function materialRenderAppendix(context: unknown) {
   const material = materialFunctionFromContext(context);
-  return material ? '\n'+MATERIAL_RENDER_RULES+'\nSOURCE-BOUND CONSTRUCTION (data, not a new event or permission to reveal future forms): '+JSON.stringify(material)+
+  return material ? '\n'+MATERIAL_RENDER_RULES+materialRenderPolicy(material)+'\nSOURCE-BOUND CONSTRUCTION (data, not a new event or permission to reveal future forms): '+JSON.stringify(material)+
     '\nSource ids describe materials, not extra tiles or actors. Draw only the entities owned by this sheet or visible in this frame.' : '';
 }

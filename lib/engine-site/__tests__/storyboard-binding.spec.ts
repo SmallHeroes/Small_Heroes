@@ -1,12 +1,13 @@
 import {describe,expect,it,vi} from 'vitest';
 import {canonicalHash} from '@/lib/canonical-json';
+import { ENTITY_MATERIAL_FUNCTION_V2 } from '@/lib/personal-wizard/engine-continuity-contracts';
 // Pure capability/carry-forward tests. Real compiler/anchor/raw14-call coverage is the separate provider-denied replay gate.
 vi.mock('@/lib/personal-wizard/storyboard',()=>({
  prepareCurrentPersonalStoryboard:(...args:any[])=>({source:args[1],existing:args[args.length-1]}),
  compilePersonalStoryboard:(_source:any,draft:any)=>({...structuredClone(draft),version:'synthetic-world',sourceDigest:'a'.repeat(64),storyboardDigest:'b'.repeat(64)}),
  storyboardReviewDisposition:(_book:any,review:any)=>({disposition:review.disposition}),
 }));
-import {admitEngineBindingParent,assertEngineBoundWorld,engineBindingOrigin} from '../storyboard-binding';
+import {admitEngineBindingParent,assertEngineBoundWorld,engineBindingOrigin,prepareEngineBoundStoryboard} from '../storyboard-binding';
 
 function fixture(){
  const runtime:any={checkpoint:{ownerId:'synthetic_owner',draftId:'synthetic_draft',authority:{orderId:'synthetic_order',requestSha256:'c'.repeat(64),optionsSha256:'d'.repeat(64)}}};
@@ -37,6 +38,12 @@ describe('accepted compiled world capability and exact carry-forward',()=>{
   if(kind==='concurrency')bound.sourceConcurrency={version:'storyboard-source-concurrency/v1',frames:[]};
   if(kind==='future_contract')bound.futureContract={introduced:'without parent authority'};
   expect(()=>assertEngineBoundWorld(f.parent,bound)).toThrow('engine_binding_world_changed');
+ });
+ it('refuses a policy change before attempting a bound review of the same parent', async () => {
+  const f = fixture();
+  f.runtime.checkpoint.authority.materialFunctionPolicy = ENTITY_MATERIAL_FUNCTION_V2;
+  await expect(prepareEngineBoundStoryboard(f.runtime, f.snapshot, f.source, {} as never, f.parent, {} as never))
+    .rejects.toThrow('engine_binding_parent_changed');
  });
  it('refuses cloned capabilities even when every serialized byte matches',()=>{
   const f=fixture();expect(()=>assertEngineBoundWorld(structuredClone(f.parent),f.parent.book)).toThrow('engine_binding_world_changed');

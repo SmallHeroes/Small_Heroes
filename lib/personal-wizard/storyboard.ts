@@ -3,7 +3,7 @@ import { COMPANION_SCALE_VERSION, SCALE_STORYBOARD_ADDENDUM, validateCompanionSc
 import { assertEngineContinuityOptions, type EngineContinuityOptions } from './engine-continuity-contracts';
 import { SOURCE_CONCURRENCY_VERSION, SOURCE_CONCURRENCY_PLANNER_ADDENDUM, SOURCE_CONCURRENCY_DRAWN_RULE, withSourceConcurrency, validateSourceConcurrency,
   concurrencyKeys, concurrencyClaimRef, sourceConcurrencyRender, type SourceConcurrency } from './storyboard-source-concurrency';
-import { ENTITY_MATERIAL_FUNCTION_VERSION, MATERIAL_STORYBOARD_ADDENDUM, withMaterialFunction, splitMaterialFunction, compileMaterialFunction, type EntityMaterialFunction } from './storyboard-material-function';
+import { ENTITY_MATERIAL_FUNCTION_VERSION, materialStoryboardInstruction, withMaterialFunction, splitMaterialFunction, compileMaterialFunction, type EntityMaterialFunction } from './storyboard-material-function';
 import 'server-only';
 import { resolveSourceQuotes } from './source-quote-resolution';
 import { compileSceneRelations, sceneRelationPacket, sceneRelationRef, sceneRelationsPlannerInstructions,
@@ -140,7 +140,7 @@ const contractVersions = (f: ContractFlags) => [f.actorOwnedAppearance && 'actor
   f.reviewImpactPolicy && STORYBOARD_REVIEW_IMPACT_VERSION, f.preservation !== undefined && STORYBOARD_PRESERVATION_VERSION,
   f.claimBasisContract && CLAIM_BASIS_CONTRACT_VERSION, f.calibrationContract && STORYBOARD_CALIBRATION_VERSION,
   f.presenceContract && STORYBOARD_PRESENCE_VERSION, f.stateParityContract && STORYBOARD_STATE_PARITY_VERSION,
-  f.instanceDistinctionContract && INSTANCE_DISTINCTION_VERSION, f.engineContinuity?.materialFunction && ENTITY_MATERIAL_FUNCTION_VERSION, f.engineContinuity?.companionScale && COMPANION_SCALE_VERSION,
+  f.instanceDistinctionContract && INSTANCE_DISTINCTION_VERSION, f.engineContinuity?.materialFunction && (f.engineContinuity.materialFunctionPolicy ?? ENTITY_MATERIAL_FUNCTION_VERSION), f.engineContinuity?.companionScale && COMPANION_SCALE_VERSION,
   f.engineContinuity?.sourceConcurrency && SOURCE_CONCURRENCY_VERSION, f.engineContinuity?.sceneRelations && sceneRelationsVersion(f.engineContinuity.workpieceEdges)]
   .filter((v): v is string => typeof v === 'string').sort();
 /** An attempt's context: its contracts, the held candidate and review it corrects (none for a first plan) and the diagnosis it consumes. */
@@ -511,7 +511,7 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
   }
   // Instance distinction: each location's population is split off before the unchanged compilers (validated against their output below).
   // The raw draft itself stays the repair/self-check comparison input, so both sides of a comparison carry their populations.
-  const materialDraft = source.engineContinuity?.materialFunction ? splitMaterialFunction(rawDraft) : null;
+  const materialDraft = source.engineContinuity?.materialFunction ? splitMaterialFunction(rawDraft, source.engineContinuity.materialFunctionPolicy) : null;
   const located = source.instanceDistinctionContract ? splitLocationPopulations(materialDraft ? materialDraft.draft : rawDraft) : null;
   const planned = located ? located.draft : materialDraft ? materialDraft.draft : rawDraft;
   const object = planned && typeof planned === 'object' ? planned as Record<string, unknown> : null;
@@ -596,7 +596,7 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
   const landmarkKind = source.landmarkKindContract ? LANDMARK_KIND_CONTRACT_VERSION : undefined;
   // Instance distinction: structure checked here (populations, kinds, distinctions); completeness is the semantic review's (INSTANCE_REVIEW_ADDENDUM).
   const instances = located ? instanceDistinction(compiled.plan, compiled.sequence.mutableAttributes, located.populations) : undefined;
-  const materialFunction = materialDraft ? compileMaterialFunction(compiled.plan, instances!, texts, materialDraft.annotations) : undefined;
+  const materialFunction = materialDraft ? compileMaterialFunction(compiled.plan, instances!, texts, materialDraft.annotations, source.engineContinuity?.materialFunctionPolicy) : undefined;
   // Scene-location: an instruction contract only (the sequence compiler above already enforces the rule); the marker records it.
   const sceneLocation = source.sceneLocationContract ? SCENE_LOCATION_CONTRACT_VERSION : undefined;
   // Compiler rules: an instruction contract only (the compilers above already enforce every rule it states); the marker records it.
@@ -883,7 +883,7 @@ export const storyboardInstructions = (source: { actorOwnedAppearance?: true; mo
   if(source.engineContinuity?.sourceConcurrency!==undefined&&(source.engineContinuity.sourceConcurrency!==true||source.stateParityContract!==true||source.presenceContract!==true))fail('source_concurrency_policy');
   return (source.actorOwnedAppearance ? OWNED_STORYBOARD_INSTRUCTION : PERSONAL_STORYBOARD_INSTRUCTION) + (source.momentContract ? '\n' + MOMENT_STORYBOARD_ADDENDUM : '')
   + (source.landmarkKindContract ? '\n' + KIND_STORYBOARD_ADDENDUM : '')
-  + (source.instanceDistinctionContract ? '\n' + INSTANCE_STORYBOARD_ADDENDUM : '') + (source.engineContinuity?.materialFunction ? '\n' + MATERIAL_STORYBOARD_ADDENDUM : '') + (source.engineContinuity?.companionScale ? '\n' + SCALE_STORYBOARD_ADDENDUM : '') + (source.preservation ? '\n' + PRESERVATION_STORYBOARD_ADDENDUM : '')
+  + (source.instanceDistinctionContract ? '\n' + INSTANCE_STORYBOARD_ADDENDUM : '') + (source.engineContinuity?.materialFunction ? '\n' + materialStoryboardInstruction(source.engineContinuity.materialFunctionPolicy) : '') + (source.engineContinuity?.companionScale ? '\n' + SCALE_STORYBOARD_ADDENDUM : '') + (source.preservation ? '\n' + PRESERVATION_STORYBOARD_ADDENDUM : '')
   + (source.sceneLocationContract ? '\n' + SCENE_LOCATION_STORYBOARD_ADDENDUM : '')
   + (source.compilerRulesContract ? '\n' + COMPILER_RULES_STORYBOARD_ADDENDUM : '')
   + (source.drawnInstantContract ? '\n' + (source.claimBasisContract ? claimBasisDrawnInstantAddendum(source.engineContinuity?.sourceConcurrency) : DRAWN_INSTANT_STORYBOARD_ADDENDUM) : '')
@@ -915,7 +915,7 @@ const appearanceBaseStoryboardDraftSchema = (source: { actorOwnedAppearance?: tr
   const schema = baseStoryboardDraftSchema(source);
   // The instance-distinction contract adds each plan location's population; absent, the exact existing schema object.
   const located = source.instanceDistinctionContract ? withLocationPopulations(schema) : schema;
-  const material=source.engineContinuity?.materialFunction ? withMaterialFunction(located) : located;
+  const material=source.engineContinuity?.materialFunction ? withMaterialFunction(located, source.engineContinuity.materialFunctionPolicy) : located;
   if(source.engineContinuity?.sourceConcurrency&&source.presenceContract!==true)fail('source_concurrency_policy');
   const concurrent = source.engineContinuity?.sourceConcurrency ? withSourceConcurrency(material) : material;
   return source.engineContinuity?.sceneRelations ? withStoryboardSceneRelations(concurrent, undefined, source.engineContinuity.workpieceEdges) : concurrent;

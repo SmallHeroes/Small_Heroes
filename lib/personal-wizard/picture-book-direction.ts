@@ -1,7 +1,7 @@
 import { canonicalJson } from './request-acceptance';
 import { STYLE_01_SHARED } from '../style01-prompt-core';
 import { locationExclusionDescriptions } from './location-sheet-projection';
-import { materialFunctionFromContext } from './storyboard-material-function';
+import { materialFunctionFromContext, materialRenderPolicy } from './storyboard-material-function';
 import type { auditionSheetDesigns } from './simple-book-reviewed-audition';
 
 export const PICTURE_BOOK_REVIEW = 'picture-book-materiality/v1' as const;
@@ -47,7 +47,7 @@ Draw exactly ${locations.length} distinct establishing views in the initial stor
 Make the physical relationships legible. Give nearby or touching features separate outlines, textures or negative space so the viewer can tell where one ends and the next begins. Show what is above, below, inside, attached, open or blocked with visible spatial cues. For a blocked route, show the obstacle between its two sides, what stops against it, and the distinct route beyond it in its specified state. If a path is recessed, show its edges and floor in the terrain. Give adjacent raised or projecting structures their own silhouette and contact points. Use a view that reveals the important relationship, with a simple background and room around it.
 ${repairRequirements?.length ? `The first reference is the image to edit. Preserve its readable layout, labels, unaffected landmarks and watercolor style. Correct these requirements using the initial design data below: ${repairRequirements.join(', ')}. Make the corrected relationship easy to read without explanatory text. The other references establish style only.\n` : ''}
 INITIAL DRAWING DATA: ${canonicalJson({ locations, landmarks, props, initialAttributes, stableAttachments: referenceState.stableAttachments,
-    ...(materialFunction ? { materialFunction } : {}) })}
+    ...(materialFunction ? { materialFunction } : {}) })}${materialRenderPolicy(materialFunction)}
 EXCLUSIONS FOR RECOGNITION ONLY: ${canonicalJson(excludedEntities)}`;
 }
 

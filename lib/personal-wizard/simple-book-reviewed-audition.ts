@@ -2,7 +2,7 @@ import { companionScaleFromContext, withCompanionScaleReview, assessCompanionSca
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
 import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
   sceneRelationRenderInstructions, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
-import { materialFunctionFromContext, materialRenderAppendix, MATERIAL_IMAGE_RULES, type EntityMaterialFunction } from './storyboard-material-function';
+import { materialFunctionFromContext, materialRenderAppendix, materialImageInstruction, materialRenderPolicy, scopeMaterialFunction, type EntityMaterialFunction } from './storyboard-material-function';
 import 'server-only';
 import { z } from 'zod';
 import { canonicalJson } from './request-acceptance';
@@ -221,7 +221,7 @@ References, components and attachments describe the design inside an assigned ti
 No location views, landmark tiles, story effects, child or companion characters. A required actor-derived shape inside a tile keeps the reference actor's characteristic outline.
 Give each tile room for a large, readable design. Use no other labels or captions.${lineup ? `\n${SCALE_LINEUP_SHEET_RULES}` : ''}
 DRAWING DATA: ${canonicalJson({ tiles, initialAttributes, stableAttachments: referenceState.stableAttachments,
-  ...(materialFunction ? { materialFunction } : {}), ...(lineup ? { scaleLineup: lineup } : {}) })}`;
+  ...(materialFunction ? { materialFunction } : {}), ...(lineup ? { scaleLineup: lineup } : {}) })}${materialRenderPolicy(materialFunction)}`;
 }
 
 /** A repair edits the chosen sheet in place: keep what is correct, fix only the cited findings. */
@@ -871,8 +871,7 @@ export function auditionPageChecks(book: PersonalStoryboard, pageNumber: number,
   const instances = instance ? { version: instance.version, populations: instance.populations.filter(p => shownLocations.includes(p.locationId)),
     entities: instance.entities.map(e => ({ ...e, state: hidden.has(e.id) ? 'not_yet_revealed' as const
       : visibleEntities.includes(e.id) ? 'visible' as const : 'offstage' as const })) } : undefined;
-  const materialFunction = book.materialFunction ? { ...book.materialFunction,
-    entities: book.materialFunction.entities.filter(e => visibleEntities.includes(e.id)) } : undefined;
+  const materialFunction = book.materialFunction ? scopeMaterialFunction(book.materialFunction, new Set(visibleEntities)) : undefined;
   if (materialFunction) requirementIds.push(...materialFunction.entities.map(e => 'material:'+e.id));
   const companionScale = book.companionScale;
   if (companionScale) { companionScaleFromContext({companionScale}); requirementIds.push('companion_scale'); }
@@ -1028,14 +1027,14 @@ export function auditionJudgeInstruction(kind: 'sheet' | 'page', context: unknow
     return base + (marker ? `\nLANDMARK DESIGN HEAD v1: decisive features are source-bound whole-object cues, not a reason to treat every shared colour as a copy. Compare each feature ONLY on its own aspect. A clearly different object must have its actually contradicted decisive feature recorded as contradicted AND association different_object. Do not write a size contradiction only in prose while marking that same size matches/not_visible. Conversely, hidden or unreadable size is not_visible and possible_copy; do not invent a contradiction to dismiss it. Perspective alone is not a size contradiction: compare geography and apparent depth. A real second full match remains a duplicate. All safety, visible identity, story and uncertainty gates are unchanged.` : '') +
       (topology ? `\n${topology === LANDMARK_COVERAGE_TOPOLOGY_VERSION ? COVERAGE_JUDGE_RULES : TOPOLOGY_JUDGE_RULES}` : '') +
       (auditionAnatomyCast(context) ? `\n${ANATOMY_JUDGE_RULES}` : '') + (auditionInstanceDistinction(context) ? `\n${INSTANCE_JUDGE_RULES}` : '') +
-      readerFramingJudgeInstruction(context) + (materialFunctionFromContext(context) ? '\n'+MATERIAL_IMAGE_RULES : '') + (companionScaleFromContext(context) ? '\n'+SCALE_IMAGE_RULES : '')
+      readerFramingJudgeInstruction(context) + materialImageInstruction(context) + (companionScaleFromContext(context) ? '\n'+SCALE_IMAGE_RULES : '')
       + (sourceConcurrencyFromContext(context)?'\n'+SOURCE_CONCURRENCY_IMAGE_RULES:'')
       + (relations ? '\n' + sceneRelationPixelInstructions(relations) : '');
   }
   if (context && typeof context === 'object' && 'landmarkTopology' in context) fail('audition_landmark_contract');
   const c = context && typeof context === 'object' ? context as { role?: unknown; design?: unknown } : {};
   return (sheetScaleLineup(c.role, c.design) ? AUDITION_SCALE_LINEUP_SHEET_JUDGE_INSTRUCTION : AUDITION_JUDGE_INSTRUCTIONS.sheet) +
-    (materialFunctionFromContext(context) ? '\n'+MATERIAL_IMAGE_RULES : '');
+    materialImageInstruction(context);
 }
 
 function pageChecksPrompt(checks: ReturnType<typeof auditionPageChecks>, references: ReferenceStatus) {

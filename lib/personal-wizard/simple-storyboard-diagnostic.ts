@@ -1,7 +1,7 @@
 import { SCALE_REVIEW_ADDENDUM } from './companion-scale';
 import { createHash } from 'node:crypto';
 import type { EngineContinuityOptions } from './engine-continuity-contracts';
-import { MATERIAL_REVIEW_ADDENDUM } from './storyboard-material-function';
+import { materialReviewInstruction } from './storyboard-material-function';
 import 'server-only';
 import {existingChildAppearanceData,type ExistingChildAppearance} from './existing-child-appearance';
 import { canonicalJson } from './request-acceptance';
@@ -59,7 +59,7 @@ export const storyboardReviewInstructions = (contracts: { momentContract?: true;
     + (calibrated && contracts.presenceContract ? '\n' + PRESENCE_REVIEW_ADDENDUM : '')
     + (contracts.selfCheckSourceSpans ? '\n' + SELF_CHECK_SOURCE_SPANS_REVIEW_ADDENDUM : '')
     + (contracts.stateParityContract ? '\n' + STATE_PARITY_REVIEW_ADDENDUM : '')
-    + (contracts.instanceDistinctionContract ? '\n' + INSTANCE_REVIEW_ADDENDUM : '') + (contracts.engineContinuity?.materialFunction ? '\n' + MATERIAL_REVIEW_ADDENDUM : '') + (contracts.engineContinuity?.companionScale ? '\n' + SCALE_REVIEW_ADDENDUM : '')
+    + (contracts.instanceDistinctionContract ? '\n' + INSTANCE_REVIEW_ADDENDUM : '') + (contracts.engineContinuity?.materialFunction ? '\n' + materialReviewInstruction(contracts.engineContinuity.materialFunctionPolicy) : '') + (contracts.engineContinuity?.companionScale ? '\n' + SCALE_REVIEW_ADDENDUM : '')
     + (contracts.engineContinuity?.sourceConcurrency?'\n'+SOURCE_CONCURRENCY_REVIEW_ADDENDUM:'')
     + (contracts.engineContinuity?.sceneRelations ? '\n' + SCENE_RELATIONS_REVIEW : '')
     + (contracts.engineContinuity?.workpieceEdges ? '\n' + SCENE_RELATIONS_WORK_EDGES_REVIEW : '');

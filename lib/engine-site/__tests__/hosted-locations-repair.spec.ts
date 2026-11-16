@@ -2,6 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 import sharp from 'sharp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { canonicalHash } from '@/lib/canonical-json';
+import { ENTITY_MATERIAL_FUNCTION_V2 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { QUALITY_CATEGORIES } from '@/lib/local-preview-quality';
 import type { SavedSheet } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { createEngineNativeRecipe } from '../native-recipe';
@@ -78,8 +79,10 @@ const newPolicy = engineSpendPolicySchema.parse({ ...oldPolicy, engineProfile: {
 } });
 
 async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
-  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean } = {}) {
-  const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), options.legacy ? oldPolicy : newPolicy);
+  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; materialV2?: boolean } = {}) {
+  const policy = options.materialV2 ? { ...newPolicy, engineProfile: { ...newPolicy.engineProfile!,
+    materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 } } : options.legacy ? oldPolicy : newPolicy;
+  const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
   const [entities, locations, correction, child, companion] = await Promise.all(['green', 'red', 'yellow', 'blue', 'purple'].map(background =>
     sharp({ create: { width: 1024, height: 1024, channels: 3, background } }).png().toBuffer()));
   const image = (bytes: Buffer, step: string) => ({ imageName: step + '.png', imageSha: assetBytesSha256(bytes) });
@@ -155,6 +158,14 @@ describe('hosted sheet correction in the actual native recipe', () => {
     expect(lastLocations().chosen.attempt).toBe(0);
     expect(f.records.size).toBe(0);
     expect(stages.meter).not.toHaveBeenCalled();
+  });
+
+  it('carries the same optional material authority from the hosted order to the native full book', async () => {
+    const f = await fixture('pass', 'pass', { materialV2: true });
+    await expect(f.run()).rejects.toBe(handoffBoundary);
+    expect(steps(f.fresh)).toEqual(initial);
+    expect(stages.pages).toHaveBeenCalledTimes(1);
+    expect(stages.pages.mock.calls[0][0].materialFunctionPolicy).toBe(ENTITY_MATERIAL_FUNCTION_V2);
   });
 
   it('edits once with source requirements and ordered references, reviews the exact new image, and passes both attempts on', async () => {

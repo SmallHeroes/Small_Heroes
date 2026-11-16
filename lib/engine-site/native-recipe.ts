@@ -469,6 +469,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
       const audition = await runNativeBookFrames({ book, rawReview: prepared.review, texts,
         current: { request: snapshot.request, writerResult: prepared.source, options: snapshot.options, readerFraming: READER_PORTRAIT_FRAMING_VERSION }, child, companion,
         companionDescription: restored.source.companionDescription, pages: NATIVE_BOOK_FRAMES, reuseSheets: sheets,
+        ...(authority.materialFunctionPolicy ? { materialFunctionPolicy: authority.materialFunctionPolicy } : {}),
         ...(usesTypedCustomerCorrections(authority) ? { typedCorrections: TYPED_PAGE_CORRECTION_VERSION } : {}),
         ...(pictureBook ? { pictureBookReview: pictureBook } : {}),
         ...(boundPageRetry ? { pageRetryPolicy: BOUND_PAGE_RETRY_POLICY } : {}),

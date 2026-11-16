@@ -1,5 +1,11 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-16 — Source grounding for optional illustration materials
+
+- Review of the held Wizard order found the same missing material evidence judgment at book level and on pages 6 and 7 in all three attempts. The previous planner allowed an unspecified component lineage while the reviewer treated missing lineage as blocking. The saved review judgment remains the historical decision. [Diagnosis](<C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/qa-storyboard-review-rollout-20261116/ARCHIVED-REVIEW-DIAGNOSIS.md>)
+- Prospective `entity-material-function/v2` requires a typed construction decision and carries source-unspecified IDs through review and the owned reference and visible frame contexts. The planner and reviewer share the same rule for leaving material open while preserving supported shape, contact and action. Source-bound components still use exact lineage evidence. The whole-book renderer checks the order's matching policy. Version 1 evidence and authority remain valid on their original paths.
+- Local validation passed 604 tests across 11 specs. After a TypeScript compatibility correction in one test, all 15 cases of its hosted recipe spec passed again, and both root and story TypeScript exited cleanly. The cases use provider-denied fixtures. Independent Claude Code QA precedes activating this policy for one protected fake-payment Wizard order. [Decision and evidence directory](<C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/qa-material-function-v2-20261116/DECISION.md>)
+
 ## 2026-11-16 — Independent storyboard-hold PASS and archived issue display
 
 - Claude Code independently passed `bd64ee16..53c7e48c`. It ran 21 cases with the provider-denied wrapper and root TypeScript, confirmed the historical order remained held, and reported no blocking issue. This exact PASS is archived with the original report hash. A separate prior Claude Code PASS on `0d7fe228..bd64ee16` covered both the queue and the locations-sheet correction. The earlier reviewer verified source and existing logs; independently rerunning its suites was outside that session's execution permissions.

@@ -1,8 +1,12 @@
 import { z } from 'zod';
+
+export const ENTITY_MATERIAL_FUNCTION_V2 = 'entity-material-function/v2' as const;
+export type MaterialFunctionPolicy = typeof ENTITY_MATERIAL_FUNCTION_V2;
 /** Prospective engine contracts only; existing sources/grants have no such field. */
 export const engineContinuityOptionsSchema = z.object({ materialFunction: z.literal(true).optional(), companionScale: z.literal(true).optional(),
+  materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(),
   sourceConcurrency:z.literal(true).optional(), sceneRelations:z.literal(true).optional(), workpieceEdges:z.literal(true).optional() })
-  .strict().refine(v => Object.keys(v).length > 0 && (!v.workpieceEdges || v.sceneRelations === true && v.sourceConcurrency === true));
+  .strict().refine(v => Object.keys(v).length > 0 && (!v.materialFunctionPolicy || v.materialFunction === true) && (!v.workpieceEdges || v.sceneRelations === true && v.sourceConcurrency === true));
 export type EngineContinuityOptions = z.infer<typeof engineContinuityOptionsSchema>;
 /** Prospective native binding only: no cycle, grant, paid allowance or historical upgrade. */
 export const NATIVE_BOOK_CONTINUITY_VERSION = 'native-book-continuity/v1' as const;

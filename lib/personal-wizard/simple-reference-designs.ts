@@ -1,5 +1,6 @@
 import type { PersonalStoryboard } from './storyboard';
 import { z } from 'zod';
+import { scopeMaterialFunction } from './storyboard-material-function';
 
 const id = z.string().regex(/^[a-z][a-z0-9_]{0,49}$/), text = z.string().min(1).max(400);
 export const simpleReferenceStateSchema = z.object({
@@ -79,7 +80,7 @@ export function simpleReferenceDesigns(book: Pick<PersonalStoryboard, 'plan' | '
   // Each split sheet carries only the material/function entries of the entities it owns (as a page context carries only its visible ones):
   // another role's entry would invite a tile that sheet does not own.
   const material = (ids: Set<string>) => book.materialFunction
-    ? { materialFunction: { ...book.materialFunction, entities: book.materialFunction.entities.filter(e => ids.has(e.id)) } } : {};
+    ? { materialFunction: scopeMaterialFunction(book.materialFunction, ids) } : {};
   return { entities: { ...full, ...material(entityIds), entities: full.entities.filter(e => entityIds.has(e.id)),
       props: full.props.filter(p => entityIds.has(p.id)), referenceState: state(entityIds), referenceOwnership: ownership },
     locations: { ...locations, ...material(locationIds), props: full.props.filter(p => locationIds.has(p.id)),

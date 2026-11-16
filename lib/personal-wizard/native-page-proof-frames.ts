@@ -3,6 +3,7 @@ import { illustrateReviewedAudition, auditionSheetDesigns, reviewedAuditionPolic
 import { SCENE_PRESERVATION_VERSION, SCENE_PRESERVATION_MODE } from './scene-preservation';
 import { COMPANION_SCALE_SAMPLE_GATE, COMPANION_SCALE_VERSION } from './companion-scale';
 import { INSTANCE_DISTINCTION_VERSION } from './storyboard-instance-distinction';
+import { ENTITY_MATERIAL_FUNCTION_V2, type MaterialFunctionPolicy } from './engine-continuity-contracts';
 import { ENTITY_MATERIAL_FUNCTION_VERSION } from './storyboard-material-function';
 import { trialPageRenderEvidence } from './native-page-render-evidence';
 import { PICTURE_BOOK_REVIEW, PICTURE_BOOK_SCALE_REVIEW, PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, type PictureBookReview } from './picture-book-direction';
@@ -11,7 +12,8 @@ type Input=Pick<Parameters<typeof illustrateReviewedAudition>[0],
   'book'|'rawReview'|'texts'|'current'|'child'|'companion'|'companionDescription'|'render'|'judge'|'identity'|'check'|'save'|'progress'|'reuseSheets'|'typedCorrections'>&{pages:readonly number[]};
 const fail=(code:string):never=>{throw Object.assign(new Error(code),{code});};
 const keys=new Set(['book','rawReview','texts','current','child','companion','companionDescription','render','judge','identity','check','save','progress','reuseSheets','pages','typedCorrections']);
-const nativeSource=(args:Input)=>args.book?.instanceDistinction?.version===INSTANCE_DISTINCTION_VERSION&&args.book?.materialFunction?.version===ENTITY_MATERIAL_FUNCTION_VERSION&&
+const nativeSource=(args:Input, policy?:MaterialFunctionPolicy)=>args.book?.instanceDistinction?.version===INSTANCE_DISTINCTION_VERSION&&
+  args.book?.materialFunction?.version===(policy ?? ENTITY_MATERIAL_FUNCTION_VERSION)&&
   args.book?.companionScale?.version===COMPANION_SCALE_VERSION&&!!args.reuseSheets?.entities&&!!args.reuseSheets?.locations;
 /** Every paid step is one of the allowlist, used once, of its own kind; the engine's own attempt loop decides which are reached.
  *  `terminalRender`: a rejected render ends the run with its original error (the engine's attempt step rechecks `check` in its catch), so a
@@ -61,11 +63,13 @@ export async function runNativePageProofFrames(args:Input){
 /** The whole native book: the fixed cover + 8 frames, no sample stop, the engine's bounded correction ceiling per frame, and one
  *  identical re-ask of an unusable review answer per image (a structural slip in one answer is not a reason to end a whole book). */
 export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Record<number,SavedPage>>;
+  materialFunctionPolicy?:MaterialFunctionPolicy;
   pictureBookReview?:PictureBookReview;spentReviewReasks?:number;replayAttempts?:Readonly<Partial<Record<number,number>>>;
   exhaustedFrameEdit?:ExhaustedFrameEdit;usedCurrentCorrection?:(page:number,attempt:number)=>boolean;
   pageRetryPolicy?:typeof BOUND_PAGE_RETRY_POLICY}){
   if(!args)fail('page_proof_scope');
-  const {resumePages,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,...base}=args;
+  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,...base}=args;
+  if(materialFunctionPolicy!==undefined&&materialFunctionPolicy!==ENTITY_MATERIAL_FUNCTION_V2)fail('page_proof_scope');
   if(pageRetryPolicy!==undefined&&(pageRetryPolicy!==BOUND_PAGE_RETRY_POLICY||replayAttempts||exhaustedFrameEdit||spentReviewReasks!==undefined))
     fail('page_proof_scope');
   if((exhaustedFrameEdit===undefined)!==(usedCurrentCorrection===undefined)||exhaustedFrameEdit&&(
@@ -81,7 +85,7 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   if(replayAttempts&&(pictureBookReview!==PICTURE_BOOK_SPARSE_LANDMARK_REVIEW||resumePages||
     Object.entries(replayAttempts).some(([n,count])=>!/^[0-8]$/.test(n)||!Number.isInteger(count)||count!<1||count!>NATIVE_BOOK_PAGE_ATTEMPTS)))
     fail('page_proof_scope');
-  if(!args||Object.keys(base).some(k=>!keys.has(k))||!Array.isArray(args.pages)||JSON.stringify(args.pages)!==JSON.stringify(NATIVE_BOOK_FRAMES)||!nativeSource(args))fail('page_proof_scope');
+  if(!args||Object.keys(base).some(k=>!keys.has(k))||!Array.isArray(args.pages)||JSON.stringify(args.pages)!==JSON.stringify(NATIVE_BOOK_FRAMES)||!nativeSource(args,materialFunctionPolicy))fail('page_proof_scope');
   if(resumePages&&(Object.keys(resumePages).map(Number).sort((a,b)=>a-b).some((n,i)=>n!==i)||Object.values(resumePages).some(p=>!p||p.status!=='qa_supported')))fail('page_proof_scope');
   return fencedFrames(base,pageRetryPolicy ? 2 : NATIVE_BOOK_PAGE_ATTEMPTS,{reviewReask:true,pictureBookReview,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy},true,
     resumePages,spentReviewReasks);
