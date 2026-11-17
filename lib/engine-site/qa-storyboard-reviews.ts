@@ -11,7 +11,7 @@ import type { CalibrationIssue } from '@/lib/personal-wizard/storyboard-calibrat
 import type { StoryboardReviewIssue } from '@/lib/personal-wizard/storyboard-review-impact';
 import { authorityDigest, ENGINE_STORYBOARD_HELD } from './contract';
 import { CUSTOMER_STORYBOARD_REPAIR_STEPS } from './current-engine-policy';
-import { parseEngineCheckpoint } from './durable-worker';
+import { parseEngineCheckpoint, type EngineProviderResult } from './durable-worker';
 import { readEngineCallResult } from './order-meter';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
@@ -70,6 +70,12 @@ export async function qaHeldOperatorCheckpoint(db: PrismaClient, orderId: string
 /** The saved provider output of one settled step, bound to its meter row, asset, receipt hash, wire and cost; otherwise null. */
 export async function readQaSettledOutput(db: PrismaClient, storage: () => EnginePrivateStorage, orderId: string,
   cp: ReturnType<typeof parseEngineCheckpoint>, step: string): Promise<unknown | null> {
+  return (await readQaSettledResult(db, storage, orderId, cp, step))?.output ?? null;
+}
+
+/** The complete saved provider result of one settled step under the same bindings as readQaSettledOutput; otherwise null. */
+export async function readQaSettledResult(db: PrismaClient, storage: () => EnginePrivateStorage, orderId: string,
+  cp: ReturnType<typeof parseEngineCheckpoint>, step: string): Promise<EngineProviderResult | null> {
   const call = cp.calls[step];
   try {
     const settled = await readEngineCallResult(db, cp.authority, step);
@@ -83,7 +89,7 @@ export async function readQaSettledOutput(db: PrismaClient, storage: () => Engin
     const saved = JSON.parse((await readEnginePrivateBytes(storage(), asset)).toString('utf8'));
     if (canonicalHash(saved) !== settled.receiptSha256 || saved.wireSha256 !== call.wireSha256 ||
         saved.completed !== true || saved.result?.estimatedMicroUsd !== settled.estimatedMicroUsd) return null;
-    return saved.result.output ?? null;
+    return saved.result as EngineProviderResult;
   } catch {
     return null;
   }

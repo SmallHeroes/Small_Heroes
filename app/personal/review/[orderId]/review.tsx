@@ -91,18 +91,23 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
   if(data?.kind==='infrastructure' && STORY_HOLD_CODES.includes(data.code))return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
     <h1>ביקורת הטקסט עצרה את הספר</h1>{notices}<p role="status">{message}</p>
     <p>{data.code==='engine_story_reading_invalid'?'תשובת הביקורת השמורה לא עברה את בדיקת המבנה והסימוכין.':'אחת מביקורות הטקסט סימנה ממצא חוסם.'} העצירה קרתה לפני לוח האיורים. חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
-    {data.storyReadings?.length ? data.storyReadings.map(({step, summary, findings}) =>
-      <details key={step} open>
-        <summary>{readingLabels[step]}</summary>
-        {findings===null ? <p>הביקורת השמורה אינה זמינה כרגע.</p> : <>
-          {summary && <p>{summary}</p>}
-          {findings.length ? <ul>{findings.map((finding, i) => <li key={i}>
+    {data.storyReadings?.length ? data.storyReadings.map(reading =>
+      <details key={reading.step} open>
+        <summary>{readingLabels[reading.step]}</summary>
+        {reading.status==='unavailable' ? <p>הביקורת השמורה אינה זמינה כרגע.</p> :
+         reading.status==='refused' ? <>
+          <p><strong>המנוע פסל את התשובה הזאת</strong> ({reading.refusal}). אין בה החלטה: הממצאים שבה לא אומתו, ולכן לא מוצג אם הם חוסמים.</p>
+          <details><summary>התשובה הגולמית שנפסלה (לעיון בלבד)</summary><pre dir="ltr" style={{whiteSpace:'pre-wrap'}}>{JSON.stringify(reading.raw,null,2)}</pre></details>
+         </> : <>
+          <p>{reading.summary}</p>
+          {reading.citationCorrected && <p>הסימוכין בתשובה תוקנו פעם אחת לפני ההחלטה. מוצגים הסימוכין המתוקנים שעליהם התקבלה ההחלטה.</p>}
+          {reading.findings.length ? <ul>{reading.findings.map((finding, i) => <li key={i}>
             <strong>{finding.blocks ? 'חוסם' : 'לא חוסם'}</strong>{' · '}{severityLabels[finding.severity] ?? finding.severity}
             {' · '}{kindLabels[finding.kind] ?? finding.kind}
             {finding.finishedStoryImpact && <> · {finishedLabels[finding.finishedStoryImpact]}</>}
             <div>{finding.criterion}</div><div>{finding.explanation}</div>
             <small>{[...finding.original.map(ref => ({ side: 'טיוטה', ref })), ...finding.revised.map(ref => ({ side: 'עריכה', ref }))].map(({ side, ref }, n) =>
-              <span key={n}>{n ? ' · ' : ''}{side} <bdi>{ref.startId === ref.endId ? ref.startId : ref.startId + '–' + ref.endId}</bdi> „<bdi>{ref.anchor}</bdi>“</span>)}</small>
+              <span key={n}>{n ? ' · ' : ''}{side} עמוד {ref.pageNumber} „<bdi>{ref.quote}</bdi>“</span>)}</small>
           </li>)}</ul> : <p>בביקורת הזאת לא נרשמו ממצאים.</p>}
         </>}
       </details>) : <p>ביקורות הטקסט השמורות אינן זמינות כרגע.</p>}

@@ -93,7 +93,8 @@ async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy
   const result = await runQueuedQaPersonalWorker(db, id);
   if (result.kind === 'progress') return result.phase === 'accept' || result.phase === 'done' ? null : 2;
   if (result.kind === 'pending' || result.kind === 'busy') return POLL_SECONDS;
-  if (result.kind === 'held') return result.terminalWritten ? null : BACKOFF_SECONDS;
+  // A committed terminal failure or operator park ends this chain; only an uncommitted hold (failed write, lost fence) retries.
+  if (result.kind === 'held') return result.terminalWritten || result.operatorParked ? null : BACKOFF_SECONDS;
   // The runnable stage may now be the long-executor park. The backstop reports it on the next delivery.
   return result.kind === 'long_step_required' ? BACKOFF_SECONDS : null;
 }

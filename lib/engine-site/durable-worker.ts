@@ -254,16 +254,19 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
     if (pause) return { kind: pause === 'long' ? 'long_step_required' as const : pause === 'pending' ? 'pending' as const : 'progress' as const,
       phase: checkpoint.phase, step: checkpoint.waiting?.step };
     const code = engineErrorCode(error);
-    if (engineOwnershipLost(error) || heartbeatFailure) return { kind: 'held' as const, code, terminalWritten: false };
+    if (engineOwnershipLost(error) || heartbeatFailure) return { kind: 'held' as const, code, terminalWritten: false, operatorParked: false };
     const terminal = engineDeterministicFailure(error);
     // A quality decision from saved results reaches the operator once; replaying the same receipts cannot change it.
     const qualityDomain = engineQualityHoldDomain(code);
-    let terminalWritten = false;
+    // terminalWritten: a committed terminal failure (the refund path). operatorParked: a committed operator park, which needs no
+    // further worker delivery. Both stay false when the hold write fails or the lease is lost, so the caller keeps its retry.
+    let terminalWritten = false, operatorParked = false, operatorDecided = false;
     await engineLeaseWrite(db, orderId, workerId, async tx => {
       // An ambiguous paid call cannot be retried. Retain its reserve and park for an operator.
       const unknownCall = Object.values(checkpoint.calls).some(c => !c.settled && !c.pendingId) || code === 'engine_worker_pending_deadline';
       const failures = (checkpoint.recovery?.failures ?? 0) + 1;
       const operator = !terminal && (qualityDomain !== undefined || unknownCall || failures >= ENGINE_INFRA_MAX_FAILURES);
+      operatorDecided = operator;
       const resumePhase=['story','native','materialize','accept'].includes(checkpoint.phase) ? checkpoint.phase as 'story'|'native'|'materialize'|'accept' : checkpoint.recovery?.resumePhase;
       if (qualityDomain) delete checkpoint.recovery;
       else checkpoint.recovery = { failures, nextAt: now() + ENGINE_INFRA_BACKOFF_MS[Math.min(failures, ENGINE_INFRA_MAX_FAILURES) - 1], ...(resumePhase?{resumePhase}:{}) };
@@ -277,8 +280,8 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         currentStage: terminal ? 'failed' : operator ? 'engine_site_operator' : checkpoint.waiting ? 'engine_site_long' : `engine_site_${checkpoint.phase}`,
         failedAt: terminal ? new Date(now()) : null, retryable: !terminal && !operator, lastError: code,
         pipelineCache: { engineSite: checkpoint } as unknown as Prisma.InputJsonValue } });
-    }, new Date(now())).then(() => { terminalWritten = terminal; }).catch(() => {});
-    return { kind: 'held' as const, code, terminalWritten };
+    }, new Date(now())).then(() => { terminalWritten = terminal; operatorParked = operatorDecided; }).catch(() => {});
+    return { kind: 'held' as const, code, terminalWritten, operatorParked };
   } finally {
     clearInterval(heartbeat); controller.abort();
     await db.generationJob.updateMany({ where: { orderId, lockedBy: workerId },

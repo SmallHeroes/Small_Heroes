@@ -38,8 +38,24 @@ export function localInitialRepairBody(authority:EngineOrderAuthority,call:Simpl
  const body=personalBookProviderPayload(call,'gpt-6.1-sol');body.text.format.schema=compactSchemaDefinitions(body.text.format.schema);
  if(Buffer.byteLength(JSON.stringify({...body,background:true,store:false}))>LOCAL_INITIAL_REPAIR_WIRE_BYTES)engineSiteFail('engine_initial_repair_wire_limit');return body;
 }
+type CompiledStoryReading=Awaited<ReturnType<typeof compileCausalSourceReadingWithCorrection>>['reading'];
+/** One story reading as the strict compiler decided it under the order's own authority. */
+export type EngineStoryReadingOutcome={stage:'final_review'|'comparison'}&(
+ {status:'admitted';reading:CompiledStoryReading;citationCorrected:boolean}|
+ {status:'refused';refusal:string;raw:unknown});
 /** Same four story operations and exact wire construction as the native recipe; no default transport. */
 export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:StorySnapshot,ports:EngineProviderPorts){
+ const {source,outcomes}=await readEngineStorySource(runtime,snapshot,ports);
+ // A settled answer the strict compiler refuses is the same decision on every replay: a quality hold, never an infrastructure retry.
+ const readings=outcomes.map(outcome=>outcome.status==='admitted'?outcome.reading:engineSiteFail(ENGINE_STORY_READING_INVALID));
+ if(readings.some(reading=>reading.findings.some(simpleStoryFindingIsMaterial)))engineSiteFail(ENGINE_STORY_READING_HELD);
+ return {source,readings};
+}
+/**
+ * The story operations and both readings, each with the strict compiler's own decision. The first refused reading ends the sequence,
+ * exactly where the recipe stops; the operator view replays the same function over the order's settled receipts.
+ */
+export async function readEngineStorySource(runtime:EngineRuntime,snapshot:StorySnapshot,ports:EngineProviderPorts){
  const authority=runtime.checkpoint.authority,seed=`engine-site-${authority.orderId}`;
  const simple=prepareSimpleStory(snapshot.request,snapshot.options,seed,SIMPLE_CHILD_MOMENTUM_EXPERIENCE);
  const records={} as Record<'author'|'editor',EngineProviderResult>;
@@ -49,7 +65,7 @@ export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:St
   if(!answer.usage||answer.estimatedMicroUsd===null)engineSiteFail('engine_story_usage_unknown');records[call.stage]=answer;
   return {output:answer.output,usage:answer.usage,estimatedUsd:answer.estimatedMicroUsd/1e6};
  },{model:SIMPLE_WRITING_ROLES.label,reservedUsd:authority.budget.maximumMicroUsd/1e6});
- const source=createEngineStoryApiSource(authority,snapshot.request,snapshot.options,seed,generated,records),readings=[];
+ const source=createEngineStoryApiSource(authority,snapshot.request,snapshot.options,seed,generated,records),outcomes:EngineStoryReadingOutcome[]=[];
  // The comparison contract is the order's own: an absent policy is the exact historical packet and wire.
  const packets=simpleStoryReadingPackets(snapshot.request,source,snapshot.options,authority.storyComparisonPolicy);
  for(const stage of ['final_review','comparison'] as const){
@@ -63,14 +79,13 @@ export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:St
     async correction=>(await runtime.call(prepareEngineResponse(authority,`story_${stage}_citation`,{model:'gpt-6.1-sol',store:false,service_tier:'default',reasoning:{effort:'medium'},
      instructions:correction.instructions,input:correction.input,max_output_tokens:correction.maxOutputTokens,text:{format:zodTextFormat(correction.schema,'engine_story_citation_correction')}},x=>x,ports))).output);
   }catch(error){
-   // A settled answer the strict compiler refuses is the same decision on every replay: a quality hold, never an infrastructure retry.
-   if(error instanceof CausalExperimentError)engineSiteFail(ENGINE_STORY_READING_INVALID);
+   // Only the strict compiler's refusal is a reading outcome; a pause, transport or replay error propagates unchanged.
+   if(error instanceof CausalExperimentError){outcomes.push({stage,status:'refused',refusal:error.code,raw:answer.output});return {source,outcomes};}
    throw error;
   }
-  readings.push(checked.reading);
+  outcomes.push({stage,status:'admitted',reading:checked.reading,citationCorrected:checked.citationCorrection!==null});
  }
- if(readings.some(reading=>reading.findings.some(simpleStoryFindingIsMaterial)))engineSiteFail(ENGINE_STORY_READING_HELD);
- return {source,readings};
+ return {source,outcomes};
 }
 export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:StorySnapshot,source:Awaited<ReturnType<typeof prepareEngineStorySource>>['source'],
  ports:EngineProviderPorts,prefix:'initial'|'prep'|'initial_repair_1'|'initial_repair_2'|'initial_repair_3'|'initial_repair_4'|'bound_repair',existingChildAppearance?:ExistingChildAppearance,repair?:StoryboardRepair){

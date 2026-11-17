@@ -1,39 +1,84 @@
 import 'server-only';
 import type { PrismaClient } from '@prisma/client';
-import { impactSourceCriticSchema, sourceCriticSchema } from '@/lib/personal-wizard/story-source-citations';
+import { canonicalHash } from '@/lib/canonical-json';
 import { simpleStoryFindingIsMaterial } from '@/lib/personal-wizard/simple-story-source';
 import type { FinishedStoryImpact } from '@/lib/personal-wizard/story-comparison-impact';
-import { ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID } from './contract';
+import { ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, engineSiteFail } from './contract';
+import type { EngineCheckpoint, EngineRuntime } from './durable-worker';
+import { loadEngineOrderSnapshot } from './personal-jobs';
 import type { EnginePrivateStorage } from './private-storage';
-import { qaHeldOperatorCheckpoint, readQaSettledOutput } from './qa-storyboard-reviews';
+import type { EngineProviderPorts } from './provider-plans';
+import { qaHeldOperatorCheckpoint, readQaSettledResult } from './qa-storyboard-reviews';
+import { readEngineStorySource, type EngineStoryReadingOutcome } from './story-preparation';
 
 const STEPS = ['story_final_review', 'story_comparison'] as const;
-type Reference = { startId: string; endId: string; anchor: string };
+/** A resolved citation: the page and the exact source text the engine's compiler checked (after any citation correction). */
+type Reference = { pageNumber: number; quote: string };
 export type QaStoryReadingFinding = { severity: string; kind: string; criterion: string; explanation: string;
   finishedStoryImpact?: FinishedStoryImpact; blocks: boolean; original: Reference[]; revised: Reference[] };
-export type QaStoryReading = { step: typeof STEPS[number]; summary: string | null; findings: QaStoryReadingFinding[] | null };
+/**
+ * admitted: the compiler admitted the saved answer and `blocks` is the engine's own predicate on the compiled finding.
+ * refused: the compiler refused the saved answer; `raw` is that unadmitted answer, diagnostic evidence only, with no decision.
+ * unavailable: the order's receipts could not be replayed under its own authority, so nothing is shown.
+ */
+export type QaStoryReading = { step: typeof STEPS[number] } & (
+  | { status: 'admitted'; summary: string; citationCorrected: boolean; findings: QaStoryReadingFinding[] }
+  | { status: 'refused'; refusal: string; raw: unknown }
+  | { status: 'unavailable' });
+
+const unavailable = (): never => engineSiteFail('engine_qa_story_replay_unavailable');
+/** The view never reaches a provider: any transport or credential use is a refusal. */
+const NO_PROVIDER: EngineProviderPorts = { fetch: (async () => unavailable()) as typeof fetch, openAIKey: unavailable, anthropicKey: unavailable };
+
+/** A read-only runtime over the order's settled receipts: the exact planned wire must already be settled; nothing is dispatched or written. */
+function settledReceiptReplay(db: PrismaClient, storage: () => EnginePrivateStorage, orderId: string, cp: EngineCheckpoint): EngineRuntime {
+  const checkpoint = structuredClone(cp);
+  return {
+    checkpoint, signal: new AbortController().signal, check() {},
+    async call(plan) {
+      plan.revalidate?.();
+      const step = plan.call.step, saved = checkpoint.calls[step];
+      if (!saved || saved.wireSha256 !== plan.call.wireSha256 || canonicalHash(plan.wire) !== plan.call.wireSha256) unavailable();
+      const result = await readQaSettledResult(db, storage, orderId, checkpoint, step);
+      if (!result) return unavailable();
+      await plan.admitSaved?.(result);
+      return result;
+    },
+    async load() { return unavailable(); }, async result() { return unavailable(); },
+    async save() { unavailable(); }, async advance() { unavailable(); },
+  };
+}
 
 /**
- * The QA owner/operator's view of the two saved story readings of a text-held order. The decision flag is the same predicate
- * the engine applied. References are the reviewer's unit ids and anchors as saved; this view never reclassifies or approves.
+ * The QA owner/operator's view of the two saved story readings of a text-held order. Each reading is the decision the engine's own
+ * function reaches when it replays the order's settled receipts under the order's saved authority (its comparison policy included):
+ * the schema, the row-shape rules, the one citation correction and the material predicate are the engine's. This view never
+ * reclassifies, approves or calls a provider.
  */
 export async function readQaStoryReadings(db: PrismaClient, storage: () => EnginePrivateStorage,
   orderId: string, actorId: string, origin: string): Promise<QaStoryReading[] | undefined> {
   const cp = await qaHeldOperatorCheckpoint(db, orderId, actorId, origin, [ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID]);
   if (!cp) return;
-  return Promise.all(STEPS.filter(step => cp.calls[step]).map(async step => {
-    const output = await readQaSettledOutput(db, storage, orderId, cp, step);
-    // Both schemas are strict: a saved answer matches exactly one of them, or neither.
-    const impact = impactSourceCriticSchema.safeParse(output), plain = sourceCriticSchema.safeParse(output);
-    const parsed = output === null ? null : impact.success ? impact.data : plain.success ? plain.data : null;
-    if (!parsed) return { step, summary: null, findings: null };
-    return { step, summary: parsed.summary, findings: parsed.findings.map((finding: { severity: string; kind: string; criterion: string;
-      explanation: string; finishedStoryImpact?: FinishedStoryImpact; original: Reference[]; revised: Reference[] }) => ({
-      severity: finding.severity, kind: finding.kind, criterion: finding.criterion, explanation: finding.explanation,
-      ...(finding.finishedStoryImpact === undefined ? {} : { finishedStoryImpact: finding.finishedStoryImpact }),
-      blocks: simpleStoryFindingIsMaterial(finding),
-      original: finding.original.map(({ startId, endId, anchor }) => ({ startId, endId, anchor })),
-      revised: finding.revised.map(({ startId, endId, anchor }) => ({ startId, endId, anchor })),
-    })) };
-  }));
+  let outcomes: EngineStoryReadingOutcome[] = [];
+  try {
+    const loaded = await loadEngineOrderSnapshot(db, orderId);
+    if (loaded.inputSha256 !== cp.authority.requestSha256) unavailable();
+    outcomes = (await readEngineStorySource(settledReceiptReplay(db, storage, orderId, cp), loaded.snapshot, NO_PROVIDER)).outcomes;
+  } catch {
+    outcomes = [];
+  }
+  return STEPS.filter(step => cp.calls[step]).map((step): QaStoryReading => {
+    const outcome = outcomes.find(candidate => `story_${candidate.stage}` === step);
+    if (!outcome) return { step, status: 'unavailable' };
+    if (outcome.status === 'refused') return { step, status: 'refused', refusal: outcome.refusal, raw: outcome.raw };
+    return { step, status: 'admitted', summary: outcome.reading.summary, citationCorrected: outcome.citationCorrected,
+      findings: outcome.reading.findings.map(finding => ({
+        severity: finding.severity, kind: finding.kind, criterion: finding.criterion, explanation: finding.explanation,
+        ...('finishedStoryImpact' in finding && finding.finishedStoryImpact !== undefined
+          ? { finishedStoryImpact: finding.finishedStoryImpact as FinishedStoryImpact } : {}),
+        blocks: simpleStoryFindingIsMaterial(finding),
+        original: finding.original.map(({ pageNumber, quote }) => ({ pageNumber, quote })),
+        revised: finding.revised.map(({ pageNumber, quote }) => ({ pageNumber, quote })),
+      })) };
+  });
 }

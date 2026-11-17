@@ -16,6 +16,7 @@ import { handleEngineQaQueueWake } from '../qa-queue';
 import { runProductionPersonalWorker } from '../production-worker';
 import { inspectEngineOrderMeter } from '../order-meter';
 import type { EngineRecipe, PreparedEngineCall } from '../durable-worker';
+import { ENGINE_STORYBOARD_HELD, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, engineSiteFail } from '../contract';
 
 const route = vi.hoisted(() => ({
   db: null as PrismaClient | null,
@@ -286,6 +287,9 @@ describe('deployment-bound hosted QA queue', () => {
       expect(pending.size).toBeLessThanOrEqual(3);
       await handleEngineQaQueueWake(db, payload);
     }
+    // The committed operator park ends the chain: the payment wake and the one worker wake, no successor.
+    expect(pending.size).toBe(2);
+    expect(route.send).toHaveBeenCalledTimes(2);
     expect(execute).toHaveBeenCalledTimes(1);
     const cp = parseEngineCheckpoint((await db.generationJob.findUnique({ where: { orderId } }))?.pipelineCache);
     expect(cp.phase).toBe('operator');
@@ -293,6 +297,51 @@ describe('deployment-bound hosted QA queue', () => {
       logicalCalls: 1, pendingCalls: 1, blocked: true, accountedMicroUsd: plan.call.maximumMicroUsd,
     });
     expect(await db.order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'needs_human_qa', manualReviewRequired: true });
+  });
+
+  it.each([ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, ENGINE_STORYBOARD_HELD])(
+    'ends the queue chain once the %s operator park is committed, with no successor wake', async code => {
+      const { db } = await setup();
+      const pending = queueEnv();
+      const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue({ kind: 'completed',
+        result: { output: { synthetic: true }, raw: {}, estimatedMicroUsd: 20 } });
+      route.recipe = async runtime => { await runtime.call(fakeProviderCall(execute)); engineSiteFail(code); };
+      await payment();
+      for (const payload of pending.values()) await handleEngineQaQueueWake(db, payload);
+      expect(pending.size).toBe(2);
+      expect(route.send).toHaveBeenCalledTimes(2);
+      expect((route.send.mock.calls as unknown as [string, { wake: { hop: number } }][]).map(([, p]) => p.wake.hop)).toEqual([0, 1]);
+      expect(execute).toHaveBeenCalledTimes(1);
+      const cp = parseEngineCheckpoint((await db.generationJob.findUnique({ where: { orderId } }))?.pipelineCache);
+      expect(cp.phase).toBe('operator');
+      expect(cp.recovery).toBeUndefined();
+      expect(await db.order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'needs_human_qa',
+        manualReviewRequired: true, deliveryHoldReason: 'engine_site_hold:infrastructure', lastError: code });
+      // A redelivered final wake stays inert: no worker call, no refund path, no successor.
+      await handleEngineQaQueueWake(db, [...pending.values()][1]);
+      expect(route.send).toHaveBeenCalledTimes(2);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(await db.order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'needs_human_qa', lastError: code });
+    });
+
+  it('keeps the retry when the text hold cannot be written because the lease was lost', async () => {
+    const { db } = await setup();
+    const pending = queueEnv();
+    const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue({ kind: 'completed',
+      result: { output: { synthetic: true }, raw: {}, estimatedMicroUsd: 20 } });
+    route.recipe = async runtime => {
+      await runtime.call(fakeProviderCall(execute));
+      await db.generationJob.update({ where: { orderId }, data: { lockedBy: 'another_worker', leaseExpiresAt: new Date(Date.now() + 60_000) } });
+      engineSiteFail(ENGINE_STORY_READING_HELD);
+    };
+    await payment();
+    await handleEngineQaQueueWake(db, [...pending.values()][0]);
+    await handleEngineQaQueueWake(db, [...pending.values()][1]);
+    expect(route.send).toHaveBeenCalledTimes(3);
+    expect(route.send.mock.calls[2][2]).toMatchObject({ delaySeconds: 30 });
+    const cp = parseEngineCheckpoint((await db.generationJob.findUnique({ where: { orderId } }))?.pipelineCache);
+    expect(cp.phase).not.toBe('operator');
+    expect(await db.order.findUnique({ where: { id: orderId } })).toMatchObject({ manualReviewRequired: false, deliveryHoldReason: null });
   });
 
   it.each(['production', 'development'])('rejects queue configuration on %s outside the protected Preview', async mode => {

@@ -250,7 +250,7 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
         await r.call(s.plan('initial_storyboard_review'));
         engineSiteFail(ENGINE_STORYBOARD_HELD);
       };
-      expect(await s.invoke(run)).toMatchObject({ kind: 'held', code: ENGINE_STORYBOARD_HELD, terminalWritten: false });
+      expect(await s.invoke(run)).toMatchObject({ kind: 'held', code: ENGINE_STORYBOARD_HELD, terminalWritten: false, operatorParked: true });
       const job = await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } });
       const checkpoint = parseEngineCheckpoint(job!.pipelineCache);
       expect(checkpoint.phase).toBe('operator');
@@ -309,7 +309,7 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
       // The hosted worker yields between paid calls; the saved readings then decide on the invocation that has both.
       let result = await s.invoke(run);
       for (let hop = 0; result.kind === 'progress' && hop < 3; hop++) result = await s.invoke(run);
-      expect(result).toMatchObject({ kind: 'held', code: held, terminalWritten: false });
+      expect(result).toMatchObject({ kind: 'held', code: held, terminalWritten: false, operatorParked: true });
       const checkpoint = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
       expect(checkpoint.phase).toBe('operator');
       expect(checkpoint.recovery).toBeUndefined();
@@ -330,18 +330,13 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
       expect(await read(s.parent.id, 'https://other.example.invalid')).toBeUndefined();
       expect(await readQaStoryboardReviews(s.db, storage, 'synthetic_order', s.parent.id, syntheticQaOrigin)).toBeUndefined();
       expect(storage).not.toHaveBeenCalled();
-      const projected = (row: (typeof comparison.findings)[number], blocks: boolean) =>
-        ({ ...row, original: row.original, revised: row.revised, blocks });
+      // These synthetic receipts are not the engine's story wires, so the engine's own replay admits nothing: no reading,
+      // no decision. The engine-path projection (admitted, refused, corrected) is covered in qa-story-readings.spec.ts.
       expect(await read()).toEqual([
-        { step: 'story_final_review', summary: final.summary, findings: [] },
-        { step: 'story_comparison', summary: comparison.summary, findings: [
-          projected(comparison.findings[0], shape === 'historical'),
-          projected(comparison.findings[1], true),
-          projected(comparison.findings[2], false),
-        ] },
+        { step: 'story_final_review', status: 'unavailable' },
+        { step: 'story_comparison', status: 'unavailable' },
       ]);
-      storage.mockReturnValueOnce({ ...s.storage, read: async () => Buffer.from('{}') });
-      expect((await read())![0]).toEqual({ step: 'story_final_review', summary: null, findings: null });
+      expect(JSON.stringify(await read())).not.toContain(comparison.summary);
 
       expect(await s.invoke(run)).toMatchObject({ kind: 'busy' });
       expect(s.execute).toHaveBeenCalledTimes(2);
