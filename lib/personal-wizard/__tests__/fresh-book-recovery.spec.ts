@@ -7,11 +7,20 @@ import { tmpdir } from 'node:os';
 import sharp from 'sharp';
 const sdk = vi.hoisted(() => ({ create: vi.fn() }));
 vi.mock('openai', () => ({ default: class { responses = { create: sdk.create }; } }));
+/** Pass-through: every refusal of the storyboard source admission is recorded, so a real-data refusal is attributed to its exact cause. */
+const storyboardRefusals = vi.hoisted(() => [] as unknown[]);
+vi.mock('../storyboard', async importOriginal => {
+  const actual = await importOriginal<typeof import('../storyboard')>();
+  return { ...actual, prepareCurrentPersonalStoryboard: (...args: Parameters<typeof actual.prepareCurrentPersonalStoryboard>) => {
+    try { return actual.prepareCurrentPersonalStoryboard(...args); } catch (error) { storyboardRefusals.push(error); throw error; }
+  } };
+});
 import { personalStoryboardFixture } from './personal-storyboard-fixture';
 import { providerStoryboard, providerReview, withKind } from './storyboard-replan-fixture';
 import { STORYBOARD_MOMENTS_VERSION } from '../storyboard-moments';
 import { QUALITY_CATEGORIES } from '../../local-preview-quality';
-import type { SimpleStoryDraft } from '../simple-story-engine';
+import { prepareSimpleStory, type SimpleStoryDraft } from '../simple-story-engine';
+import { admitCurrentSimpleStorySource, SimpleStorySourceError } from '../simple-story-source';
 import { decodePersonalBookProviderOutput } from '../book-openai';
 import * as images from '../../generate-image';
 import { causalSourceReviewPacket, causalReviewPackets } from '../story-causal-experiment';
@@ -25,12 +34,13 @@ import { folderBaseline } from '../../../scripts/personal-child-anchor-rereview'
 import { CHILD_ANCHOR_REQUIRED_VISIBLE, CHILD_ANCHOR_INSPECTION_VERSION, childAnchorInspectionContextSha, CHILD_ANCHOR_MATERIALITY_VERSION,
   CHILD_ANCHOR_POSE_VERSION, CHILD_ANCHOR_POSE_CLAUSE_SHA256, CHILD_ANCHOR_VISIBILITY_RECOVERY_VERSION, childAnchorVisibilityCorrection,
   CHILD_ANCHOR_POSE_V2, CHILD_ANCHOR_POSE_CLAUSE_V2, CHILD_ANCHOR_EYE_SCALE_CLAUSE, CHILD_ANCHOR_PRODUCTION_POSE_LINE, CHILD_ANCHOR_TECHNIQUE_MANIFEST } from '../child-anchor-style';
-import { auditionReviewRule, AuditionMeter, verifyMeterRecords, savedSelfCheckNames, renderMaximum } from '../../../scripts/personal-simple-book-reviewed-audition';
+import { auditionReviewRule, AuditionMeter, verifyMeterRecords, savedSelfCheckNames, renderMaximum, auditionMeterRules, conservativeDebitOf,
+  orphanProvisionOf } from '../../../scripts/personal-simple-book-reviewed-audition';
 import { inspectedDesignWire, inspectedStyleWire } from '../../../scripts/personal-child-anchor-judges';
 import { planRereview, runRereview, REREVIEW_AMENDMENT, type RereviewConfig, type RereviewEnv } from '../../../scripts/personal-child-anchor-rereview';
 import { FRESH_BOOK_CYCLE, FRESH_BOOK_RECOVERY, FRESH_BOOK_STORYBOARD_REPAIR, FRESH_BOOK_STORYBOARD_CONTINUATION, FRESH_BOOK_STORYBOARD_REVALIDATION,
   FRESH_BOOK_STORYBOARD_EXTENSION, FRESH_BOOK_STORYBOARD_EXTENSION_REVALIDATION, FRESH_BOOK_STORYBOARD_CALIBRATION, FRESH_BOOK_STORYBOARD_PRESENCE,
-  FRESH_BOOK_CHILD_RECOVERY, FRESH_BOOK_CHILD_FRESH_ANCHOR, FRESH_BOOK_AUDITION_CONTINUATION, FRESH_BOOK_AUDITION_REREVIEW, freshBookProfileSchema }
+  FRESH_BOOK_CHILD_RECOVERY, FRESH_BOOK_CHILD_FRESH_ANCHOR, FRESH_BOOK_AUDITION_CONTINUATION, FRESH_BOOK_AUDITION_REREVIEW, freshBookProfileSchema, FreshBookError }
   from '../../../scripts/personal-fresh-book-authority';
 import { AUDITION_ATTEMPT_INTERRUPTED } from '../simple-book-reviewed-audition';
 import { planFreshBook, planFreshBookRecovery, runFreshBookText, runFreshBookTextRecovery, runFreshBookChild, runFreshBookBook, freshBookConfig, realFreshBookEnv,
@@ -44,7 +54,7 @@ import { planFreshBook, planFreshBookRecovery, runFreshBookText, runFreshBookTex
   STORYBOARD_REPAIR_RULES, REVIEW_RESERVE_FLOOR_MICRO_USD, planFreshBookChildRecovery, runFreshBookChildRecovery, CHILD_RECOVERY_ADMISSION_FILE,
   planFreshBookChildFreshAnchor, runFreshBookChildFreshAnchor, assertChildFreshAnchorFits, CHILD_FRESH_ANCHOR_ADMISSION_FILE,
   planFreshBookAuditionContinuation, runFreshBookAuditionContinuation, planFreshBookAuditionRereview, runFreshBookAuditionRereview,
-  type FreshBookConfig, type FreshTextTransports } from '../../../scripts/personal-fresh-book-driver';
+  freshBookLedger, type FreshBookConfig, type FreshTextTransports } from '../../../scripts/personal-fresh-book-driver';
 import { CALIBRATION_STORYBOARD_ADDENDUM, CALIBRATION_REVIEW_IMPACT_ADDENDUM, STORYBOARD_CALIBRATION_VERSION } from '../storyboard-calibration';
 import { PRESENCE_STORYBOARD_ADDENDUM, PRESENCE_REVIEW_ADDENDUM, STORYBOARD_PRESENCE_VERSION } from '../storyboard-presence';
 import { stageRules } from '../../../scripts/personal-new-book-experiment';
@@ -2775,317 +2785,121 @@ describe.skipIf(!real)('fresh-book same-book text recovery (native stages, synth
 });
 
 /**
- * The real-data dry plans below re-derive one closed historical book (fresh-book-usd7, October 2026) under the CURRENT engine and options.
- * Two later changes outside these lines make that impossible, and each refusal is the engine failing closed as designed:
- * - options: the wizard option set changed after the book was written (1f3d7937, 2026-10-28: all fifteen companions shown, drawable ones
- *   selectable). The saved story's writing binding (requestId, optionsFingerprint) no longer matches, so its source is refused
- *   (simple_story_source_writing_binding, surfaced as fresh_book_storyboard_repair_recovery);
- * - ledger: the book's own audition stage (2026-10-21..23) holds records of unknown cost or outcome that only its later owner-approved lines
- *   carry, so the earlier recovery line's ledger refuses (fresh_book_ledger_unknown).
- * Each dry plan skips ONLY for exactly its recorded drift (pinned by the test after this probe); any other refusal still runs it and fails.
+ * The actual closed book fresh-book-usd7 (October 2026), read only: no key, no provider, no write to the book or its authority root.
+ * Re-deriving it under the current engine refuses by design, for two pinned historical reasons, and these tests assert exactly those
+ * refusals where the engine derives them. They retire the earlier success re-derivations of these eight lines: the book can no longer be
+ * re-derived under the current option set, and each line's valid path stays covered by its synthetic line above on fixtures the current
+ * engine admits (text recovery; storyboard-only repair; diagnosed continuation; bound revalidation; owner-approved extension; extension
+ * revalidation; calibration; presence).
+ * - options: 1f3d7937 (2026-10-28) changed the wizard option set after the book was written. The saved writing binding differs from the one
+ *   the current engine derives in requestId, optionsFingerprint and bookDigest (the story shape is picked from the requestId), so every later
+ *   line refuses at the deepest re-derivation they all repeat, the recovery's held storyboard (recoveryHeld): simple_story_source
+ *   writing_binding, surfaced as fresh_book_storyboard_repair_recovery.
+ * - ledger: the book's own audition (2026-10-21..23) holds two settled failures of unknown cost and one claim without a result. The recovery
+ *   line's cumulative ledger refuses exactly those (fresh_book_ledger_unknown); every other stage re-derives known and settled.
+ * A further change in either binding, any other refusal in a chain or any other unknown record fails these tests.
  */
-const REAL_SAVED_OPTIONS_FINGERPRINT = 'f5ad4e9d849c971d05d60a72f3751cdcd4b03998a7c018a4865b0db1e56377ff';
-const realBookDrift = (() => {
-  if (!existsSync(REAL_CONFIG) || !existsSync(REAL_GRANT)) return null;
-  try {
-    const config = freshBookConfig(REAL_CONFIG);
-    const saved = json(path.join(config.bookDir, FRESH_BOOK_RECOVERY.folder, 'simple-book-result.json')).source.simpleSource.evidence.source;
-    const current = resolvePersonalWizardOptions(fileURLToPath(new URL('../../..', import.meta.url))).fingerprint;
-    const ledger = (planFreshBookRecovery(config, realFreshBookEnv(), REAL_GRANT).state.ledger as { refused?: unknown }).refused ?? null;
-    return { savedFingerprint: saved.optionsFingerprint as string, currentFingerprint: current, ledger, bookDir: config.bookDir };
-  } catch { return null; }
-})();
-const OPTIONS_DRIFT = !!realBookDrift && realBookDrift.savedFingerprint === REAL_SAVED_OPTIONS_FINGERPRINT &&
-  realBookDrift.currentFingerprint !== REAL_SAVED_OPTIONS_FINGERPRINT;
-const LEDGER_DRIFT = realBookDrift?.ledger === 'fresh_book_ledger_unknown';
-describe.skipIf(!realBookDrift || !OPTIONS_DRIFT && !LEDGER_DRIFT)('the actual book: the recorded drift the real-data dry plans skip for (read only)', () => {
-  it('names exactly the later option set and the audition records of unknown cost or outcome; nothing else', () => {
-    const drift = realBookDrift!;
-    if (OPTIONS_DRIFT) expect([drift.savedFingerprint, drift.currentFingerprint === drift.savedFingerprint]).toEqual([REAL_SAVED_OPTIONS_FINGERPRINT, false]);
-    if (LEDGER_DRIFT) {
-      // The audition's own records the earlier lines cannot carry: two settled failures of unknown cost and one claim without a result.
-      const dir = path.join(drift.bookDir, 'audition', 'paid-stages'), names = readdirSync(dir);
-      const steps = names.filter(n => n.endsWith('.claim.json')).map(n => n.slice(0, -'.claim.json'.length)).sort();
-      const unknownCost = steps.filter(s => existsSync(path.join(dir, `${s}.result.json`)) &&
-        typeof json(path.join(dir, `${s}.result.json`)).estimatedMicroUsd !== 'number');
-      const noResult = steps.filter(s => !existsSync(path.join(dir, `${s}.result.json`)));
-      expect([unknownCost, noResult]).toEqual([['page_2_0_qa', 'r1_page_2_2_qa'], ['r5_page_1_1_qa']]);
-    }
-  });
-});
+const REAL_SAVED_BINDING = { version: 'personal-simple-writing-source/v1', engineVersion: 'personal-simple-story/v1',
+  requestId: '5e46973fa58a45279d278cdf74f5d3f32863f71bb0a7f9d2fd48119136adb15e',
+  optionsFingerprint: 'f5ad4e9d849c971d05d60a72f3751cdcd4b03998a7c018a4865b0db1e56377ff',
+  characterDigest: '02e760f0aa8600e21e278429c6830e2d6db3308d7b8061a124565201167e72d6',
+  bookDigest: '720d420e0c779f238ff157e40e2551e507f4df4c2fe6920d19546691c9791990' };
+const REAL_CURRENT_BINDING = { ...REAL_SAVED_BINDING, requestId: 'fa44f25010b3e214bff01d0d4c21b86fe95396e5960bb753ab69ab7495693923',
+  optionsFingerprint: '98da536bcb17f23254d5c342f369a1b0e30935fe9dfe38df4e8bb1c4c378c88c',
+  bookDigest: 'e203b9d6b5ab125037fcd52af3d6c4b03d43751ee3af71690d142dff829a3d17' };
+const REAL_ARCHIVE = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018';
+const REAL_RECOVERY_GRANT = `${REAL_ARCHIVE}/f4-text-recovery/fresh-book-recovery-grant-STAGED-da2b5841.json`;
+const REAL_REPAIR_GRANT = `${REAL_ARCHIVE}/f7-original-lineage/fresh-book-storyboard-repair-grant-STAGED-9cda8e37.json`;
+const REAL_CONTINUATION_GRANT = `${REAL_ARCHIVE}/engine-recovery-20261019/fresh-book-storyboard-continuation-grant-STAGED-86e5c37f.json`;
+const REAL_REVALIDATION_GRANT = `${REAL_ARCHIVE}/engine-revalidation-20261019/fresh-book-storyboard-revalidation-grant-STAGED-a4aaeb0e.json`;
+const REAL_EXTENSION_GRANT = `${REAL_ARCHIVE}/engine-claim-basis-20261019/fresh-book-storyboard-extension-grant-STAGED-42fafd71.json`;
+const REAL_EXTENSION_REVALIDATION_GRANT = `${REAL_ARCHIVE}/engine-staging-fields-20261020/fresh-book-storyboard-extension-revalidation-grant-STAGED-99f97904.json`;
+const REAL_CALIBRATION_GRANT = `${REAL_ARCHIVE}/engine-calibration-20261020/fresh-book-storyboard-calibration-grant-STAGED-40927765.json`;
+const REAL_OWNERS = 'C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246';
+const REAL_OWNER_APPROVAL = `${REAL_OWNERS}/OWNER-APPROVAL-REFINED-B-ATTEMPT4-20261019.txt`;
+const REAL_OWNER_APPROVAL_5 = `${REAL_OWNERS}/OWNER-APPROVAL-CORRECTED-B-ATTEMPT5-20261020.txt`;
+const REAL_OWNER_CONTINUATION = `${REAL_OWNERS}/OWNER-SAME-BOOK-CONTINUATION-AFTER-ATTEMPT5-20261020.txt`;
+const realOutcome = (name: string) => path.join(FRESH_BOOK_CYCLE.authorityRoot, name);
+/** Each later line, the files its dry plan needs, and the plan itself (each re-derives the whole saved lineage before its own step). */
+const REAL_LINES: [string, string[], (config: FreshBookConfig, env: ReturnType<typeof realFreshBookEnv>) => unknown][] = [
+  ['the held recovery: storyboard-repair dry plan', [REAL_RECOVERY_GRANT], (c, e) => planFreshBookStoryboardRepair(c, e, REAL_RECOVERY_GRANT)],
+  ['the held repair: diagnosed continuation dry plan', [REAL_REPAIR_GRANT], (c, e) => planFreshBookStoryboardContinuation(c, e, REAL_REPAIR_GRANT)],
+  ['the refused continuation: revalidation dry plan', [REAL_CONTINUATION_GRANT, realOutcome(FRESH_BOOK_STORYBOARD_CONTINUATION.outcomeName)],
+    (c, e) => planFreshBookStoryboardRevalidation(c, e, REAL_CONTINUATION_GRANT)],
+  ['the held revalidation: owner-approved extension dry plan', [REAL_REVALIDATION_GRANT, REAL_OWNER_APPROVAL,
+    realOutcome(FRESH_BOOK_STORYBOARD_REVALIDATION.outcomeName)], (c, e) => planFreshBookStoryboardExtension(c, e, REAL_REVALIDATION_GRANT, REAL_OWNER_APPROVAL)],
+  ['the refused extension: extension revalidation dry plan', [REAL_EXTENSION_GRANT, realOutcome(FRESH_BOOK_STORYBOARD_EXTENSION.outcomeName)],
+    (c, e) => planFreshBookStoryboardExtensionRevalidation(c, e, REAL_EXTENSION_GRANT)],
+  ['the held extension revalidation: owner-approved calibration dry plan', [REAL_EXTENSION_REVALIDATION_GRANT, REAL_OWNER_APPROVAL_5,
+    realOutcome(FRESH_BOOK_STORYBOARD_EXTENSION_REVALIDATION.outcomeName)],
+    (c, e) => planFreshBookStoryboardCalibration(c, e, REAL_EXTENSION_REVALIDATION_GRANT, REAL_OWNER_APPROVAL_5)],
+  ['the held calibration: owner-directed presence dry plan', [REAL_CALIBRATION_GRANT, REAL_OWNER_CONTINUATION,
+    realOutcome(FRESH_BOOK_STORYBOARD_CALIBRATION.outcomeName)], (c, e) => planFreshBookStoryboardPresence(c, e, REAL_CALIBRATION_GRANT, REAL_OWNER_CONTINUATION)],
+];
+const realAuthority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
+  .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
+const refusalOf = async (run: () => unknown) => { try { await run(); } catch (error) { return error; } return null; };
 
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_GRANT) || LEDGER_DRIFT)('the actual saved failed book: recovery dry plan (read only, no key, no provider, no write)', () => {
-  it('binds the consumed original grant/claim/outcome/seal and the known ledger; the ONE recovery is consumed (held), its records intact', () => {
-    const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), book = tree(config.bookDir);
-    const { plan, grantDraft, state } = planFreshBookRecovery(config, env, REAL_GRANT);
+describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_GRANT))('the actual closed book fresh-book-usd7: its pinned historical refusals (read only, no key, no provider, no write)', () => {
+  it('options: the saved and current writing bindings differ in exactly the option-derived fields, and admission refuses with writing_binding', () => {
+    const config = freshBookConfig(REAL_CONFIG), profile = json(config.profileFile);
+    const result = json(path.join(config.bookDir, FRESH_BOOK_RECOVERY.folder, 'simple-book-result.json')), evidence = result.source.simpleSource.evidence;
+    const options = resolvePersonalWizardOptions(fileURLToPath(new URL('../../..', import.meta.url)));
+    const canonical = prepareSimpleStory(profile.request, options, profile.seed).accepted.canonical;
+    // The engine's own reconstruction of that saved source version and seed (personal-simple-story/v1 is the default experience).
+    const now = prepareSimpleStory(canonical, options, evidence.seed);
+    const binding = { version: 'personal-simple-writing-source/v1', engineVersion: now.version, requestId: now.accepted.requestId,
+      optionsFingerprint: now.accepted.optionsFingerprint, characterDigest: now.brief.companion.characterDigest, bookDigest: sha(canonicalJson(now.book)) };
+    expect([evidence.source, evidence.shape]).toEqual([REAL_SAVED_BINDING, 'something_missing']);
+    expect([options.fingerprint, binding, now.shape.id]).toEqual([REAL_CURRENT_BINDING.optionsFingerprint, REAL_CURRENT_BINDING, 'strange_visitor']);
+    let refused: unknown = null;
+    try { admitCurrentSimpleStorySource(canonical, result.source, options); } catch (error) { refused = error; }
+    expect(refused).toBeInstanceOf(SimpleStorySourceError);
+    expect((refused as SimpleStorySourceError).code).toBe('writing_binding');
+  });
+
+  it('ledger: the recovery line refuses on exactly the three audition records; every other stage re-derives known and settled', () => {
+    const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), book = tree(config.bookDir), records = realAuthority();
+    const { plan, grantDraft, state, rereview } = planFreshBookRecovery(config, env, REAL_GRANT);
     expect(grantDraft.original.grantSha256).toBe('fc6db297bfa344f7bcbc97dda1c6e1b39e0d23226557960be02bdfc52c9a41d3');
     expect(grantDraft.original.engineHead).toBe('96dedda4b958535c79a90f1627936dfa560ae5d4');
     expect(grantDraft.ledger).toEqual({ diagnosticSettledMicroUsd: 128930, originalTextKnownMicroUsd: 36450, originalTextCalls: 2 });
-    // Ran once on 2026-10-18 under its grant (199c512c...): claimed, held by its storyboard review, no successor; both stages re-derive as recorded.
     expect([plan.providerCalls, plan.keyRead, state.recoveryClaimExists, state.recoveryOutcomeExists, state.recoveryFolderExists, state.successorExists])
       .toEqual([0, false, true, true, true, false]);
-    expect((state.ledger as any).stages.slice(0, 2)).toEqual([{ name: 'text', knownMicroUsd: 36450, calls: 2 }, { name: 'text-recovery', knownMicroUsd: 65138, calls: 2 }]);
-    expect(tree(config.bookDir)).toEqual(book);
-  });
-});
+    expect(state.ledger).toEqual({ refused: 'fresh_book_ledger_unknown' });
+    const paid = path.join(config.bookDir, 'audition', 'paid-stages'), meter = verifyMeterRecords(paid, auditionMeterRules);
+    const unknownCost = meter.filter(r => r.result && typeof r.result.estimatedMicroUsd !== 'number').map(r => r.claim.step as string);
+    const noResult = meter.filter(r => !r.result).map(r => r.claim.step as string);
+    expect([meter.length, unknownCost, noResult]).toEqual([60, ['page_2_0_qa', 'r1_page_2_2_qa'], ['r5_page_1_1_qa']]);
+    // Those three records, and only they, explain the refusal: accounted for by the driver's own debits (the two failures) and provision
+    // (the orphan claim), the same ledger re-derives every stage with nothing unknown; without any one of them it refuses again.
+    const debits = unknownCost.map(step => conservativeDebitOf(paid, step)), provisions = noResult.map(step => orphanProvisionOf(paid, step));
+    expect(freshBookLedger(config, env, rereview, true, debits, provisions).stages).toEqual([
+      { name: 'text', knownMicroUsd: 36450, calls: 2 }, { name: 'text-recovery', knownMicroUsd: 65138, calls: 2 },
+      { name: 'child', knownMicroUsd: 61646, calls: 3 }, { name: 'audition', knownMicroUsd: 3686722, calls: 60, conservativeDebitMicroUsd: 1200000,
+        actualChargeUnknownCalls: 3, orphanProvisionMicroUsd: 600000, actualOutcomeUnknownCalls: 1 }]);
+    for (const [partialDebits, partialProvisions] of [[debits.slice(1), provisions], [debits.slice(0, 1), provisions], [debits, []]] as const) {
+      let code: unknown = null;
+      try { freshBookLedger(config, env, rereview, true, partialDebits, partialProvisions); } catch (error) { code = (error as FreshBookError).code; }
+      expect(code).toBe('fresh_book_ledger_unknown');
+    }
+    expect([tree(config.bookDir), realAuthority()]).toEqual([book, records]);
+  }, 120_000);  // re-derives every stage's records (60 audition calls) once per ledger
 
-const REAL_RECOVERY_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/f4-text-recovery/fresh-book-recovery-grant-STAGED-da2b5841.json';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_RECOVERY_GRANT) || OPTIONS_DRIFT)('the actual held recovery: storyboard-repair dry plan and preview (read only, no key, no provider, no write)', () => {
-  const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
-    .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
-  it('re-derives the held storyboard from its paid answers; all 6 findings reach the planner request, which fits every limit', async () => {
-    const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), book = tree(config.bookDir), records = authority();
-    const { plan, grantDraft, repair } = planFreshBookStoryboardRepair(config, env, REAL_RECOVERY_GRANT);
-    expect(grantDraft.recovery).toMatchObject({ grantSha256: '199c512cb49368bdd2d5bb2707b901c7bac35c42377cdeaecca48ddf9264500e',
-      originalClaimSha256: '96ef1b42631c32f9c5158f7b2a771f09a3080b2371e2c2bf030dd6d07d1a245b' });
-    expect(grantDraft.held).toEqual({ sourceDigest: '2471486f4f680f7675e7ddf430bc1553ded9324a812b271409c1afe546b51474',
-      storyboardDigest: 'ffd560995dd831e138a223c90eedc344c7b4fae330aed5c88c76c76774f28624', reviewDigest: '3769368a95eab4a3ae8ee5113b56b66878fa6ef71340d47a6ef9b7be667a47d7',
-      disposition: 'held_uncertain', draftSha256: '37a35d16368010189de3204bd2cecf241947d8e8f6ee2cd71c4b29eab374b3e9', findings: 6 });
-    expect(grantDraft.ledger).toEqual({ diagnosticSettledMicroUsd: 128930, bookKnownMicroUsd: 101588, calls: 4 });
-    expect([plan.providerCalls, plan.keyRead, grantDraft.allowance]).toEqual([0, false, { plannerCalls: 1, apiCalls: 1, reviewReserveFloorMicroUsd: 600000 }]);
-    const preview = await previewFreshBookStoryboardRepair(config, repair);
-    expect(preview).toMatchObject({ findings: 6, contentByteLimit: 104000, wireByteLimit: 104000, sessionGuardMicroUsd: 2000000 });
-    expect([preview.contentBytes <= preview.contentByteLimit, preview.wireBytes <= preview.wireByteLimit, preview.reservedMicroUsd <= preview.sessionGuardMicroUsd])
-      .toEqual([true, true, true]);
-    expect([tree(config.bookDir), authority()]).toEqual([book, records]);
-  });
-  it.skipIf(existsSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, FRESH_BOOK_STORYBOARD_REPAIR.claimName)))('before its one run: nothing claimed, and the balance covers the review floor', () => {
-    const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), { state } = planFreshBookStoryboardRepair(config, env, REAL_RECOVERY_GRANT);
-    expect([state.claimExists, state.outcomeExists, state.successorExists, state.folderExists]).toEqual([false, false, false, false]);
-    expect(state.reviewFloor).toEqual({ remainingMicroUsd: 6898412, reviewFloorMicroUsd: 600000 });
-  });
-});
-
-const REAL_REPAIR_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/f7-original-lineage/fresh-book-storyboard-repair-grant-STAGED-9cda8e37.json';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_REPAIR_GRANT) || OPTIONS_DRIFT)('the actual held repair: diagnosed continuation dry plan and preview (read only, no key, no provider, no write)', () => {
-  const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
-    .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
-  it('imports the two historical held candidates, derives the diagnosis from the saved evidence, and the ONE planner request fits every limit', async () => {
-    const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), book = tree(config.bookDir), records = authority();
-    const { plan, grantDraft, continuation, recoveryRecord, diagnosisRecord } = planFreshBookStoryboardContinuation(config, env, REAL_REPAIR_GRANT);
-    // The consumed repair authority and its held candidate, exactly as the owner amendment records them.
-    expect(grantDraft.repair).toMatchObject({ grantSha256: '999accd51d1057215c890df402577ae501f04614e0e730bd6fafcc2a4ed564ef',
-      reviewReceiptSha256: 'c5a62c0fa38b753592d8f7fffbdc3310d892eadcb835f8b4beea6e15ff009046',
-      originalClaimSha256: '96ef1b42631c32f9c5158f7b2a771f09a3080b2371e2c2bf030dd6d07d1a245b' });
-    expect(grantDraft.held).toMatchObject({ sourceDigest: '455259ad42ffd0ce8c7a8bbb7009d254dddc195832243f2e45223109aa2aa6ce',
-      storyboardDigest: '4f3d55d9bc700940dd6dadefd21e55480745a5ea843948794707998483526a1c', disposition: 'held_uncertain', findings: 6 });
-    expect(grantDraft.ledger).toEqual({ diagnosticSettledMicroUsd: 128930, bookKnownMicroUsd: 155406, calls: 5 });
-    expect([plan.providerCalls, plan.keyRead, grantDraft.allowance]).toEqual([0, false, { plannerCalls: 1, apiCalls: 1, reviewReserveFloorMicroUsd: 600000 }]);
-    // The engine's recovery state: two consecutive held candidates (their own contexts and costs), diagnosis required, one attempt left.
-    expect(recoveryRecord).toMatchObject({ mode: 'diagnose_and_change_strategy', consecutiveFailures: 2, remaining: 1, maxAttempts: 3 });
-    expect(recoveryRecord.attempts.map(a => [a.line, a.storyboardDigest.slice(0, 8), a.findings.length, a.costs])).toEqual([
-      ['text-recovery', 'ffd56099', 6, { plannerClaudeMaxMicroUsd: 623664, reviewApiMicroUsd: 60226 }],
-      ['storyboard-repair', '4f3d55d9', 6, { plannerClaudeMaxMicroUsd: 501261, reviewApiMicroUsd: 53818 }]]);
-    expect(recoveryRecord.attempts[0].contextDigest).not.toBe(recoveryRecord.attempts[1].contextDigest);
-    const d = diagnosisRecord.diagnosis;
-    expect(d.findings.map(f => [f.key, f.trajectory])).toEqual([['book:manuscript_fidelity', 'repeated_check_new_detail'], ['book:continuity', 'repeated_check_new_detail'],
-      ['page:4:physical_state', 'repeated_check_new_detail'], ['page:6:physical_state', 'new'], ['page:8:moment', 'new'], ['page:8:identity_and_set', 'new']]);
-    expect(d.resolved.map(f => f.key)).toEqual(['page:3:physical_state', 'page:7:moment', 'page:7:physical_state']);
-    expect([d.protectedPages, d.allowance]).toEqual([[3, 7], { nextAttempt: 3, maxAttempts: 3, remainingAfterNext: 0 }]);
-    // A finding on a section the repair did not change is visible as such (never assumed to be reviewer randomness).
-    expect(d.findings.find(f => f.key === 'page:6:physical_state')!.changedInLatestAttempt).toEqual([]);
-    const preview = await previewFreshBookStoryboardContinuation(config, continuation);
-    expect(preview).toMatchObject({ findings: 6, resolutionsRequired: 6, protectedPages: [3, 7], outputCap: 50000, diagnosisDigest: grantDraft.recovery.diagnosisDigest });
-    expect([preview.contentBytes <= preview.contentByteLimit, preview.wireBytes <= preview.wireByteLimit, preview.argvChars <= preview.argvLimit,
-      preview.reservedMicroUsd <= preview.sessionGuardMicroUsd]).toEqual([true, true, true, true]);
-    // Legacy on real data: the consumed repair's own planner request, rebuilt by this code, is byte-identical to the one it was admitted with.
-    const repairDir = path.join(config.bookDir, FRESH_BOOK_STORYBOARD_REPAIR.folder);
-    expect(await previewFreshBookStoryboardRepair(config, JSON.parse(readFileSync(path.join(repairDir, 'storyboard_repair_input.json'), 'utf8'))))
-      .toEqual(JSON.parse(readFileSync(path.join(repairDir, 'repair-admission.json'), 'utf8')).preview);
-    expect([tree(config.bookDir), authority()]).toEqual([book, records]);
-  });
-});
-
-const REAL_CONTINUATION_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/engine-recovery-20261019/fresh-book-storyboard-continuation-grant-STAGED-86e5c37f.json';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_CONTINUATION_GRANT) || OPTIONS_DRIFT ||
-  !existsSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, FRESH_BOOK_STORYBOARD_CONTINUATION.outcomeName)))('the actual refused continuation: revalidation dry plan and review preview (read only, no key, no provider, no write)', () => {
-  const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
-    .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
-  it('binds the consumed continuation and its compile refusal, reproduces it on the paid answer, and the corrected candidate\'s ONE review request fits every limit', async () => {
-    const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), book = tree(config.bookDir), records = authority();
-    const { plan, grantDraft, input } = await planFreshBookStoryboardRevalidation(config, env, REAL_CONTINUATION_GRANT);
-    // The consumed continuation (its grant, claim, refusal and ONE paid planner session), exactly as it ran on 2026-10-19.
-    expect(grantDraft.continuation).toMatchObject({ grantSha256: 'f14ab4b960490f6b9a876a3135256436300d1a3f0d9c8c40e43f47da5ee2d176',
-      plannerWireDigest: '40d0ce1513f9b9908226bb6765bbfb90bb2a5b481128c4cfc14583ce69055a81', plannerMaxMicroUsd: 1002229,
-      repairClaimSha256: '127cab961bbaa076cc9e298ba1be8a8d74ef760b3c0ea18550e70200d150b4a6', originalClaimSha256: '96ef1b42631c32f9c5158f7b2a771f09a3080b2371e2c2bf030dd6d07d1a245b' });
-    // The paid answer: the strict check refused exactly three book-level names; the correction resolves each to the ONE engine section it changed.
-    expect(grantDraft.candidate).toMatchObject({ claims: 66, resolutions: 6, resolvedNames: [{ from: 'book:recurringProps', to: ['book:plan.recurringProps'] },
-      { from: 'book:continuity', to: ['book:continuity.entities'] }, { from: 'book:locations', to: ['book:plan.locations'] }] });
-    expect(grantDraft.recovery).toMatchObject({ attempt: 3, maxAttempts: 3, diagnosisDigest: JSON.parse(readFileSync(REAL_CONTINUATION_GRANT, 'utf8')).recovery.diagnosisDigest });
-    // The API ledger is unchanged by the refusal (no review was claimed); the planner session is Claude Max, reported separately.
-    expect(grantDraft.ledger).toEqual({ diagnosticSettledMicroUsd: 128930, bookKnownMicroUsd: 155406, calls: 5 });
-    expect([plan.providerCalls, plan.keyRead, grantDraft.allowance]).toEqual([0, false, { plannerCalls: 0, apiCalls: 1, reviewReserveFloorMicroUsd: 600000 }]);
-    const preview = await previewFreshBookStoryboardRevalidation(config, input);
-    expect(preview).toMatchObject({ sourceDigest: grantDraft.candidate.sourceDigest, storyboardDigest: grantDraft.candidate.storyboardDigest, contentByteLimit: 104000,
-      reviewFloorMicroUsd: 600000, maxOutputTokens: 39000, model: 'gpt-6.1-sol' });
-    expect([preview.contentBytes <= preview.contentByteLimit, preview.reviewReserveMicroUsd >= 600000,
-      preview.reviewReserveMicroUsd <= 7_000_000 - grantDraft.ledger.bookKnownMicroUsd]).toEqual([true, true, true]);
-    expect([tree(config.bookDir), authority()]).toEqual([book, records]);
-  });
-});
-
-const REAL_REVALIDATION_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/engine-revalidation-20261019/fresh-book-storyboard-revalidation-grant-STAGED-a4aaeb0e.json';
-const REAL_OWNER_APPROVAL = 'C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/OWNER-APPROVAL-REFINED-B-ATTEMPT4-20261019.txt';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_REVALIDATION_GRANT) || !existsSync(REAL_OWNER_APPROVAL) || OPTIONS_DRIFT ||
-  !existsSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, FRESH_BOOK_STORYBOARD_REVALIDATION.outcomeName)))('the actual held revalidation: the owner-approved extension dry plan and planner preview (read only, no key, no provider, no write)', () => {
-  const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
-    .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
-  it('binds the held revalidation (its 10 findings) and the owner\'s record, derives attempt 4 of 4, and the ONE planner request fits every limit', async () => {
-    const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), book = tree(config.bookDir), records = authority();
-    const { plan, grantDraft, input, recoveryRecord, diagnosisRecord } = await planFreshBookStoryboardExtension(config, env, REAL_REVALIDATION_GRANT, REAL_OWNER_APPROVAL);
-    // The consumed revalidation (its unused-then-consumed grant 059c6686..., its review held it at the base ceiling), exactly as it ran on 2026-10-19.
-    expect(grantDraft.revalidation.grantSha256).toBe(sha(readFileSync(REAL_REVALIDATION_GRANT)));
-    expect(grantDraft.revalidation.grantSha256.slice(0, 8)).toBe('059c6686');
-    expect(grantDraft.revalidation).toMatchObject({ originalClaimSha256: '96ef1b42631c32f9c5158f7b2a771f09a3080b2371e2c2bf030dd6d07d1a245b',
-      repairClaimSha256: '127cab961bbaa076cc9e298ba1be8a8d74ef760b3c0ea18550e70200d150b4a6' });
-    expect(grantDraft.ownerApproval).toEqual({ file: path.resolve(REAL_OWNER_APPROVAL), sha256: sha(readFileSync(REAL_OWNER_APPROVAL)) });
-    expect(grantDraft.held).toEqual({ sourceDigest: 'a508438ee9c0d3a4aba99d6197745c2bebb8fd57221f9b01319828d2876feb72',
-      storyboardDigest: 'db61a2dd99875171557410b2faacad068715cd7ca8f666b66944718bee35d1db', reviewDigest: '4f8f60272fad680e7dea3ff316dae3678ac123943953bc3bbfa3c502d329dc8f',
-      disposition: 'held_uncertain', draftSha256: '7dee3b5efa4bdc92a4e46fa51ec07a000d0aedba5591d972946c04a4d5ed750a', findings: 10 });
-    // The API ledger through the revalidation; the planner sessions are Claude Max, reported separately.
-    expect(grantDraft.ledger).toEqual({ diagnosticSettledMicroUsd: 128930, bookKnownMicroUsd: 247596, calls: 6 });
-    expect([plan.providerCalls, plan.keyRead, grantDraft.allowance, grantDraft.addedContracts]).toEqual([0, false,
-      { plannerCalls: 1, apiCalls: 1, reviewReserveFloorMicroUsd: 600000 }, ['claimBasisContract']]);
-    // The engine's recovery state under the owner's ceiling: three consecutive held candidates (their own contexts and costs), one attempt left.
-    expect(grantDraft.recovery).toMatchObject({ attempts: 3, maxAttempts: 4, consecutiveFailures: 3, mode: 'diagnose_and_change_strategy' });
-    expect(recoveryRecord.attempts.map(a => [a.line, a.storyboardDigest.slice(0, 8), a.findings.length, a.costs])).toEqual([
-      ['text-recovery', 'ffd56099', 6, { plannerClaudeMaxMicroUsd: 623664, reviewApiMicroUsd: 60226 }],
-      ['storyboard-repair', '4f3d55d9', 6, { plannerClaudeMaxMicroUsd: 501261, reviewApiMicroUsd: 53818 }],
-      ['storyboard-revalidation', 'db61a2dd', 10, { plannerClaudeMaxMicroUsd: 1002229, reviewApiMicroUsd: 92190 }]]);
-    expect(diagnosisRecord.diagnosis.allowance).toEqual({ nextAttempt: 4, maxAttempts: 4, remainingAfterNext: 0 });
-    expect(input).toMatchObject({ addedContracts: ['claimBasisContract'], parentCompile: { selfCheckNames: true },
-      extension: { version: 'storyboard-attempt-extension/v1', maxAttempts: 4, approvalSha256: grantDraft.ownerApproval.sha256 } });
-    const preview = await previewFreshBookStoryboardExtension(config, input);
-    expect(preview).toMatchObject({ findings: 10, resolutionsRequired: 10, protectedPages: [4], outputCap: 50000, diagnosisDigest: grantDraft.recovery.diagnosisDigest });
-    expect([preview.contentBytes <= preview.contentByteLimit, preview.wireBytes <= preview.wireByteLimit, preview.argvChars <= preview.argvLimit,
-      preview.reservedMicroUsd <= preview.sessionGuardMicroUsd]).toEqual([true, true, true, true]);
-    expect([tree(config.bookDir), authority()]).toEqual([book, records]);
-  }, 240_000);  // re-derives the whole saved lineage (text, recovery, repair, continuation, revalidation) from its paid records
-});
-
-const REAL_EXTENSION_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/engine-claim-basis-20261019/fresh-book-storyboard-extension-grant-STAGED-42fafd71.json';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_EXTENSION_GRANT) || OPTIONS_DRIFT ||
-  !existsSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, FRESH_BOOK_STORYBOARD_EXTENSION.outcomeName)))('the actual refused extension: extension revalidation dry plan and review preview (read only, no key, no provider, no write)', () => {
-  const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
-    .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
-  it('binds the consumed extension and its compile refusal, reproduces it on the paid answer, and the corrected candidate\'s ONE review request fits every limit', async () => {
-    const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), book = tree(config.bookDir), records = authority();
-    const { plan, grantDraft, input } = await planFreshBookStoryboardExtensionRevalidation(config, env, REAL_EXTENSION_GRANT);
-    // The consumed extension (its grant, claim, refusal and ONE paid planner session), exactly as it ran on 2026-10-19 (22:08..22:13Z).
-    expect(grantDraft.extension).toMatchObject({ grantSha256: '8e700b5c90373268145ad927a35dd38f214a86703943585631769112ad2d7dbe',
-      plannerWireDigest: 'f1d29fd1d3ce574153867fc6bea3c1a1197a0ccb57484e5a49b3f52f3c49292e', plannerMaxMicroUsd: 1053404,
-      repairClaimSha256: '127cab961bbaa076cc9e298ba1be8a8d74ef760b3c0ea18550e70200d150b4a6', originalClaimSha256: '96ef1b42631c32f9c5158f7b2a771f09a3080b2371e2c2bf030dd6d07d1a245b' });
-    expect(grantDraft.ownerApproval.sha256).toBe('b2b3a33eb439aee95a7f4960507307ae4652c7e138acf758e6637bca07a0c5ac');
-    // The paid answer: the strict check refused exactly two staged plan direction fields; the correction admits them and nothing else changed.
-    expect(grantDraft.candidate).toMatchObject({ claims: 61, resolutions: 10, stagedFields: [{ page: 2, ref: 'p2:composition' }, { page: 3, ref: 'p3:childAction' }] });
-    expect(grantDraft.recovery).toEqual({ attempt: 4, maxAttempts: 4, stateSha256: '3cd403461c403a7c4d443b1023d26e67bdc42b1a0e1ba61f2bf3569cc3760d99',
-      diagnosisDigest: 'e9d613c11f65a60f41cc00d80d934061703361077f679dccf90353a2acaa2771' });
-    // The API ledger is unchanged by the refusal (no review was claimed); the planner session is Claude Max, reported separately.
-    expect(grantDraft.ledger).toEqual({ diagnosticSettledMicroUsd: 128930, bookKnownMicroUsd: 247596, calls: 6 });
-    expect([plan.providerCalls, plan.keyRead, grantDraft.allowance, grantDraft.compile]).toEqual([0, false, { plannerCalls: 0, apiCalls: 1, reviewReserveFloorMicroUsd: 600000 },
-      ['storyboard-self-check-names/v1', 'storyboard-claim-basis-staging-fields/v1']]);
-    const preview = await previewFreshBookStoryboardExtensionRevalidation(config, input);
-    expect(preview).toMatchObject({ sourceDigest: grantDraft.candidate.sourceDigest, storyboardDigest: grantDraft.candidate.storyboardDigest, contentByteLimit: 104000,
-      reviewFloorMicroUsd: 600000, maxOutputTokens: 39000, model: 'gpt-6.1-sol' });
-    expect([preview.contentBytes <= preview.contentByteLimit, preview.reviewReserveMicroUsd >= 600000,
-      preview.reviewReserveMicroUsd <= 7_000_000 - grantDraft.ledger.bookKnownMicroUsd]).toEqual([true, true, true]);
-    expect([tree(config.bookDir), authority()]).toEqual([book, records]);
-  }, 240_000);
-});
-
-const REAL_EXTENSION_REVALIDATION_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/engine-staging-fields-20261020/fresh-book-storyboard-extension-revalidation-grant-STAGED-99f97904.json';
-const REAL_OWNER_APPROVAL_5 = 'C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/OWNER-APPROVAL-CORRECTED-B-ATTEMPT5-20261020.txt';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_EXTENSION_REVALIDATION_GRANT) || !existsSync(REAL_OWNER_APPROVAL_5) || OPTIONS_DRIFT ||
-  !existsSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, FRESH_BOOK_STORYBOARD_EXTENSION_REVALIDATION.outcomeName)))('the actual held extension revalidation: the owner-approved calibration dry plan and planner preview (read only, no key, no provider, no write)', () => {
-  const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
-    .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
-  it('binds the held attempt 4 (9 findings, 7 groups) and the owner\'s second record, derives attempt 5 of 5, and the ONE compacted planner request fits every limit', async () => {
-    const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), book = tree(config.bookDir), records = authority();
-    const { plan, grantDraft, input, recoveryRecord, diagnosisRecord } = await planFreshBookStoryboardCalibration(config, env, REAL_EXTENSION_REVALIDATION_GRANT,
-      REAL_OWNER_APPROVAL_5);
-    // The consumed extension revalidation (its grant d9ed6fcc..., its review held attempt 4 at the owner's ceiling), exactly as it ran on 2026-10-20.
-    expect(grantDraft.extensionRevalidation).toMatchObject({ grantSha256: 'd9ed6fcca806e6dec804729a202b1a761ff3316c458827b9e37c224e204539aa',
-      repairClaimSha256: '127cab961bbaa076cc9e298ba1be8a8d74ef760b3c0ea18550e70200d150b4a6', originalClaimSha256: '96ef1b42631c32f9c5158f7b2a771f09a3080b2371e2c2bf030dd6d07d1a245b' });
-    expect(grantDraft.ownerApproval).toEqual({ file: path.resolve(REAL_OWNER_APPROVAL_5), sha256: sha(readFileSync(REAL_OWNER_APPROVAL_5)) });
-    expect(grantDraft.held).toEqual({ sourceDigest: 'f675115fa0954d2937f7f6e6b7bfe042281d70c4262c36575adb749dd6ce0d0d',
-      storyboardDigest: 'ce4c50256f23ad47daaac87087e498c52f015e20808944af003c4bff41b4247c', reviewDigest: 'e44871ee7bfdcf6be057373a717547ae4e797dcbed78e6a8302ac71fa359be19',
-      disposition: 'held_uncertain', draftSha256: '046a8b5eb99c03d8ce65a8c40139939481f33fc56795641ff5ad6faaa1800c8c', findings: 9, findingGroups: 7 });
-    // The API ledger through the extension revalidation; the planner sessions are Claude Max, reported separately.
-    expect(grantDraft.ledger).toEqual({ diagnosticSettledMicroUsd: 128930, bookKnownMicroUsd: 336948, calls: 7 });
-    expect([plan.providerCalls, plan.keyRead, grantDraft.allowance, grantDraft.addedContracts, grantDraft.compile, grantDraft.plannerSchema]).toEqual([0, false,
-      { plannerCalls: 1, apiCalls: 1, reviewReserveFloorMicroUsd: 600000 }, ['calibrationContract'],
-      ['storyboard-self-check-names/v1', 'storyboard-claim-basis-staging-fields/v1'], 'definition-names/v1']);
-    // The engine's recovery state under the owner's ceiling 5: four consecutive held candidates (their own contexts and costs), one attempt left.
-    expect(grantDraft.recovery).toMatchObject({ attempts: 4, maxAttempts: 5, consecutiveFailures: 4, mode: 'diagnose_and_change_strategy' });
-    expect(recoveryRecord.attempts.map(a => [a.line, a.storyboardDigest.slice(0, 8), a.findings.length, a.costs])).toEqual([
-      ['text-recovery', 'ffd56099', 6, { plannerClaudeMaxMicroUsd: 623664, reviewApiMicroUsd: 60226 }],
-      ['storyboard-repair', '4f3d55d9', 6, { plannerClaudeMaxMicroUsd: 501261, reviewApiMicroUsd: 53818 }],
-      ['storyboard-revalidation', 'db61a2dd', 10, { plannerClaudeMaxMicroUsd: 1002229, reviewApiMicroUsd: 92190 }],
-      ['storyboard-extension-revalidation', 'ce4c5025', 9, { plannerClaudeMaxMicroUsd: 1053404, reviewApiMicroUsd: 89352 }]]);
-    expect(diagnosisRecord.diagnosis.allowance).toEqual({ nextAttempt: 5, maxAttempts: 5, remainingAfterNext: 0 });
-    expect(input).toMatchObject({ addedContracts: ['calibrationContract'], parentCompile: { selfCheckNames: true, stagingFields: true },
-      extension: { version: 'storyboard-attempt-extension/v2', maxAttempts: 5, approvalSha256: grantDraft.ownerApproval.sha256,
-        previous: { version: 'storyboard-attempt-extension/v1', maxAttempts: 4, approvalSha256: 'b2b3a33eb439aee95a7f4960507307ae4652c7e138acf758e6637bca07a0c5ac' } } });
-    const preview = await previewFreshBookStoryboardCalibration(config, input);
-    expect(preview).toMatchObject({ findings: 9, findingGroups: 7, resolutionsRequired: 9, outputCap: 50000, schemaCompaction: 'definition-names/v1',
-      diagnosisDigest: grantDraft.recovery.diagnosisDigest });
-    expect([preview.contentBytes <= preview.contentByteLimit, preview.wireBytes <= preview.wireByteLimit, preview.argvChars <= preview.argvLimit,
-      preview.reservedMicroUsd <= preview.sessionGuardMicroUsd]).toEqual([true, true, true, true]);
-    expect([tree(config.bookDir), authority()]).toEqual([book, records]);
-  }, 300_000);  // re-derives the whole saved lineage (text, recovery, repair, continuation, revalidation, extension, extension revalidation)
-});
-
-const REAL_CALIBRATION_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/engine-calibration-20261020/fresh-book-storyboard-calibration-grant-STAGED-40927765.json';
-const REAL_OWNER_CONTINUATION = 'C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/OWNER-SAME-BOOK-CONTINUATION-AFTER-ATTEMPT5-20261020.txt';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_CALIBRATION_GRANT) || !existsSync(REAL_OWNER_CONTINUATION) || OPTIONS_DRIFT ||
-  !existsSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, FRESH_BOOK_STORYBOARD_CALIBRATION.outcomeName)))('the actual held calibration: the owner-directed presence dry plan and planner preview (read only, no key, no provider, no write)', () => {
-  const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
-    .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
-  it('binds the held attempt 5 (2 findings, 1 group, the repeated p8:relation:child) and the owner\'s continuation record, derives attempt 6 of 6, and the ONE compacted planner request fits every limit', async () => {
-    const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), book = tree(config.bookDir), records = authority();
-    const { plan, grantDraft, input, recoveryRecord, diagnosisRecord, state } = await planFreshBookStoryboardPresence(config, env, REAL_CALIBRATION_GRANT,
-      REAL_OWNER_CONTINUATION);
-    // The consumed calibration (its grant 7af5fa76..., its review held attempt 5 at the owner's ceiling 5), exactly as it ran on 2026-10-20.
-    expect(grantDraft.calibration).toMatchObject({ grantSha256: '7af5fa76bfdd2d642182bb37b3d8b78602d3291b27dbae4c67c1ca88f23360a3',
-      claimSha256: '717263f76108655e8d4431708dc6a9f6930d41278a9960b42b77357ae0f47794', outcomeSha256: '08b8a779bae7e8bb38b78f92f48b17bbe105f440dd543cc77c08a83fa91de8e3',
-      extensionRevalidationClaimSha256: '66d3283e98240c237b3d89fa4d269a825d980cade0e050a17c8d4ed69484c093',
-      repairClaimSha256: '127cab961bbaa076cc9e298ba1be8a8d74ef760b3c0ea18550e70200d150b4a6', originalClaimSha256: '96ef1b42631c32f9c5158f7b2a771f09a3080b2371e2c2bf030dd6d07d1a245b' });
-    expect(grantDraft.ownerApproval).toEqual({ file: path.resolve(REAL_OWNER_CONTINUATION), sha256: '1c6df39d1343fef95ab9b43fcca85eae706d352bed3d25cffba97f5289cf6f1e' });
-    expect(grantDraft.held).toEqual({ sourceDigest: '37d453afcb93b7b7c99bc9daa2fc4d3e5dd6d0e346e6770f303e8bfc803d51fc',
-      storyboardDigest: '1e27782dc841aa77b2ddcf6cc59eb3cbc932b20fd8bcb07268db2786a045750b', reviewDigest: '6459a5f8cbbab7bef5039e4dd2602945f35a0f906d841ddd36e104d3bf873af5',
-      disposition: 'held_uncertain', draftSha256: '256608664f68a53597cb25bde2d56e6680d7c236b7364d2d595c813737940bea', findings: 2, findingGroups: 1, repeatedReferences: 1 });
-    // The API ledger through the calibration; the planner sessions are Claude Max, reported separately.
-    expect(grantDraft.ledger).toEqual({ diagnosticSettledMicroUsd: 128930, bookKnownMicroUsd: 428234, calls: 8 });
-    expect([plan.providerCalls, plan.keyRead, grantDraft.allowance, grantDraft.addedContracts, grantDraft.compile, grantDraft.plannerSchema]).toEqual([0, false,
-      { plannerCalls: 1, apiCalls: 1, reviewReserveFloorMicroUsd: 600000 }, ['presenceContract'],
-      ['storyboard-self-check-names/v1', 'storyboard-claim-basis-staging-fields/v1'], 'definition-names/v1']);
-    // The engine's recovery state under the owner's ceiling 6: five consecutive held candidates (their own contexts and costs), one attempt left.
-    expect(grantDraft.recovery).toEqual({ version: 'stage-recovery/v1', attempts: 5, maxAttempts: 6, consecutiveFailures: 5, mode: 'diagnose_and_change_strategy',
-      stateSha256: 'ebc966957a4d66e8c83cc7def12f6d3dd14ea8593d29d6e2e64c3a39edc54488', diagnosisDigest: '68d27a78d111e4773f51de04e3ff1b280eeb7619105d9722c3e786a36189e79b',
-      contextDigest: '466e54a60ed56a37b1cd80f0e6e7560775ffaf784f6d3c7fe96d00217e3ea015' });
-    expect(recoveryRecord.attempts.map(a => [a.line, a.storyboardDigest.slice(0, 8), a.findings.length, a.costs])).toEqual([
-      ['text-recovery', 'ffd56099', 6, { plannerClaudeMaxMicroUsd: 623664, reviewApiMicroUsd: 60226 }],
-      ['storyboard-repair', '4f3d55d9', 6, { plannerClaudeMaxMicroUsd: 501261, reviewApiMicroUsd: 53818 }],
-      ['storyboard-revalidation', 'db61a2dd', 10, { plannerClaudeMaxMicroUsd: 1002229, reviewApiMicroUsd: 92190 }],
-      ['storyboard-extension-revalidation', 'ce4c5025', 9, { plannerClaudeMaxMicroUsd: 1053404, reviewApiMicroUsd: 89352 }],
-      ['storyboard-calibration', '1e27782d', 2, { plannerClaudeMaxMicroUsd: 1104180, reviewApiMicroUsd: 91286 }]]);
-    // The one reference both last reviews held for the same impact: the child's page-8 relation slot, with the values the two held drafts gave
-    // it (attempt 5 beside the ball, attempt 4 on the spiral trail).
-    expect(recoveryRecord.next.repeatedReferences).toEqual([{ ref: 'p8:relation:child', impact: 'evidence', checks: ['book:continuity', 'page:8:physical_state'],
-      previousChecks: ['page:8:physical_state'], heldValues: [{ relation: 'beside', targetId: 'gray_ball' }, { relation: 'at', targetId: 'spiral_trail' }] }]);
-    expect(diagnosisRecord.diagnosis.allowance).toEqual({ nextAttempt: 6, maxAttempts: 6, remainingAfterNext: 0 });
-    expect(input).toMatchObject({ addedContracts: ['presenceContract'], parentCompile: { selfCheckNames: true, stagingFields: true },
-      extension: { version: 'storyboard-attempt-extension/v2', maxAttempts: 6, approvalSha256: grantDraft.ownerApproval.sha256,
-        previous: { version: 'storyboard-attempt-extension/v2', maxAttempts: 5, approvalSha256: '9e584f7aa9117173a1cffa2aa95ea5ee6216b95df319d0319eaac0f0359baf13',
-          previous: { version: 'storyboard-attempt-extension/v1', maxAttempts: 4, approvalSha256: 'b2b3a33eb439aee95a7f4960507307ae4652c7e138acf758e6637bca07a0c5ac' } } } });
-    // Before its one run: nothing claimed, and the balance covers the review's floor.
-    expect([state.claimExists, state.outcomeExists, state.successorExists, state.folderExists, (state.reviewFloor as { refused?: unknown } | undefined)?.refused])
-      .toEqual([false, false, false, false, undefined]);
-    const preview = await previewFreshBookStoryboardPresence(config, input);
-    expect(preview).toMatchObject({ findings: 2, findingGroups: 1, repeatedReferences: 1, resolutionsRequired: 2, outputCap: 50000, schemaCompaction: 'definition-names/v1',
-      diagnosisDigest: grantDraft.recovery.diagnosisDigest, protectedPages: [2, 3, 4, 5, 6, 7] });
-    expect([preview.contentBytes <= preview.contentByteLimit, preview.wireBytes <= preview.wireByteLimit, preview.argvChars <= preview.argvLimit,
-      preview.reservedMicroUsd <= preview.sessionGuardMicroUsd]).toEqual([true, true, true, true]);
-    expect([tree(config.bookDir), authority()]).toEqual([book, records]);
-  }, 300_000);  // re-derives the whole saved lineage (text, recovery, repair, continuation, revalidation, extension, extension revalidation, calibration)
+  for (const [name, files, plan] of REAL_LINES) {
+    it.skipIf(!files.every(file => existsSync(file)))(`${name}: refuses at the recovery's held storyboard with exactly the writing binding`, async () => {
+      const config = freshBookConfig(REAL_CONFIG), book = tree(config.bookDir), records = realAuthority();
+      storyboardRefusals.length = 0;
+      const refused = await refusalOf(() => plan(config, realFreshBookEnv()));
+      expect(refused).toBeInstanceOf(FreshBookError);
+      expect((refused as FreshBookError).code).toBe('fresh_book_storyboard_repair_recovery');
+      // The only refusal in the whole chain is the source admission of the recovery's held storyboard, and it is the writing binding.
+      expect(storyboardRefusals).toHaveLength(1);
+      const [cause] = storyboardRefusals as Error[];
+      expect(cause).toBeInstanceOf(SimpleStorySourceError);
+      expect((cause as SimpleStorySourceError).code).toBe('writing_binding');
+      expect(cause.stack).toMatch(/\brecoveryHeld\b/);
+      expect([tree(config.bookDir), realAuthority()]).toEqual([book, records]);
+    }, 300_000);
+  }
 });
