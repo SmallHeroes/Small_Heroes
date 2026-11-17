@@ -50,6 +50,9 @@ export async function GET() {
       ...(policy.engineProfile?.materialFunctionPolicy ? {
         materialFunctionPolicy: policy.engineProfile.materialFunctionPolicy,
       } : {}),
+      ...(policy.engineProfile?.storyComparisonPolicy ? {
+        storyComparisonPolicy: policy.engineProfile.storyComparisonPolicy,
+      } : {}),
       ...(policy.engineProfile?.hostedLocationsRepairPolicy ? {
         hostedLocationsRepairPolicy: policy.engineProfile.hostedLocationsRepairPolicy,
       } : {}),

@@ -19,6 +19,7 @@ import { CHILD_REVIEW_INSTRUCTIONS } from './simple-story-child-policy';
 import { MOMENTUM_REVIEW_INSTRUCTIONS } from './simple-story-momentum-policy';
 import { SIMPLE_WRITING_ROLES } from './simple-writing-roles';
 import { replaySettlement } from '../../scripts/personal-response-settlement';
+import { STORY_COMPARISON_IMPACT_INSTRUCTIONS, STORY_COMPARISON_IMPACT_V1, type StoryComparisonImpactPolicy } from './story-comparison-impact';
 
 export const CURRENT_SIMPLE_SOURCE_VERSION = 'personal-simple-story-source/diagnostic-v1' as const;
 export const REPAIRED_SIMPLE_SOURCE_VERSION = 'personal-simple-story-source/diagnostic-v1-repair' as const;
@@ -84,12 +85,28 @@ function prepareFromEvidence(request: unknown, options: PersonalWizardOptions, r
       : version === SIMPLE_STORY_DELIGHT_VERSION ? SIMPLE_STORY_EXPERIENCE : undefined);
 }
 
-/** Exactly the existing HOLD predicate, shared by approval and repair admission. */
-export function simpleStoryFindingIsMaterial(f: { severity: string; kind: string }) {
+/**
+ * The HOLD predicate, shared by approval and repair admission. A finding without finishedStoryImpact keeps the exact historical rule.
+ * Under story-comparison-impact/v1 a meaningful new regression holds only when the finished story now fails a need of the brief;
+ * blocking severity, remaining problems and final-only issues are unchanged.
+ */
+export function simpleStoryFindingIsMaterial(f: { severity: string; kind: string; finishedStoryImpact?: string }) {
+  if (f.finishedStoryImpact !== undefined && f.kind === 'new_regression' && f.severity === 'meaningful')
+    return f.finishedStoryImpact !== 'requirement_still_met';
   return f.severity === 'blocking' || f.kind !== 'preference' && f.kind !== 'improvement' && f.severity !== 'polish';
 }
 
-export function simpleStoryReadingPackets(request: unknown, result: CurrentSimpleStoryResult, options: PersonalWizardOptions) {
+export function simpleStoryReadingPackets(request: unknown, result: CurrentSimpleStoryResult, options: PersonalWizardOptions,
+  comparisonImpact?: StoryComparisonImpactPolicy) {
+  const packets = historicalReadingPackets(request, result, options);
+  if (comparisonImpact === undefined) return packets;
+  if (comparisonImpact !== STORY_COMPARISON_IMPACT_V1) return fail('comparison_impact_policy');
+  const comparison: typeof packets.comparison & { finishedStoryImpact: StoryComparisonImpactPolicy } = { ...packets.comparison,
+    finishedStoryImpact: comparisonImpact, instructions: packets.comparison.instructions + STORY_COMPARISON_IMPACT_INSTRUCTIONS };
+  return { ...packets, comparison };
+}
+
+function historicalReadingPackets(request: unknown, result: CurrentSimpleStoryResult, options: PersonalWizardOptions) {
   const prepared = prepareFromEvidence(request, options, result.simpleSource.evidence);
   const evidence = evidenceSchema(prepared.book.pages, prepared.book.storyExperience).parse(result.simpleSource.evidence);
   const repaired = result.simpleSource.version === REPAIRED_SIMPLE_SOURCE_VERSION || result.simpleSource.version === SOL_REPAIRED_SOURCE_VERSION;

@@ -1,5 +1,11 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-17 — Story text holds: finished-story impact and quality routing
+
+- The held Wizard order `cmwkn9b9e` stopped before the storyboard. The final-only reading found nothing, and the comparison held one `meaningful / new_regression` (less reciprocity between the child and the companion) while saying the companion still helps and sings. The hold rule treated every meaningful comparison regression as material, without asking whether the finished story still meets the brief. The worker also ran the saved decision through the infrastructure retry counter three times. The archived verdicts and charges are unchanged.
+- Every hosted order now parks a text-review stop, or a saved reading answer the strict compiler refuses (`engine_story_reading_invalid`), at the operator on the first occurrence. Resume is refused, and the authorized QA operator sees both saved readings with each finding's decision.
+- Prospective `story-comparison-impact/v1` (QA spend policy, queue scope only) gives each comparison finding a `finishedStoryImpact`. A meaningful new regression stops the book only when the finished story fails a need of the brief, such as the child's own action, a followable trouble, the companion's needed role, setup and payoff, a world rule or safety. Blocking severity, remaining problems and the final-only reading are unchanged, and without the policy every packet and wire byte is historical. A hosted text repair route is a separate gated decision. Claude Code implemented this; Codex QA precedes any activation. [Decision](<C:/GNart/Work/local-current-book-20261112/STORY-READING-HOLD-20261117/DECISION.md>)
+
 ## 2026-11-16 — Source grounding for optional illustration materials
 
 - Review of the held Wizard order found the same missing material evidence judgment at book level and on pages 6 and 7 in all three attempts. The previous planner allowed an unspecified component lineage while the reviewer treated missing lineage as blocking. The saved review judgment remains the historical decision. [Diagnosis](<C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/qa-storyboard-review-rollout-20261116/ARCHIVED-REVIEW-DIAGNOSIS.md>)

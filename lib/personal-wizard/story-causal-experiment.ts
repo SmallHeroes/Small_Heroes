@@ -12,7 +12,8 @@ import { assertSemanticEditEvidence, semanticEditNeedsWork } from './story-seman
 import { measureStoryText } from './story-text-metrics';
 import { prepareOriginalStoryTextReview, prepareStoryTextReview, type StoryReviewDocument } from './story-text-review';
 import { prepareSourceCitationReview, compileSourceCitationReview, SourceCitationError, SOURCE_CITATION_VERSION,
-  prepareSourceCitationCorrection, applySourceCitationCorrection, sourceCriticSchema } from './story-source-citations';
+  prepareSourceCitationCorrection, applySourceCitationCorrection } from './story-source-citations';
+import { finishedStoryImpactAllowed, STORY_COMPARISON_IMPACT_V1 } from './story-comparison-impact';
 
 export const CAUSAL_EXPERIMENT_VERSION = 'personal-causal-experiment/diagnostic-v2';
 export const causalDigest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
@@ -212,15 +213,20 @@ export function compileCausalReading(packet: CausalReviewPacket, raw: unknown) {
   return { ...parsed.data, stage, kind: 'model_literary_advisory_not_product_acceptance' as const, runtimeEligible: false as const };
 }
 /** A row's kind and reference-presence rules: the structural evidence no citation correction can repair. */
-function assertCausalReadingRowShape(packet: CausalReviewPacket, row: { kind: string; original: unknown[]; revised: unknown[] }) {
+function assertCausalReadingRowShape(packet: CausalReviewPacket, row: { kind: string; original: unknown[]; revised: unknown[]; finishedStoryImpact?: unknown }) {
   const doc = 'manuscript' in packet ? packet.manuscript : null;
   if (doc && !['issue', 'preference'].includes(row.kind)) causalFail('critic_comparison_leak');
   if (!doc && row.kind === 'issue') causalFail('critic_comparison_kind');
   if (!row.original.length && !row.revised.length) causalFail('critic_evidence');
   if ('original' in packet && (!row.original.length || !row.revised.length)) causalFail('critic_evidence');
+  // story-comparison-impact/v1: the impact is required on the opted-in comparison and nowhere else.
+  const policy = (packet as { finishedStoryImpact?: unknown }).finishedStoryImpact;
+  if (policy === undefined) { if (row.finishedStoryImpact !== undefined) causalFail('critic_binding'); }
+  else if (policy !== STORY_COMPARISON_IMPACT_V1 || doc || !finishedStoryImpactAllowed(row.kind, row.finishedStoryImpact))
+    causalFail('critic_finished_impact');
 }
 function assertCausalReadingEvidence(packet: CausalReviewPacket,
-  findings: { kind: string; original: { pageNumber: number; quote: string }[]; revised: { pageNumber: number; quote: string }[] }[]) {
+  findings: { kind: string; finishedStoryImpact?: unknown; original: { pageNumber: number; quote: string }[]; revised: { pageNumber: number; quote: string }[] }[]) {
   const doc = 'manuscript' in packet ? packet.manuscript : null;
   for (const row of findings) {
     // Per row: shape first, then quotes. Every rule raises the same code as before, so the first failing row decides as before.
@@ -263,11 +269,11 @@ export async function compileCausalSourceReadingWithCorrection(packet: CausalRev
   try { return { reading: compileCausalSourceReading(packet, raw), citationCorrection: null }; }
   catch (error) {
     if (!(error instanceof CausalExperimentError) || error.code !== 'critic_evidence') throw error;
-    const output = sourceCriticSchema.safeParse(raw);
+    const numbered = causalSourceReviewPacket(packet);
+    const output = numbered.schema.safeParse(raw);
     // A finding without the references its version requires is not a location slip: no call.
     if (!output.success) throw error;
     try { for (const row of output.data.findings) assertCausalReadingRowShape(packet, row); } catch { throw error; }
-    const numbered = causalSourceReviewPacket(packet);
     let correction: ReturnType<typeof prepareSourceCitationCorrection>;
     try { correction = prepareSourceCitationCorrection(numbered, raw, 'v2'); } catch { throw error; }
     const answer = await correct({ stage: 'citation_correction', instructions: correction.instructions, input: correction.input,

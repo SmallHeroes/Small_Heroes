@@ -49,35 +49,55 @@ function archivedFindings(review: z.infer<typeof archivedReview>): QaStoryboardF
   });
 }
 
-/** An operator's view of the existing receipts, using the same finding projection as the repair input. */
-export async function readQaStoryboardReviews(db: PrismaClient, storage: () => EnginePrivateStorage,
-  orderId: string, actorId: string, origin: string): Promise<QaStoryboardReview[] | undefined> {
+/**
+ * The authenticated QA owner/operator's held order, or nothing: fake-payment QA scope, exact actor and origin, the named quality
+ * hold, an accepted fake payment and an operator checkpoint owned by the same actor. No storage is touched before every gate passes.
+ */
+export async function qaHeldOperatorCheckpoint(db: PrismaClient, orderId: string, actorId: string, origin: string,
+  holds: readonly string[]) {
   const qa = engineQaScope();
   if (qa?.payment !== 'fake' || qa.parentId !== actorId || qa.origin !== origin) return;
   const order = await db.order.findUnique({ where: { id: orderId }, include: { wizardSession: true, generationJob: true } });
   if (order?.status !== 'needs_human_qa' || order.deliveryHoldReason !== 'engine_site_hold:infrastructure' ||
-      order.lastError !== ENGINE_STORYBOARD_HELD ||
+      !order.lastError || !holds.includes(order.lastError) ||
       order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER ||
       !engineOrderPaymentAccepted(order, order.wizardSession?.sessionId) || !order.generationJob) return;
   const cp = parseEngineCheckpoint(order.generationJob.pipelineCache);
   if (cp.phase !== 'operator' || cp.authority.orderId !== orderId || cp.ownerId !== actorId) return;
+  return cp;
+}
 
+/** The saved provider output of one settled step, bound to its meter row, asset, receipt hash, wire and cost; otherwise null. */
+export async function readQaSettledOutput(db: PrismaClient, storage: () => EnginePrivateStorage, orderId: string,
+  cp: ReturnType<typeof parseEngineCheckpoint>, step: string): Promise<unknown | null> {
+  const call = cp.calls[step];
+  try {
+    const settled = await readEngineCallResult(db, cp.authority, step);
+    if (!call?.settled || !settled?.completed || !settled.privateResultAssetId ||
+        settled.privateResultAssetId !== call.resultAssetId || settled.wireSha256 !== call.wireSha256 ||
+        settled.step !== step || settled.authoritySha256 !== authorityDigest(cp.authority) ||
+        settled.estimatedMicroUsd === null) return null;
+    const asset = await loadEnginePrivateAsset(db, settled.privateResultAssetId);
+    if (asset.kind !== 'receipt' || asset.orderId !== orderId || asset.ownerId !== cp.ownerId ||
+        asset.draftId !== cp.draftId || asset.contentType !== 'application/json') return null;
+    const saved = JSON.parse((await readEnginePrivateBytes(storage(), asset)).toString('utf8'));
+    if (canonicalHash(saved) !== settled.receiptSha256 || saved.wireSha256 !== call.wireSha256 ||
+        saved.completed !== true || saved.result?.estimatedMicroUsd !== settled.estimatedMicroUsd) return null;
+    return saved.result.output ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** An operator's view of the existing receipts, using the same finding projection as the repair input. */
+export async function readQaStoryboardReviews(db: PrismaClient, storage: () => EnginePrivateStorage,
+  orderId: string, actorId: string, origin: string): Promise<QaStoryboardReview[] | undefined> {
+  const cp = await qaHeldOperatorCheckpoint(db, orderId, actorId, origin, [ENGINE_STORYBOARD_HELD]);
+  if (!cp) return;
   return Promise.all(steps.filter(step => cp.calls[step]).map(async step => {
-    const call = cp.calls[step];
+    const output = await readQaSettledOutput(db, storage, orderId, cp, step);
     try {
-      const settled = await readEngineCallResult(db, cp.authority, step);
-      if (!call.settled || !settled?.completed || !settled.privateResultAssetId ||
-          settled.privateResultAssetId !== call.resultAssetId || settled.wireSha256 !== call.wireSha256 ||
-          settled.step !== step || settled.authoritySha256 !== authorityDigest(cp.authority) ||
-          settled.estimatedMicroUsd === null) return { step, findings: null };
-      const asset = await loadEnginePrivateAsset(db, settled.privateResultAssetId);
-      if (asset.kind !== 'receipt' || asset.orderId !== orderId || asset.ownerId !== cp.ownerId ||
-          asset.draftId !== cp.draftId || asset.contentType !== 'application/json') return { step, findings: null };
-      const saved = JSON.parse((await readEnginePrivateBytes(storage(), asset)).toString('utf8'));
-      if (canonicalHash(saved) !== settled.receiptSha256 || saved.wireSha256 !== call.wireSha256 ||
-          saved.completed !== true || saved.result?.estimatedMicroUsd !== settled.estimatedMicroUsd)
-        return { step, findings: null };
-      return { step, findings: archivedFindings(archivedReview.parse(saved.result.output)) };
+      return { step, findings: output === null ? null : archivedFindings(archivedReview.parse(output)) };
     } catch {
       return { step, findings: null };
     }

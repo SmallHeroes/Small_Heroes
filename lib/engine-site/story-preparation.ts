@@ -8,7 +8,7 @@ import { prepareSimpleStory,writeSimpleStory } from '@/lib/personal-wizard/simpl
 import { SIMPLE_CHILD_MOMENTUM_EXPERIENCE } from '@/lib/personal-wizard/simple-story-experience';
 import { SIMPLE_WRITING_ROLES } from '@/lib/personal-wizard/simple-writing-roles';
 import { simpleStoryReadingPackets,simpleStoryFindingIsMaterial } from '@/lib/personal-wizard/simple-story-source';
-import { causalSourceReviewPacket,compileCausalSourceReadingWithCorrection } from '@/lib/personal-wizard/story-causal-experiment';
+import { causalSourceReviewPacket,compileCausalSourceReadingWithCorrection,CausalExperimentError } from '@/lib/personal-wizard/story-causal-experiment';
 import { runSimpleStoryboardDiagnostic } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { personalBookProviderPayload,decodePersonalBookProviderOutput } from '@/lib/personal-wizard/book-openai';
 import { STORYBOARD_REVIEW_CAPACITY } from '@/lib/personal-wizard/storyboard-review-capacity';
@@ -20,7 +20,7 @@ import { createEngineStoryApiSource,simpleAnthropicDispatch } from './story-api-
 import { prepareEngineAnthropic,prepareEngineResponse,type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime,EngineProviderResult } from './durable-worker';
 import type { EngineOrderAuthority } from './contract';
-import { engineSiteFail } from './contract';
+import { engineSiteFail, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID } from './contract';
 import {compactSchemaDefinitions} from '@/scripts/personal-opus-storyboard-transport';
 import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD} from './local-trial-recovery-policy';
 import type {SimpleStoryboardDiagnosticCall} from '@/lib/personal-wizard/simple-storyboard-diagnostic';
@@ -50,18 +50,26 @@ export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:St
   return {output:answer.output,usage:answer.usage,estimatedUsd:answer.estimatedMicroUsd/1e6};
  },{model:SIMPLE_WRITING_ROLES.label,reservedUsd:authority.budget.maximumMicroUsd/1e6});
  const source=createEngineStoryApiSource(authority,snapshot.request,snapshot.options,seed,generated,records),readings=[];
- const packets=simpleStoryReadingPackets(snapshot.request,source,snapshot.options);
+ // The comparison contract is the order's own: an absent policy is the exact historical packet and wire.
+ const packets=simpleStoryReadingPackets(snapshot.request,source,snapshot.options,authority.storyComparisonPolicy);
  for(const stage of ['final_review','comparison'] as const){
   const numbered=causalSourceReviewPacket(packets[stage==='final_review'?'final':'comparison']);
   const body={model:'gpt-6.1-sol',store:false,service_tier:'default',reasoning:{effort:'medium'},instructions:numbered.instructions,
    input:canonicalJson({packetDigest:numbered.packetDigest,packet:numbered.packet}),max_output_tokens:16_000,text:{format:zodTextFormat(numbered.schema,'engine_story_reading')}};
   const answer=await runtime.call(prepareEngineResponse(authority,`story_${stage}`,body,x=>x,ports));
-  const checked=await compileCausalSourceReadingWithCorrection(packets[stage==='final_review'?'final':'comparison'],answer.output,
-   async correction=>(await runtime.call(prepareEngineResponse(authority,`story_${stage}_citation`,{model:'gpt-6.1-sol',store:false,service_tier:'default',reasoning:{effort:'medium'},
-    instructions:correction.instructions,input:correction.input,max_output_tokens:correction.maxOutputTokens,text:{format:zodTextFormat(correction.schema,'engine_story_citation_correction')}},x=>x,ports))).output);
+  let checked:Awaited<ReturnType<typeof compileCausalSourceReadingWithCorrection>>;
+  try{
+   checked=await compileCausalSourceReadingWithCorrection(packets[stage==='final_review'?'final':'comparison'],answer.output,
+    async correction=>(await runtime.call(prepareEngineResponse(authority,`story_${stage}_citation`,{model:'gpt-6.1-sol',store:false,service_tier:'default',reasoning:{effort:'medium'},
+     instructions:correction.instructions,input:correction.input,max_output_tokens:correction.maxOutputTokens,text:{format:zodTextFormat(correction.schema,'engine_story_citation_correction')}},x=>x,ports))).output);
+  }catch(error){
+   // A settled answer the strict compiler refuses is the same decision on every replay: a quality hold, never an infrastructure retry.
+   if(error instanceof CausalExperimentError)engineSiteFail(ENGINE_STORY_READING_INVALID);
+   throw error;
+  }
   readings.push(checked.reading);
  }
- if(readings.some(reading=>reading.findings.some(simpleStoryFindingIsMaterial)))engineSiteFail('engine_story_reading_held');
+ if(readings.some(reading=>reading.findings.some(simpleStoryFindingIsMaterial)))engineSiteFail(ENGINE_STORY_READING_HELD);
  return {source,readings};
 }
 export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:StorySnapshot,source:Awaited<ReturnType<typeof prepareEngineStorySource>>['source'],

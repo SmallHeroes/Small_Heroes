@@ -7,6 +7,7 @@ import { ENGINE_HOSTED_LOCATIONS_REPAIR } from '../hosted-locations-policy';
 import { engineOrderAuthoritySchema } from '../contract';
 import { enginePreparationContracts } from '../storyboard-concurrency-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '@/lib/personal-wizard/engine-continuity-contracts';
+import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { authority } from './fixtures';
 import { syntheticEngineActivationEnv, syntheticEngineQaEnv } from './synthetic-order';
 
@@ -113,6 +114,46 @@ describe('isolated Wizard QA read-only readiness', () => {
     runtime.bucket.mockResolvedValue({ data: { public: false } });
     expect(await (await GET()).json()).toMatchObject({ qaScope: true, payment: 'fake', maxOrders: 4, availableOrders: 1,
       spendPolicy: { maximumUsd: 12, maximumCalls: 121, materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 } });
+  });
+
+  it('pins the story comparison policy to the queue-scoped QA profile without changing the recipe or limits', async () => {
+    setQaEnvironment();
+    const parsed = JSON.parse(process.env.ENGINE_SITE_SPEND_POLICY!);
+    const former = { ...parsed, qaWorkerDispatch: ENGINE_QA_QUEUE_DISPATCH, engineProfile: { ...parsed.engineProfile,
+      hostedLocationsRepairPolicy: ENGINE_HOSTED_LOCATIONS_REPAIR, materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 } };
+    const env = { ...syntheticEngineActivationEnv(), ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake',
+      ENGINE_SITE_QA_MAX_ORDERS: '5', GENERATION_SECRET: 'SYNTHETIC_GENERATION_KEY', VERCEL_DEPLOYMENT_ID: 'dpl_synthetic',
+      ENGINE_SITE_SPEND_POLICY: JSON.stringify(former) };
+    const before = configuredEngineSpendPolicy(env);
+    const next = { ...former, engineProfile: { ...former.engineProfile, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1 } };
+    const scoped = { ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(next) };
+    const after = configuredEngineSpendPolicy(scoped);
+    expect(engineOrderSteps(after)).toEqual(engineOrderSteps(before));
+    expect(engineOrderSteps(after)).toHaveLength(111);
+    expect(enginePolicyDigest(after)).not.toBe(enginePolicyDigest(before));
+    expect(engineProfileAuthority(after)).toMatchObject({ storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1 });
+    expect(engineProfileAuthority(before)).not.toHaveProperty('storyComparisonPolicy');
+    const base = authority();
+    const bound = engineOrderAuthoritySchema.parse({ ...base, ...engineProfileAuthority(after), sourceRevision: after.sourceRevision,
+      policySha256: enginePolicyDigest(after), budget: { ...base.budget, maximumMicroUsd: 12_000_000, maximumCalls: 121, steps: engineOrderSteps(after) } });
+    expect(bound.storyComparisonPolicy).toBe(STORY_COMPARISON_IMPACT_V1);
+    expect(engineOrderAuthoritySchema.safeParse({ ...base, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1 }).success).toBe(false);
+    expect(engineOrderAuthoritySchema.safeParse({ ...bound, storyComparisonPolicy: 'story-comparison-impact/v0' }).success).toBe(false);
+    expect(() => assertEnginePolicyCurrent(bound, scoped)).not.toThrow();
+    expect(() => assertEnginePolicyCurrent({ ...bound, storyComparisonPolicy: undefined }, scoped)).toThrow('engine_runtime_policy_changed');
+    expect(() => assertEnginePolicyCurrent(bound, env)).toThrow('engine_runtime_policy_changed');
+    expect(() => configuredEngineSpendPolicy({ ...scoped, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...next, qaWorkerDispatch: undefined,
+      engineProfile: { ...next.engineProfile, hostedLocationsRepairPolicy: undefined, materialFunctionPolicy: undefined } }) }))
+      .toThrow('engine_story_comparison_qa_scope_required');
+
+    for (const [key, value] of Object.entries(scoped)) vi.stubEnv(key, value);
+    runtime.query.mockResolvedValue([{ safe: true }]);
+    runtime.slots.mockResolvedValue(4);
+    runtime.parents.mockResolvedValue(1);
+    runtime.bucket.mockResolvedValue({ data: { public: false } });
+    expect(await (await GET()).json()).toMatchObject({ qaScope: true, payment: 'fake', maxOrders: 5, availableOrders: 1,
+      spendPolicy: { maximumUsd: 12, maximumCalls: 121, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1,
+        materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 } });
   });
 
   it('makes no database or bucket request when a staging deployment points to the wrong project', async () => {

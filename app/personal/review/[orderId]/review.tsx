@@ -1,7 +1,13 @@
 'use client';
 import { useEffect, useState } from 'react';
 import type { QaStoryboardIssue, QaStoryboardReview } from '@/lib/engine-site/qa-storyboard-reviews';
+import type { QaStoryReading } from '@/lib/engine-site/qa-story-readings';
 const STORYBOARD_HOLD_CODE = 'engine_storyboard_held';
+const STORY_HOLD_CODES = ['engine_story_reading_held', 'engine_story_reading_invalid'];
+const readingLabels: Record<QaStoryReading['step'], string> = { story_final_review: 'ביקורת הסיפור הסופי', story_comparison: 'השוואה בין הטיוטה לעריכה' };
+const severityLabels: Record<string, string> = { blocking: 'חוסם', meaningful: 'משמעותי', polish: 'ליטוש' };
+const kindLabels: Record<string, string> = { issue: 'בעיה', preference: 'העדפה', improvement: 'שיפור', remaining_problem: 'בעיה שנשארה', new_regression: 'נסיגה בעריכה' };
+const finishedLabels: Record<string, string> = { breaks_requirement: 'הסיפור הסופי לא עומד בדרישה', requirement_still_met: 'הסיפור הסופי עדיין עומד בדרישה', not_applicable: 'לא רלוונטי' };
 const impactLabels: Record<QaStoryboardIssue['impact'], string> = {
   safety: 'בטיחות', story: 'עלילה', identity: 'זהות', continuity: 'רצף', evidence: 'ביסוס בטקסט', detail: 'פרט משני',
 };
@@ -17,7 +23,7 @@ type BookReview = { kind?: 'book'; paymentCases?:PaymentCase[]; bookSha256: stri
   policy: { mode: 'required' | 'off' }; readiness: string; holdReason: string | null; previewUrl: string; pdfUrl: string;
   history: { actorId: string; decidedAt: string; decision: string; bookSha256: string; reason: string }[] };
 type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];holdSha256:string;canResume:boolean;resumeBlockedReason?:string|null;holdReason:string;code:string;caseId:string|null;
-  storyboardReviews?: QaStoryboardReview[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
+  storyboardReviews?: QaStoryboardReview[]; storyReadings?: QaStoryReading[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
 type Review=BookReview|InfrastructureReview|PaymentProofReview;
 export function PersonalBookReview({ orderId }: { orderId: string }) {
@@ -78,6 +84,28 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
             </li>)}</ul> : <div>לא נשמר סיווג לממצא הזה.</div>}
           </li>)}</ul> : <p>בביקורת הזאת לא נרשמו סתירות או אי־ודאות.</p>}
       </details>) : <p>ממצאי הביקורות השמורות אינם זמינים כרגע.</p>}
+    <label>סיבת הפעולה <textarea value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} rows={3}/></label>
+    <p><button disabled={busy||!reason.trim()} onClick={()=>void act('fail')}>עצירה והעברה להחזר</button></p>
+    <h2>פעולות מתועדות</h2><ol>{data.actions.map((r,n)=><li key={n}>{r.result.value.action} · {r.result.value.decidedAt} · {r.result.value.reason}</li>)}</ol>
+  </main>;
+  if(data?.kind==='infrastructure' && STORY_HOLD_CODES.includes(data.code))return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
+    <h1>ביקורת הטקסט עצרה את הספר</h1>{notices}<p role="status">{message}</p>
+    <p>{data.code==='engine_story_reading_invalid'?'תשובת הביקורת השמורה לא עברה את בדיקת המבנה והסימוכין.':'אחת מביקורות הטקסט סימנה ממצא חוסם.'} העצירה קרתה לפני לוח האיורים. חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
+    {data.storyReadings?.length ? data.storyReadings.map(({step, summary, findings}) =>
+      <details key={step} open>
+        <summary>{readingLabels[step]}</summary>
+        {findings===null ? <p>הביקורת השמורה אינה זמינה כרגע.</p> : <>
+          {summary && <p>{summary}</p>}
+          {findings.length ? <ul>{findings.map((finding, i) => <li key={i}>
+            <strong>{finding.blocks ? 'חוסם' : 'לא חוסם'}</strong>{' · '}{severityLabels[finding.severity] ?? finding.severity}
+            {' · '}{kindLabels[finding.kind] ?? finding.kind}
+            {finding.finishedStoryImpact && <> · {finishedLabels[finding.finishedStoryImpact]}</>}
+            <div>{finding.criterion}</div><div>{finding.explanation}</div>
+            <small>{[...finding.original.map(ref => ({ side: 'טיוטה', ref })), ...finding.revised.map(ref => ({ side: 'עריכה', ref }))].map(({ side, ref }, n) =>
+              <span key={n}>{n ? ' · ' : ''}{side} <bdi>{ref.startId === ref.endId ? ref.startId : ref.startId + '–' + ref.endId}</bdi> „<bdi>{ref.anchor}</bdi>“</span>)}</small>
+          </li>)}</ul> : <p>בביקורת הזאת לא נרשמו ממצאים.</p>}
+        </>}
+      </details>) : <p>ביקורות הטקסט השמורות אינן זמינות כרגע.</p>}
     <label>סיבת הפעולה <textarea value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} rows={3}/></label>
     <p><button disabled={busy||!reason.trim()} onClick={()=>void act('fail')}>עצירה והעברה להחזר</button></p>
     <h2>פעולות מתועדות</h2><ol>{data.actions.map((r,n)=><li key={n}>{r.result.value.action} · {r.result.value.decidedAt} · {r.result.value.reason}</li>)}</ol>

@@ -9,9 +9,10 @@ import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
 import { syntheticEngineOrderInput, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
 import type { EngineRuntime } from '../durable-worker';
-import { ENGINE_STORYBOARD_HELD, engineSiteFail } from '../contract';
+import { ENGINE_STORYBOARD_HELD, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, engineSiteFail } from '../contract';
 import { decideEngineInfrastructure, readEngineInfrastructureReview } from '../infrastructure-review';
 import { readQaStoryboardReviews } from '../qa-storyboard-reviews';
+import { readQaStoryReadings } from '../qa-story-readings';
 import { STORYBOARD_BOOK_CHECKS, STORYBOARD_FRAME_CHECKS } from '@/lib/personal-wizard/storyboard';
 import { readEnginePrivateBytes, loadEnginePrivateAsset } from '../private-assets';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
@@ -278,6 +279,74 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
       expect(s.execute).toHaveBeenCalledTimes(1);
       expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({
         logicalCalls: 1, knownEstimateMicroUsd: 20, pendingCalls: 0,
+      });
+    },
+  );
+
+  it.each([[ENGINE_STORY_READING_HELD, 'historical'], [ENGINE_STORY_READING_INVALID, 'impact']] as const)(
+    'parks a %s text hold at the operator on its first occurrence, with its %s readings and no replay',
+    async (held, shape) => {
+      const s = await setup(hostedPolicy, true);
+      const references = { original: [{ startId: 'o-p5-u2', endId: 'o-p5-u2', anchor: 'synthetic anchor' }],
+        revised: [{ startId: 'r-p5-u1', endId: 'r-p5-u2', anchor: 'synthetic anchor' }] };
+      const impact = (value: string) => shape === 'impact' ? { finishedStoryImpact: value } : {};
+      const final = { packetDigest: 'a'.repeat(64), summary: 'Synthetic final-only reading with no findings.', findings: [] };
+      const comparison = { packetDigest: 'b'.repeat(64), summary: 'Synthetic comparison reading for routing only.', findings: [
+        { severity: 'meaningful', kind: 'new_regression', criterion: 'Preserve reciprocal companionship.',
+          explanation: 'The companion still helps in the revised passage.', ...references, ...impact('requirement_still_met') },
+        { severity: 'meaningful', kind: 'new_regression', criterion: 'Keep the companion’s substantial role.',
+          explanation: 'The revision removes the companion from the rescue.', ...references, ...impact('breaks_requirement') },
+        { severity: 'polish', kind: 'improvement', criterion: 'Clearer staging for the listener.',
+          explanation: 'The reunion is easier to follow.', ...references, ...impact('not_applicable') },
+      ] };
+      s.execute.mockResolvedValueOnce({ kind: 'completed', result: { output: final, raw: { synthetic: true }, estimatedMicroUsd: 15 } })
+        .mockResolvedValueOnce({ kind: 'completed', result: { output: comparison, raw: { synthetic: true }, estimatedMicroUsd: 25 } });
+      const run = async (r: EngineRuntime) => {
+        await r.call(s.plan('story_final_review'));
+        await r.call(s.plan('story_comparison'));
+        engineSiteFail(held);
+      };
+      // The hosted worker yields between paid calls; the saved readings then decide on the invocation that has both.
+      let result = await s.invoke(run);
+      for (let hop = 0; result.kind === 'progress' && hop < 3; hop++) result = await s.invoke(run);
+      expect(result).toMatchObject({ kind: 'held', code: held, terminalWritten: false });
+      const checkpoint = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
+      expect(checkpoint.phase).toBe('operator');
+      expect(checkpoint.recovery).toBeUndefined();
+      expect(await s.db.order.findUnique({ where: { id: 'synthetic_order' } })).toMatchObject({
+        status: 'needs_human_qa', deliveryHoldReason: 'engine_site_hold:infrastructure', lastError: held });
+      expect((await s.db.exceptionCase.findFirst({ where: { orderId: 'synthetic_order' } }))?.resolution)
+        .toMatchObject({ operatorRequired: true, domain: 'story', code: held });
+      const view = (await readEngineInfrastructureReview(s.db, 'synthetic_order'))!;
+      expect(view).toMatchObject({ canResume: false, code: held, resumeBlockedReason: held });
+      await expect(decideEngineInfrastructure(s.db, 'synthetic_order', {
+        action: 'resume', expectedHoldSha256: view.holdSha256, idempotencyKey: 'no-story-replay', reason: 'Synthetic QA',
+      }, s.parent.id)).rejects.toThrow(held);
+
+      const storage = vi.fn(() => s.storage);
+      const read = (actor = s.parent.id, origin = syntheticQaOrigin) =>
+        readQaStoryReadings(s.db, storage, 'synthetic_order', actor, origin);
+      expect(await read('different_operator')).toBeUndefined();
+      expect(await read(s.parent.id, 'https://other.example.invalid')).toBeUndefined();
+      expect(await readQaStoryboardReviews(s.db, storage, 'synthetic_order', s.parent.id, syntheticQaOrigin)).toBeUndefined();
+      expect(storage).not.toHaveBeenCalled();
+      const projected = (row: (typeof comparison.findings)[number], blocks: boolean) =>
+        ({ ...row, original: row.original, revised: row.revised, blocks });
+      expect(await read()).toEqual([
+        { step: 'story_final_review', summary: final.summary, findings: [] },
+        { step: 'story_comparison', summary: comparison.summary, findings: [
+          projected(comparison.findings[0], shape === 'historical'),
+          projected(comparison.findings[1], true),
+          projected(comparison.findings[2], false),
+        ] },
+      ]);
+      storage.mockReturnValueOnce({ ...s.storage, read: async () => Buffer.from('{}') });
+      expect((await read())![0]).toEqual({ step: 'story_final_review', summary: null, findings: null });
+
+      expect(await s.invoke(run)).toMatchObject({ kind: 'busy' });
+      expect(s.execute).toHaveBeenCalledTimes(2);
+      expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({
+        logicalCalls: 2, knownEstimateMicroUsd: 40, pendingCalls: 0,
       });
     },
   );

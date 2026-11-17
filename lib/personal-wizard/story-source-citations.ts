@@ -1,22 +1,35 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalJson } from './request-acceptance';
+import { FINISHED_STORY_IMPACTS, STORY_COMPARISON_IMPACT_V1, type StoryComparisonImpactPolicy } from './story-comparison-impact';
 
 /** Source units are exact spans, not linguistic assertions or evidence of entailment. */
 export const SOURCE_CITATION_VERSION = 'story-source-citations/v1';
 export const SOURCE_UNIT_CHARS = 160;
 export const SOURCE_RANGE_UNITS = 4;
 type Text = { title: string; pages: { pageNumber: number; text: string }[] };
-type Packet = { version: string; instructions: string; manuscript?: Text; original?: Text; revised?: Text };
+type Packet = { version: string; instructions: string; manuscript?: Text; original?: Text; revised?: Text;
+  finishedStoryImpact?: StoryComparisonImpactPolicy };
 type Unit = { id: string; text: string; start: number; end: number; pageNumber: number; side: 'original' | 'revised' };
 const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
 const note = z.string().trim().min(10).max(600);
 const reference = z.object({ startId: z.string().regex(/^[or]-p\d+-u\d+$/),
   endId: z.string().regex(/^[or]-p\d+-u\d+$/), anchor: z.string().min(1).max(100) }).strict();
+const sourceFinding = z.object({ severity: z.enum(['blocking', 'meaningful', 'polish']), criterion: note,
+  kind: z.enum(['issue', 'preference', 'improvement', 'remaining_problem', 'new_regression']),
+  original: z.array(reference).max(2), revised: z.array(reference).max(2), explanation: note }).strict();
 export const sourceCriticSchema = z.object({ packetDigest: z.string().regex(/^[a-f0-9]{64}$/), summary: note,
-  findings: z.array(z.object({ severity: z.enum(['blocking', 'meaningful', 'polish']), criterion: note,
-    kind: z.enum(['issue', 'preference', 'improvement', 'remaining_problem', 'new_regression']),
-    original: z.array(reference).max(2), revised: z.array(reference).max(2), explanation: note }).strict()).max(20) }).strict();
+  findings: z.array(sourceFinding).max(20) }).strict();
+/** story-comparison-impact/v1 comparison answers only: every finding carries its finished-story impact. */
+export const impactSourceCriticSchema = z.object({ packetDigest: z.string().regex(/^[a-f0-9]{64}$/), summary: note,
+  findings: z.array(sourceFinding.extend({ finishedStoryImpact: z.enum(FINISHED_STORY_IMPACTS) }).strict()).max(20) }).strict();
+/** The packet decides its answer schema; a marker on a non-comparison packet or an unknown marker refuses. */
+function reviewSchema(packet: { finishedStoryImpact?: unknown; manuscript?: unknown; original?: unknown; revised?: unknown }) {
+  if (packet.finishedStoryImpact === undefined) return sourceCriticSchema;
+  if (packet.finishedStoryImpact !== STORY_COMPARISON_IMPACT_V1 || 'manuscript' in packet || !packet.original || !packet.revised)
+    return fail('critic_binding');
+  return impactSourceCriticSchema;
+}
 export class SourceCitationError extends Error {
   constructor(readonly code: 'critic_binding' | 'critic_evidence') { super(code); }
 }
@@ -52,6 +65,7 @@ export function citationTokens(text: string): string[] {
 }
 
 export function prepareSourceCitationReview(packet: Packet, languageInstructions = '') {
+  const schema = reviewSchema(packet);
   const original = packet.original ?? (packet.version.includes('/original-') ? packet.manuscript : undefined);
   const revised = packet.revised ?? (packet.version.includes('/final-') ? packet.manuscript : undefined);
   if (!original && !revised) fail('critic_binding');
@@ -70,13 +84,15 @@ export function prepareSourceCitationReview(packet: Packet, languageInstructions
     instructionsDigest: digest(instructions),
     ...(packet.manuscript ? { manuscript: numbered((original ?? revised)!, original ? 'original' : 'revised') } :
       { original: numbered(original!, 'original'), revised: numbered(revised!, 'revised') }) };
-  return { packet: body, packetDigest: digest(body), instructions, catalogue, schema: sourceCriticSchema };
+  return { packet: body, packetDigest: digest(body), instructions, catalogue,
+    schema: schema as typeof sourceCriticSchema | typeof impactSourceCriticSchema };
 }
 export type PreparedSourceCitationReview = ReturnType<typeof prepareSourceCitationReview>;
-export type SourceCriticOutput = z.infer<typeof sourceCriticSchema>;
+export type SourceCriticOutput = z.infer<typeof sourceCriticSchema> | z.infer<typeof impactSourceCriticSchema>;
 
 function assertPreparedReview(review: PreparedSourceCitationReview) {
   if (digest(review.packet) !== review.packetDigest || digest(review.instructions) !== review.packet.instructionsDigest) fail('critic_binding');
+  if (review.schema !== reviewSchema(review.packet)) fail('critic_binding');
   const expected: Unit[] = [];
   const check = (text: { title: string; sourceDigest: string; pages: { pageNumber: number; units: { id: string; text: string }[] }[] }, side: Unit['side']) => {
     const pages = text.pages.map(page => {
@@ -103,7 +119,7 @@ export function resolveSourceCitation(review: PreparedSourceCitationReview, ref:
 }
 export function compileSourceCitationReview(review: PreparedSourceCitationReview, raw: unknown) {
   assertPreparedReview(review);
-  const parsed = sourceCriticSchema.safeParse(raw);
+  const parsed = review.schema.safeParse(raw);
   if (!parsed.success) return fail('critic_binding');
   if (parsed.data.packetDigest !== review.packetDigest) return fail('critic_binding');
   return { raw: parsed.data, summary: parsed.data.summary, findings: parsed.data.findings.map(row => ({ ...row,
@@ -132,7 +148,7 @@ const correctionSchema = z.object({ correctionDigest: z.string().regex(/^[a-f0-9
 /** Every reference of a bound answer that the exact v1 check refuses, by path (`finding/side/index`). The answer must bind this packet. */
 export function invalidSourceCitations(review: PreparedSourceCitationReview, raw: unknown) {
   assertPreparedReview(review);
-  const parsed = sourceCriticSchema.safeParse(raw);
+  const parsed = review.schema.safeParse(raw);
   if (!parsed.success || parsed.data.packetDigest !== review.packetDigest) return fail('critic_binding');
   const invalid: { path: string; finding: number; side: Unit['side']; index: number; ref: z.infer<typeof reference> }[] = [];
   parsed.data.findings.forEach((row, finding) => (['original', 'revised'] as const).forEach(side => row[side].forEach((ref, index) => {
@@ -155,7 +171,9 @@ export function restoreSourceCitationReview(packet: unknown, instructions: unkno
     for (const [text, side] of sides) for (const page of (text as { pages: { pageNumber: number; units: { text: string }[] }[] }).pages)
       catalogue.push(...sourceUnits(page.units.map(u => u.text).join(''), page.pageNumber, side));
   } catch { return fail('critic_binding'); }
-  const review = { packet: body, packetDigest: digest(body), instructions, catalogue, schema: sourceCriticSchema } as PreparedSourceCitationReview;
+  let schema: PreparedSourceCitationReview['schema'];
+  try { schema = reviewSchema(body); } catch { return fail('critic_binding'); }
+  const review = { packet: body, packetDigest: digest(body), instructions, catalogue, schema } as PreparedSourceCitationReview;
   assertPreparedReview(review);
   return review;
 }
@@ -195,7 +213,7 @@ export function applySourceCitationCorrection(review: PreparedSourceCitationRevi
   if (!parsed.success || parsed.data.correctionDigest !== correction.correctionDigest) return fail('critic_binding');
   const paths = parsed.data.corrections.map(c => c.path);
   if (new Set(paths).size !== paths.length || canonicalJson([...paths].sort()) !== canonicalJson(correction.body.invalid.map(r => r.path).sort())) return fail('critic_evidence');
-  const corrected: SourceCriticOutput = structuredClone(sourceCriticSchema.parse(raw));
+  const corrected: SourceCriticOutput = structuredClone(review.schema.parse(raw));
   for (const c of parsed.data.corrections) {
     const row = correction.body.invalid.find(r => r.path === c.path)!, allowed = new Set(row.units.map(u => u.id));
     if (!allowed.has(c.startId) || !allowed.has(c.endId)) fail('critic_evidence');

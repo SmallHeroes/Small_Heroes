@@ -12,9 +12,24 @@ import { engineImageModelPolicySchema } from './image-model-policy';
 import {localAttemptExtensionPolicySchema} from './local-attempt-extension-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { SOURCE_CONCURRENCY_VERSION } from '@/lib/personal-wizard/storyboard-source-concurrency';
+import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 
 export const ENGINE_SITE_PROTOCOL = 'engine-site/v1' as const;
 export const ENGINE_STORYBOARD_HELD = 'engine_storyboard_held' as const;
+/** A saved story reading holds the text: replaying the same receipts reaches the same decision. */
+export const ENGINE_STORY_READING_HELD = 'engine_story_reading_held' as const;
+/** A saved story reading answer cannot be admitted (binding, schema or evidence after its one citation correction). */
+export const ENGINE_STORY_READING_INVALID = 'engine_story_reading_invalid' as const;
+/**
+ * Quality decisions made from saved provider results. They go to the operator on their first occurrence, never through the
+ * infrastructure retry counter, and an operator resume cannot replay them. The value is the operator case domain.
+ */
+const ENGINE_QUALITY_HOLDS: Readonly<Record<string, 'storyboard' | 'story'>> = Object.freeze({
+  [ENGINE_STORYBOARD_HELD]: 'storyboard', [ENGINE_STORY_READING_HELD]: 'story', [ENGINE_STORY_READING_INVALID]: 'story',
+});
+export function engineQualityHoldDomain(code: string | null | undefined) {
+  return code && Object.prototype.hasOwnProperty.call(ENGINE_QUALITY_HOLDS, code) ? ENGINE_QUALITY_HOLDS[code] : undefined;
+}
 export const ENGINE_SITE_FRAMES = Object.freeze([0, 1, 2, 3, 4, 5, 6, 7, 8]);
 export const digestSchema = z.string().regex(/^[a-f0-9]{64}$/);
 export const identifierSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/);
@@ -48,6 +63,8 @@ export const engineOrderAuthoritySchema = z.object({
   hostedResponsesWaitPolicy: z.literal(ENGINE_HOSTED_RESPONSES_WAIT_POLICY).optional(),
   hostedLocationsRepairPolicy: z.literal(ENGINE_HOSTED_LOCATIONS_REPAIR).optional(),
   materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation. Absent: the historical comparison wire and rule. */
+  storyComparisonPolicy: z.literal(STORY_COMPARISON_IMPACT_V1).optional(),
   /** Opus author through Message Batches (polled across invocations). Only within the current customer bundle. */
   authorTransport: z.literal(ENGINE_AUTHOR_BATCH).optional(),
   sourceRevision: z.string().regex(/^[a-f0-9]{40}$/),
@@ -79,6 +96,8 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['authorTransport'], message: 'author_transport_current_engine_only' });
   if (value.materialFunctionPolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['materialFunctionPolicy'], message: 'material_function_current_engine_only' });
+  if (value.storyComparisonPolicy !== undefined && !current)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyComparisonPolicy'], message: 'story_comparison_current_engine_only' });
   if (value.hostedResponsesWaitPolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['hostedResponsesWaitPolicy'], message: 'hosted_wait_current_engine_only' });
   if (value.hostedLocationsRepairPolicy && (!current || !usesCorrectedLocationSpatialDirection(value) ||

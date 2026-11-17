@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
-import { authorityDigest, ENGINE_STORYBOARD_HELD, engineOrderAuthoritySchema, engineSiteFail, type EngineOrderAuthority } from './contract';
+import { authorityDigest, engineOrderAuthoritySchema, engineQualityHoldDomain, engineSiteFail, type EngineOrderAuthority } from './contract';
 import { inspectEngineOrderMeter, readEngineCallResult, reserveEngineCall, settleEngineCall, type EngineCall } from './order-meter';
 import { loadEnginePrivateAsset, persistEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
@@ -256,21 +256,22 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
     const code = engineErrorCode(error);
     if (engineOwnershipLost(error) || heartbeatFailure) return { kind: 'held' as const, code, terminalWritten: false };
     const terminal = engineDeterministicFailure(error);
-    const storyboardHeld = code === ENGINE_STORYBOARD_HELD;
+    // A quality decision from saved results reaches the operator once; replaying the same receipts cannot change it.
+    const qualityDomain = engineQualityHoldDomain(code);
     let terminalWritten = false;
     await engineLeaseWrite(db, orderId, workerId, async tx => {
       // An ambiguous paid call cannot be retried. Retain its reserve and park for an operator.
       const unknownCall = Object.values(checkpoint.calls).some(c => !c.settled && !c.pendingId) || code === 'engine_worker_pending_deadline';
       const failures = (checkpoint.recovery?.failures ?? 0) + 1;
-      const operator = !terminal && (storyboardHeld || unknownCall || failures >= ENGINE_INFRA_MAX_FAILURES);
+      const operator = !terminal && (qualityDomain !== undefined || unknownCall || failures >= ENGINE_INFRA_MAX_FAILURES);
       const resumePhase=['story','native','materialize','accept'].includes(checkpoint.phase) ? checkpoint.phase as 'story'|'native'|'materialize'|'accept' : checkpoint.recovery?.resumePhase;
-      if (storyboardHeld) delete checkpoint.recovery;
+      if (qualityDomain) delete checkpoint.recovery;
       else checkpoint.recovery = { failures, nextAt: now() + ENGINE_INFRA_BACKOFF_MS[Math.min(failures, ENGINE_INFRA_MAX_FAILURES) - 1], ...(resumePhase?{resumePhase}:{}) };
       if (terminal || operator) {
         await tx.order.update({ where: { id: orderId }, data: { status: 'needs_human_qa', manualReviewRequired: true,
           deliveryHoldReason: terminal ? 'engine_site_hold:worker_failed' : 'engine_site_hold:infrastructure', lastError: code } });
         checkpoint.phase = terminal ? 'held' : 'operator';
-        if(operator)await openEngineInfrastructureCase(tx,orderId,storyboardHeld?'storyboard':'worker',code);
+        if(operator)await openEngineInfrastructureCase(tx,orderId,qualityDomain??'worker',code);
       }
       await tx.generationJob.update({ where: { orderId }, data: { status: terminal ? 'failed' : 'running',
         currentStage: terminal ? 'failed' : operator ? 'engine_site_operator' : checkpoint.waiting ? 'engine_site_long' : `engine_site_${checkpoint.phase}`,
