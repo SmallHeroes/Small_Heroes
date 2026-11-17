@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import sharp from 'sharp';
 const sdk = vi.hoisted(() => ({ create: vi.fn() }));
@@ -2773,7 +2774,47 @@ describe.skipIf(!real)('fresh-book same-book text recovery (native stages, synth
   });
 });
 
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_GRANT))('the actual saved failed book: recovery dry plan (read only, no key, no provider, no write)', () => {
+/**
+ * The real-data dry plans below re-derive one closed historical book (fresh-book-usd7, October 2026) under the CURRENT engine and options.
+ * Two later changes outside these lines make that impossible, and each refusal is the engine failing closed as designed:
+ * - options: the wizard option set changed after the book was written (1f3d7937, 2026-10-28: all fifteen companions shown, drawable ones
+ *   selectable). The saved story's writing binding (requestId, optionsFingerprint) no longer matches, so its source is refused
+ *   (simple_story_source_writing_binding, surfaced as fresh_book_storyboard_repair_recovery);
+ * - ledger: the book's own audition stage (2026-10-21..23) holds records of unknown cost or outcome that only its later owner-approved lines
+ *   carry, so the earlier recovery line's ledger refuses (fresh_book_ledger_unknown).
+ * Each dry plan skips ONLY for exactly its recorded drift (pinned by the test after this probe); any other refusal still runs it and fails.
+ */
+const REAL_SAVED_OPTIONS_FINGERPRINT = 'f5ad4e9d849c971d05d60a72f3751cdcd4b03998a7c018a4865b0db1e56377ff';
+const realBookDrift = (() => {
+  if (!existsSync(REAL_CONFIG) || !existsSync(REAL_GRANT)) return null;
+  try {
+    const config = freshBookConfig(REAL_CONFIG);
+    const saved = json(path.join(config.bookDir, FRESH_BOOK_RECOVERY.folder, 'simple-book-result.json')).source.simpleSource.evidence.source;
+    const current = resolvePersonalWizardOptions(fileURLToPath(new URL('../../..', import.meta.url))).fingerprint;
+    const ledger = (planFreshBookRecovery(config, realFreshBookEnv(), REAL_GRANT).state.ledger as { refused?: unknown }).refused ?? null;
+    return { savedFingerprint: saved.optionsFingerprint as string, currentFingerprint: current, ledger, bookDir: config.bookDir };
+  } catch { return null; }
+})();
+const OPTIONS_DRIFT = !!realBookDrift && realBookDrift.savedFingerprint === REAL_SAVED_OPTIONS_FINGERPRINT &&
+  realBookDrift.currentFingerprint !== REAL_SAVED_OPTIONS_FINGERPRINT;
+const LEDGER_DRIFT = realBookDrift?.ledger === 'fresh_book_ledger_unknown';
+describe.skipIf(!realBookDrift || !OPTIONS_DRIFT && !LEDGER_DRIFT)('the actual book: the recorded drift the real-data dry plans skip for (read only)', () => {
+  it('names exactly the later option set and the audition records of unknown cost or outcome; nothing else', () => {
+    const drift = realBookDrift!;
+    if (OPTIONS_DRIFT) expect([drift.savedFingerprint, drift.currentFingerprint === drift.savedFingerprint]).toEqual([REAL_SAVED_OPTIONS_FINGERPRINT, false]);
+    if (LEDGER_DRIFT) {
+      // The audition's own records the earlier lines cannot carry: two settled failures of unknown cost and one claim without a result.
+      const dir = path.join(drift.bookDir, 'audition', 'paid-stages'), names = readdirSync(dir);
+      const steps = names.filter(n => n.endsWith('.claim.json')).map(n => n.slice(0, -'.claim.json'.length)).sort();
+      const unknownCost = steps.filter(s => existsSync(path.join(dir, `${s}.result.json`)) &&
+        typeof json(path.join(dir, `${s}.result.json`)).estimatedMicroUsd !== 'number');
+      const noResult = steps.filter(s => !existsSync(path.join(dir, `${s}.result.json`)));
+      expect([unknownCost, noResult]).toEqual([['page_2_0_qa', 'r1_page_2_2_qa'], ['r5_page_1_1_qa']]);
+    }
+  });
+});
+
+describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_GRANT) || LEDGER_DRIFT)('the actual saved failed book: recovery dry plan (read only, no key, no provider, no write)', () => {
   it('binds the consumed original grant/claim/outcome/seal and the known ledger; the ONE recovery is consumed (held), its records intact', () => {
     const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), book = tree(config.bookDir);
     const { plan, grantDraft, state } = planFreshBookRecovery(config, env, REAL_GRANT);
@@ -2789,7 +2830,7 @@ describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_GRANT))('the actual
 });
 
 const REAL_RECOVERY_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/f4-text-recovery/fresh-book-recovery-grant-STAGED-da2b5841.json';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_RECOVERY_GRANT))('the actual held recovery: storyboard-repair dry plan and preview (read only, no key, no provider, no write)', () => {
+describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_RECOVERY_GRANT) || OPTIONS_DRIFT)('the actual held recovery: storyboard-repair dry plan and preview (read only, no key, no provider, no write)', () => {
   const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
     .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
   it('re-derives the held storyboard from its paid answers; all 6 findings reach the planner request, which fits every limit', async () => {
@@ -2816,7 +2857,7 @@ describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_RECOVERY_GRANT))('t
 });
 
 const REAL_REPAIR_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/f7-original-lineage/fresh-book-storyboard-repair-grant-STAGED-9cda8e37.json';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_REPAIR_GRANT))('the actual held repair: diagnosed continuation dry plan and preview (read only, no key, no provider, no write)', () => {
+describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_REPAIR_GRANT) || OPTIONS_DRIFT)('the actual held repair: diagnosed continuation dry plan and preview (read only, no key, no provider, no write)', () => {
   const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
     .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
   it('imports the two historical held candidates, derives the diagnosis from the saved evidence, and the ONE planner request fits every limit', async () => {
@@ -2856,7 +2897,7 @@ describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_REPAIR_GRANT))('the
 });
 
 const REAL_CONTINUATION_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/engine-recovery-20261019/fresh-book-storyboard-continuation-grant-STAGED-86e5c37f.json';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_CONTINUATION_GRANT) ||
+describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_CONTINUATION_GRANT) || OPTIONS_DRIFT ||
   !existsSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, FRESH_BOOK_STORYBOARD_CONTINUATION.outcomeName)))('the actual refused continuation: revalidation dry plan and review preview (read only, no key, no provider, no write)', () => {
   const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
     .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
@@ -2885,7 +2926,7 @@ describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_CONTINUATION_GRANT)
 
 const REAL_REVALIDATION_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/engine-revalidation-20261019/fresh-book-storyboard-revalidation-grant-STAGED-a4aaeb0e.json';
 const REAL_OWNER_APPROVAL = 'C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/OWNER-APPROVAL-REFINED-B-ATTEMPT4-20261019.txt';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_REVALIDATION_GRANT) || !existsSync(REAL_OWNER_APPROVAL) ||
+describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_REVALIDATION_GRANT) || !existsSync(REAL_OWNER_APPROVAL) || OPTIONS_DRIFT ||
   !existsSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, FRESH_BOOK_STORYBOARD_REVALIDATION.outcomeName)))('the actual held revalidation: the owner-approved extension dry plan and planner preview (read only, no key, no provider, no write)', () => {
   const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
     .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
@@ -2923,7 +2964,7 @@ describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_REVALIDATION_GRANT)
 });
 
 const REAL_EXTENSION_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/engine-claim-basis-20261019/fresh-book-storyboard-extension-grant-STAGED-42fafd71.json';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_EXTENSION_GRANT) ||
+describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_EXTENSION_GRANT) || OPTIONS_DRIFT ||
   !existsSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, FRESH_BOOK_STORYBOARD_EXTENSION.outcomeName)))('the actual refused extension: extension revalidation dry plan and review preview (read only, no key, no provider, no write)', () => {
   const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
     .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
@@ -2954,7 +2995,7 @@ describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_EXTENSION_GRANT) ||
 
 const REAL_EXTENSION_REVALIDATION_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/engine-staging-fields-20261020/fresh-book-storyboard-extension-revalidation-grant-STAGED-99f97904.json';
 const REAL_OWNER_APPROVAL_5 = 'C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/OWNER-APPROVAL-CORRECTED-B-ATTEMPT5-20261020.txt';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_EXTENSION_REVALIDATION_GRANT) || !existsSync(REAL_OWNER_APPROVAL_5) ||
+describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_EXTENSION_REVALIDATION_GRANT) || !existsSync(REAL_OWNER_APPROVAL_5) || OPTIONS_DRIFT ||
   !existsSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, FRESH_BOOK_STORYBOARD_EXTENSION_REVALIDATION.outcomeName)))('the actual held extension revalidation: the owner-approved calibration dry plan and planner preview (read only, no key, no provider, no write)', () => {
   const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
     .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
@@ -2996,7 +3037,7 @@ describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_EXTENSION_REVALIDAT
 
 const REAL_CALIBRATION_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/engine-calibration-20261020/fresh-book-storyboard-calibration-grant-STAGED-40927765.json';
 const REAL_OWNER_CONTINUATION = 'C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/OWNER-SAME-BOOK-CONTINUATION-AFTER-ATTEMPT5-20261020.txt';
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_CALIBRATION_GRANT) || !existsSync(REAL_OWNER_CONTINUATION) ||
+describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_CALIBRATION_GRANT) || !existsSync(REAL_OWNER_CONTINUATION) || OPTIONS_DRIFT ||
   !existsSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, FRESH_BOOK_STORYBOARD_CALIBRATION.outcomeName)))('the actual held calibration: the owner-directed presence dry plan and planner preview (read only, no key, no provider, no write)', () => {
   const authority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.authorityRoot).filter(n => n.includes('fresh-book-usd7'))
     .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
