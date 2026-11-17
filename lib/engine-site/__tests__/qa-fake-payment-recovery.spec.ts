@@ -24,6 +24,10 @@ const route = vi.hoisted(() => ({
   wake: vi.fn(),
   start: vi.fn(),
   send: vi.fn(),
+  // Pass-through spies: the refund path, the missing-job scheduler and the generation backstop.
+  fail: vi.fn(),
+  recover: vi.fn(),
+  backstop: vi.fn(),
   recipe: (async () => {}) as EngineRecipe,
   objects: new Map<string, Buffer>(),
 }));
@@ -43,6 +47,15 @@ vi.mock('../private-storage', async importOriginal => ({
 vi.mock('../personal-jobs', async importOriginal => {
   const jobs = await importOriginal<typeof import('../personal-jobs')>();
   return { ...jobs, startEnginePersonalJob: route.start.mockImplementation(jobs.startEnginePersonalJob) };
+});
+vi.mock('../fulfillment', async importOriginal => {
+  const actual = await importOriginal<typeof import('../fulfillment')>();
+  return { ...actual, failEngineOrder: route.fail.mockImplementation(actual.failEngineOrder),
+    recoverEnginePaidJob: route.recover.mockImplementation(actual.recoverEnginePaidJob) };
+});
+vi.mock('../generation-backstop', async importOriginal => {
+  const actual = await importOriginal<typeof import('../generation-backstop')>();
+  return { ...actual, reconcileEngineGeneration: route.backstop.mockImplementation(actual.reconcileEngineGeneration) };
 });
 
 const orderId = 'synthetic_order';
@@ -82,6 +95,9 @@ afterEach(async () => {
   route.db = null;
   route.parent = 'synthetic_parent';
   route.start.mockClear();
+  route.fail.mockClear();
+  route.recover.mockClear();
+  route.backstop.mockClear();
   route.wake.mockReset();
   route.send.mockReset();
   route.recipe = async () => {};
@@ -342,6 +358,78 @@ describe('deployment-bound hosted QA queue', () => {
     const cp = parseEngineCheckpoint((await db.generationJob.findUnique({ where: { orderId } }))?.pipelineCache);
     expect(cp.phase).not.toBe('operator');
     expect(await db.order.findUnique({ where: { id: orderId } })).toMatchObject({ manualReviewRequired: false, deliveryHoldReason: null });
+  });
+
+  type Lease = { lockedBy: string | null; leaseExpiresAt: Date | null };
+  const db = () => route.db!;
+  // Only the two lease fields (the in-memory test client returns whole rows).
+  const liveLease = async (): Promise<Lease | null> => {
+    const job = await db().generationJob.findUnique({ where: { orderId } });
+    return job && { lockedBy: job.lockedBy, leaseExpiresAt: job.leaseExpiresAt };
+  };
+  const rows = async () => ({ order: await db().order.findUnique({ where: { id: orderId } }), job: await db().generationJob.findUnique({ where: { orderId } }) });
+
+  it.each([ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, ENGINE_STORYBOARD_HELD])(
+    'a wake redelivered after the %s park commits but before the worker releases its lease ends the chain: no successor, worker, scheduler or refund',
+    async code => {
+      await setup();
+      const pending = queueEnv();
+      const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue({ kind: 'completed',
+        result: { output: { synthetic: true }, raw: {}, estimatedMicroUsd: 20 } });
+      const seen: { lease?: Lease | null } = {};
+      const recipe = vi.fn<EngineRecipe>(async runtime => {
+        await runtime.call(fakeProviderCall(execute));
+        seen.lease = await liveLease();  // the parking worker's own lease, live until its separate release write
+        engineSiteFail(code);
+      });
+      route.recipe = recipe;
+      await payment();
+      for (const payload of pending.values()) await handleEngineQaQueueWake(db(), payload);
+      expect(route.send).toHaveBeenCalledTimes(2);
+      // The release window: the park committed (operator checkpoint, needs_human_qa, the recorded hold) and the worker's lease still live.
+      expect(seen.lease?.lockedBy).toEqual(expect.any(String));
+      expect(seen.lease!.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now());
+      await db().generationJob.update({ where: { orderId }, data: seen.lease! });
+      const before = await rows();
+      expect(parseEngineCheckpoint(before.job?.pipelineCache).phase).toBe('operator');
+      expect(before.order).toMatchObject({ status: 'needs_human_qa', manualReviewRequired: true,
+        deliveryHoldReason: 'engine_site_hold:infrastructure', lastError: code });
+      const scheduler = () => [route.start.mock.calls.length, route.recover.mock.calls.length, route.backstop.mock.calls.length];
+      const scheduled = scheduler();
+      await handleEngineQaQueueWake(db(), [...pending.values()][1]);
+      expect(route.send).toHaveBeenCalledTimes(2);
+      expect([recipe.mock.calls.length, execute.mock.calls.length, route.fail.mock.calls.length]).toEqual([1, 1, 0]);
+      expect(scheduler()).toEqual(scheduled);
+      expect(await rows()).toEqual(before);
+    });
+
+  it('a terminal hold redelivered before the worker releases its lease still waits for it, then finalizes exactly once', async () => {
+    await setup();
+    const pending = queueEnv();
+    const seen: { lease?: Lease | null } = {};
+    route.recipe = async () => { seen.lease = await liveLease(); throw Error('engine_reference_sheet_held'); };
+    await payment();
+    await handleEngineQaQueueWake(db(), [...pending.values()][0]);
+    // The worker commits its terminal checkpoint and releases; its own finalization is lost, so this wake stays unacknowledged.
+    route.fail.mockRejectedValueOnce(Error('synthetic_finalization_lost'));
+    await expect(handleEngineQaQueueWake(db(), [...pending.values()][1])).rejects.toThrow('synthetic_finalization_lost');
+    expect(await db().order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'needs_human_qa',
+      deliveryHoldReason: 'engine_site_hold:worker_failed' });
+    // Redelivered while the lease is live: it waits for the worker and does not finalize or refund itself.
+    await db().generationJob.update({ where: { orderId }, data: seen.lease! });
+    await handleEngineQaQueueWake(db(), [...pending.values()][1]);
+    expect(route.send).toHaveBeenCalledTimes(3);
+    expect(route.send.mock.calls[2][2]).toMatchObject({ delaySeconds: 15 });
+    expect(route.fail).toHaveBeenCalledTimes(1);
+    // After the release its successor finalizes once; a further redelivery changes nothing.
+    await db().generationJob.update({ where: { orderId }, data: { lockedBy: null, leaseExpiresAt: new Date() } });
+    const last = [...pending.values()][2];
+    await handleEngineQaQueueWake(db(), last);
+    await handleEngineQaQueueWake(db(), last);
+    expect(route.fail).toHaveBeenCalledTimes(2);
+    expect(route.send).toHaveBeenCalledTimes(3);
+    expect(await db().order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'failed',
+      deliveryHoldReason: 'engine_site_hold:failed', lastError: 'engine_reference_sheet_held' });
   });
 
   it.each(['production', 'development'])('rejects queue configuration on %s outside the protected Preview', async mode => {

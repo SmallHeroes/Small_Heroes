@@ -59,13 +59,18 @@ async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy
   const checkpoint = job ? parseEngineCheckpoint(job.pipelineCache) : null;
   if (checkpoint && (checkpoint.authority.orderId !== id || checkpoint.authority.policySha256 !== binding.policySha256 ||
       checkpoint.authority.sourceRevision !== policy.sourceRevision)) return null;
-  if (job?.lockedBy && job.leaseExpiresAt && job.leaseExpiresAt.getTime() > Date.now()) return POLL_SECONDS;
+  const runnable = ['paid', 'generating'].includes(order.status) && order.deliveryHoldReason === null && !order.manualReviewRequired;
   // A delivery lost after the terminal checkpoint should still finalize this order once.
-  if (checkpoint?.phase === 'held' && order.deliveryHoldReason === 'engine_site_hold:worker_failed') {
+  const terminalUnfinalized = checkpoint?.phase === 'held' && order.deliveryHoldReason === 'engine_site_hold:worker_failed';
+  // A live lease means a worker is still inside its invocation. Wait for it only while this chain has work left after it: a runnable
+  // order, or a terminal checkpoint to finalize once. A committed operator park (any other non-runnable order) ends the chain now,
+  // even before the worker's separate lease release.
+  if (job?.lockedBy && job.leaseExpiresAt && job.leaseExpiresAt.getTime() > Date.now()) return runnable || terminalUnfinalized ? POLL_SECONDS : null;
+  if (terminalUnfinalized) {
     await failEngineOrder(db, id, order.lastError ?? 'engine_worker_failed');
     return null;
   }
-  if (!['paid', 'generating'].includes(order.status) || order.deliveryHoldReason !== null || order.manualReviewRequired) return null;
+  if (!runnable) return null;
   if (!job) {
     if (engineAbsoluteDeadlineExpired(order.createdAt)) {
       await failEngineOrder(db, id, 'engine_generation_deadline');
