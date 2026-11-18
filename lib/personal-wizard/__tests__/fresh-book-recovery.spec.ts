@@ -72,7 +72,13 @@ const ORIGINAL = 'C:/GNart/Work/book-renders/child-anchor-probe-r1-anchor-diag-2
 const ORIGINAL_CONFIG = 'C:/GNart/Work/Small_Heroes/_review/new-book-anchor-diagnostic-20261018/probe-config.json';
 const REAL_CONFIG = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/fresh-book-config-materiality.json';
 const REAL_GRANT = 'C:/GNart/Work/Small_Heroes/_review/new-book-autonomous-closure-20261018/fresh-book-grant-materiality-STAGED-96dedda4.json';
-const real = existsSync(path.join(ORIGINAL, 'sealed.json')) && existsSync(ORIGINAL_CONFIG);
+/**
+ * Two historical archives feed this spec: the original anchor-diagnostic book (the synthetic lines' fixtures) and the closed book
+ * fresh-book-usd7 (its pinned refusals). Each opts out only as a whole, on a machine without it. Once an archive is present, every
+ * fixture a check reads is required: a missing one fails with its path instead of skipping.
+ */
+const requireFixtures = (...files: string[]) => expect(files.filter(file => !existsSync(file)), 'missing archive fixtures').toEqual([]);
+const originalArchivePresent = existsSync(ORIGINAL) || existsSync(ORIGINAL_CONFIG);
 const roots: string[] = [];
 let f: Awaited<ReturnType<typeof personalStoryboardFixture>>;
 /** Opt-in for the child-recovery chain: the book (profile and its admission re-review) under child-anchor-materiality/v1, as the actual book. */
@@ -213,7 +219,8 @@ describe('story-source-citations-correction/v1 (provider-free)', { timeout: 60_0
   });
 });
 
-describe.skipIf(!real)('fresh-book same-book text recovery (native stages, synthetic providers)', { timeout: 240_000 }, () => {
+describe.skipIf(!originalArchivePresent)('fresh-book same-book text recovery (native stages, synthetic providers)', { timeout: 240_000 }, () => {
+  beforeAll(() => requireFixtures(path.join(ORIGINAL, 'sealed.json'), ORIGINAL_CONFIG));
   /** A temporary authority root and output parent, round-1 re-review passed for real (fake judges), then the ONE text stage FAILS on its comparison citation. */
   async function failedBook() {
     const root = mkdtempSync(path.join(tmpdir(), 'fresh-recovery-')); roots.push(root);
@@ -2840,10 +2847,13 @@ const realAuthority = () => Object.fromEntries(readdirSync(FRESH_BOOK_CYCLE.auth
   .map(n => [n, sha(readFileSync(path.join(FRESH_BOOK_CYCLE.authorityRoot, n)))]));
 const refusalOf = async (run: () => unknown) => { try { await run(); } catch (error) { return error; } return null; };
 
-describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_GRANT))('the actual closed book fresh-book-usd7: its pinned historical refusals (read only, no key, no provider, no write)', () => {
+// Opts out only when the archive root is absent; then each check requires every fixture it reads (requireFixtures).
+describe.skipIf(!existsSync(REAL_ARCHIVE))('the actual closed book fresh-book-usd7: its pinned historical refusals (read only, no key, no provider, no write)', () => {
   it('options: the saved and current writing bindings differ in exactly the option-derived fields, and admission refuses with writing_binding', () => {
-    const config = freshBookConfig(REAL_CONFIG), profile = json(config.profileFile);
-    const result = json(path.join(config.bookDir, FRESH_BOOK_RECOVERY.folder, 'simple-book-result.json')), evidence = result.source.simpleSource.evidence;
+    requireFixtures(REAL_CONFIG);
+    const config = freshBookConfig(REAL_CONFIG), resultFile = path.join(config.bookDir, FRESH_BOOK_RECOVERY.folder, 'simple-book-result.json');
+    requireFixtures(config.profileFile, resultFile);
+    const profile = json(config.profileFile), result = json(resultFile), evidence = result.source.simpleSource.evidence;
     const options = resolvePersonalWizardOptions(fileURLToPath(new URL('../../..', import.meta.url)));
     const canonical = prepareSimpleStory(profile.request, options, profile.seed).accepted.canonical;
     // The engine's own reconstruction of that saved source version and seed (personal-simple-story/v1 is the default experience).
@@ -2859,7 +2869,10 @@ describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_GRANT))('the actual
   });
 
   it('ledger: the recovery line refuses on exactly the three audition records; every other stage re-derives known and settled', () => {
-    const config = freshBookConfig(REAL_CONFIG), env = realFreshBookEnv(), book = tree(config.bookDir), records = realAuthority();
+    requireFixtures(REAL_CONFIG, REAL_GRANT, FRESH_BOOK_CYCLE.authorityRoot);
+    const config = freshBookConfig(REAL_CONFIG), paid = path.join(config.bookDir, 'audition', 'paid-stages');
+    requireFixtures(paid);
+    const env = realFreshBookEnv(), book = tree(config.bookDir), records = realAuthority();
     const { plan, grantDraft, state, rereview } = planFreshBookRecovery(config, env, REAL_GRANT);
     expect(grantDraft.original.grantSha256).toBe('fc6db297bfa344f7bcbc97dda1c6e1b39e0d23226557960be02bdfc52c9a41d3');
     expect(grantDraft.original.engineHead).toBe('96dedda4b958535c79a90f1627936dfa560ae5d4');
@@ -2867,7 +2880,7 @@ describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_GRANT))('the actual
     expect([plan.providerCalls, plan.keyRead, state.recoveryClaimExists, state.recoveryOutcomeExists, state.recoveryFolderExists, state.successorExists])
       .toEqual([0, false, true, true, true, false]);
     expect(state.ledger).toEqual({ refused: 'fresh_book_ledger_unknown' });
-    const paid = path.join(config.bookDir, 'audition', 'paid-stages'), meter = verifyMeterRecords(paid, auditionMeterRules);
+    const meter = verifyMeterRecords(paid, auditionMeterRules);
     const unknownCost = meter.filter(r => r.result && typeof r.result.estimatedMicroUsd !== 'number').map(r => r.claim.step as string);
     const noResult = meter.filter(r => !r.result).map(r => r.claim.step as string);
     expect([meter.length, unknownCost, noResult]).toEqual([60, ['page_2_0_qa', 'r1_page_2_2_qa'], ['r5_page_1_1_qa']]);
@@ -2887,7 +2900,8 @@ describe.skipIf(!existsSync(REAL_CONFIG) || !existsSync(REAL_GRANT))('the actual
   }, 120_000);  // re-derives every stage's records (60 audition calls) once per ledger
 
   for (const [name, files, plan] of REAL_LINES) {
-    it.skipIf(!files.every(file => existsSync(file)))(`${name}: refuses at the recovery's held storyboard with exactly the writing binding`, async () => {
+    it(`${name}: refuses at the recovery's held storyboard with exactly the writing binding`, async () => {
+      requireFixtures(REAL_CONFIG, FRESH_BOOK_CYCLE.authorityRoot, ...files);
       const config = freshBookConfig(REAL_CONFIG), book = tree(config.bookDir), records = realAuthority();
       storyboardRefusals.length = 0;
       const refused = await refusalOf(() => plan(config, realFreshBookEnv()));
