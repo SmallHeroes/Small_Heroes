@@ -3,7 +3,7 @@ import type { PrismaClient } from '@prisma/client';
 import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, enginePolicyDigest } from './platform-policy';
 import { productionEnginePrivateStorage } from './private-storage';
 import { loadEngineOrderSnapshot, startEnginePersonalJob } from './personal-jobs';
-import { runEngineDurableInvocation, parseEngineCheckpoint, type EngineRuntime } from './durable-worker';
+import { runEngineDurableInvocation, parseEngineCheckpoint, ENGINE_QA_QUEUE_BUDGET_MS, type EngineRuntime } from './durable-worker';
 import { createEngineNativeRecipe } from './native-recipe';
 import { engineSiteFail } from './contract';
 import { createEngineMaterializer } from './materialize';
@@ -55,6 +55,7 @@ async function runWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 
       const value = process.env.ELEVENLABS_API_KEY; if (!value || /\s/.test(value)) engineSiteFail('engine_provider_credential_unavailable'); return value;
     } } }), ...finishing });
   const result = await runEngineDurableInvocation(db, orderId, { executor, storage, recipe,
+    ...(queued ? { invocationBudgetMs: ENGINE_QA_QUEUE_BUDGET_MS } : {}),
     assertAdmission: async authority => {
       assertEnginePolicyCurrent(authority);
       if (authority.requestSha256 !== loaded.inputSha256) engineSiteFail('engine_worker_input_changed');

@@ -11,7 +11,7 @@ import { parseEngineCheckpoint } from '../durable-worker';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
 
 import { canonicalHash } from '@/lib/canonical-json';
-import { ENGINE_QA_QUEUE_DISPATCH, configuredEngineSpendPolicy, engineOrderSteps } from '../platform-policy';
+import { ENGINE_QA_QUEUE_DISPATCH, configuredEngineSpendPolicy, engineOrderSteps, engineQaQueueBinding } from '../platform-policy';
 import { handleEngineQaQueueWake } from '../qa-queue';
 import { runProductionPersonalWorker } from '../production-worker';
 import { inspectEngineOrderMeter } from '../order-meter';
@@ -430,6 +430,52 @@ describe('deployment-bound hosted QA queue', () => {
     expect(route.send).toHaveBeenCalledTimes(3);
     expect(await db().order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'failed',
       deliveryHoldReason: 'engine_site_hold:failed', lastError: 'engine_reference_sheet_held' });
+  });
+
+  it('runs the first new call behind a 100 s replay in the queue invocation budget, which a 270 s chunk deferred on every delivery', async () => {
+    const { parent } = await setup();
+    const pending = queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const { enqueueEngineQaOrder } = await import('../qa-queue');
+    const binding = engineQaQueueBinding(configuredEngineSpendPolicy())!;
+    const clock = Date.now.bind(Date);
+    let replayed = 0;
+    const time = vi.spyOn(Date, 'now').mockImplementation(() => clock() + replayed);
+    try {
+      const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue({ kind: 'completed',
+        result: { output: { synthetic: true }, raw: {}, estimatedMicroUsd: 20 } });
+      // The 2026-11-18 shape: an image-sized first call (180 s + 45 s) behind the replay of the order's settled calls.
+      const plan = { ...fakeProviderCall(execute), requiredMs: 180_000 };
+      route.recipe = async runtime => { replayed += 100_000; await runtime.call(plan); throw Error('engine_reference_sheet_held'); };
+      // The payment route's own two steps, without its per-process HTTP rate limit (this file already spends it).
+      await confirmEngineQaFakePayment(db(), orderId, parent.id, binding);
+      await enqueueEngineQaOrder(orderId, binding);
+      const delivered = new Set<string>();
+      for (const [key, payload] of pending) {
+        expect(delivered.size).toBeLessThan(3);
+        delivered.add(key);
+        await handleEngineQaQueueWake(db(), payload);
+      }
+      expect(execute.mock.calls.map(([prior]) => prior)).toEqual([undefined]);
+      expect(delivered.size).toBe(2);
+      expect(await db().order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'failed', lastError: 'engine_reference_sheet_held' });
+    } finally { time.mockRestore(); }
+  });
+
+  it('the queue route, its Vercel function limit and the worker budget agree: budget < limit < lease < visibility', async () => {
+    const { readFileSync } = await import('node:fs');
+    const routeFile = 'app/api/queues/engine-qa-book/route.ts';
+    const source = readFileSync(routeFile, 'utf8');
+    const vercel = JSON.parse(readFileSync('vercel.json', 'utf8')) as { functions: Record<string, { maxDuration: number }> };
+    const { ENGINE_QA_QUEUE_BUDGET_MS } = await import('../durable-worker');
+    const limitSeconds = Number(/export const maxDuration = (\d+);/.exec(source)?.[1]);
+    const visibilitySeconds = Number(/visibilityTimeoutSeconds: (\d+)/.exec(source)?.[1]);
+    expect(vercel.functions[routeFile].maxDuration).toBe(limitSeconds);
+    expect(limitSeconds).toBeLessThanOrEqual(800);
+    expect(ENGINE_QA_QUEUE_BUDGET_MS + 60_000).toBeLessThanOrEqual(limitSeconds * 1000);
+    expect(limitSeconds * 1000).toBeLessThan(ENGINE_QA_QUEUE_BUDGET_MS + 120_000);
+    expect(ENGINE_QA_QUEUE_BUDGET_MS + 120_000).toBeLessThan(visibilitySeconds * 1000);
+    expect(visibilitySeconds).toBeLessThanOrEqual(3600);
   });
 
   it.each(['production', 'development'])('rejects queue configuration on %s outside the protected Preview', async mode => {

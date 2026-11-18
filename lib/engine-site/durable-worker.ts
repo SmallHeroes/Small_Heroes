@@ -13,6 +13,13 @@ import { hostedLocationsHoldSchema } from './hosted-locations-policy';
 
 export const ENGINE_CHUNK_BUDGET_MS = 270_000;
 export const ENGINE_LONG_BUDGET_MS = 25 * 60_000;
+/**
+ * The hosted QA queue invocation (app/api/queues/engine-qa-book: maxDuration 800 s, queue visibility 900 s; the lease is budget + 120 s).
+ * Every invocation first replays the order's settled calls from its saved receipts, so the first new call only gets what that replay
+ * leaves. In the 270 s chunk an image (180 s + 45 s) fits only behind a replay of at most 45 s; on 2026-11-18 the QA order's replay of
+ * nine settled calls took about 90 s and its child-anchor repair was deferred in every invocation without a call or an error.
+ */
+export const ENGINE_QA_QUEUE_BUDGET_MS = 720_000;
 const MARGIN_MS = 45_000;
 const checkpointSchema = z.object({
   version: z.literal('engine-site-job/v1'), authority: engineOrderAuthoritySchema,
@@ -72,8 +79,15 @@ export async function engineLeaseWrite(db: PrismaClient, orderId: string, worker
 export async function runEngineDurableInvocation(db: PrismaClient, orderId: string, options: {
   executor: 'chunk' | 'long'; storage: EnginePrivateStorage; recipe: EngineRecipe;
   assertAdmission: (authority: EngineOrderAuthority) => Promise<void>; signal?: AbortSignal; now?: () => number;
+  /** A chunk invocation with a longer host limit (the hosted QA queue). The long executor keeps its own budget. */
+  invocationBudgetMs?: number;
 }) {
-  const now = options.now ?? Date.now, start = now(), maximumMs = options.executor === 'long' ? ENGINE_LONG_BUDGET_MS : ENGINE_CHUNK_BUDGET_MS;
+  if (options.invocationBudgetMs !== undefined && (options.executor !== 'chunk' || !Number.isInteger(options.invocationBudgetMs) ||
+      options.invocationBudgetMs < ENGINE_CHUNK_BUDGET_MS || options.invocationBudgetMs >= ENGINE_LONG_BUDGET_MS)) engineSiteFail('engine_worker_budget_invalid');
+  const now = options.now ?? Date.now, start = now();
+  const maximumMs = options.executor === 'long' ? ENGINE_LONG_BUDGET_MS : options.invocationBudgetMs ?? ENGINE_CHUNK_BUDGET_MS;
+  // A step longer than this chunk invocation waits for the long executor; the long executor keeps the ordinary chunk boundary.
+  const chunkMs = options.executor === 'long' ? ENGINE_CHUNK_BUDGET_MS : maximumMs;
   const workerId = randomUUID(), expiry = new Date(start + maximumMs + 120_000);
   const initial = await db.generationJob.findUnique({ where: { orderId } });
   if (!initial) engineSiteFail('engine_worker_job_missing');
@@ -81,7 +95,7 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
   if (authority.orderId !== orderId) engineSiteFail('engine_worker_authority_mismatch');
   // This opt-in clock is implemented by the local journal only. Refuse before claiming a SQL lease.
   if (authority.responsesQueuePolicy) engineSiteFail('engine_worker_queue_policy_local_only');
-  if (options.executor === 'chunk' && checkpoint.waiting && checkpoint.waiting.requiredMs > ENGINE_CHUNK_BUDGET_MS)
+  if (options.executor === 'chunk' && checkpoint.waiting && checkpoint.waiting.requiredMs > chunkMs)
     return { kind: 'long_step_required' as const, step: checkpoint.waiting.step };
   // Order first, then job: review/publication and terminal actions share this same fence.
   const claimed = await db.$transaction(async tx => {
@@ -186,7 +200,11 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       const remaining = maximumMs - (now() - start);
       if (!prior && (freshCalls > 0 || remaining < plan.requiredMs + MARGIN_MS)) {
         if (plan.requiredMs + MARGIN_MS > maximumMs && options.executor === 'long') engineSiteFail('engine_worker_step_exceeds_long_executor');
-        checkpoint.waiting = plan.requiredMs + MARGIN_MS > ENGINE_CHUNK_BUDGET_MS ? { step, requiredMs: plan.requiredMs + MARGIN_MS } : null;
+        // No provider request yet in this invocation, and the step fits an empty one: only this invocation's replay of the order's
+        // settled calls used the budget. Every later invocation replays the same calls first, so deferring would repeat forever with no
+        // call, no error and no progress. It takes the bounded infrastructure retries (they absorb a slow replay), then the operator.
+        if (freshCalls === 0 && plan.requiredMs + MARGIN_MS <= maximumMs) engineSiteFail('engine_worker_replay_exceeds_budget');
+        checkpoint.waiting = plan.requiredMs + MARGIN_MS > chunkMs ? { step, requiredMs: plan.requiredMs + MARGIN_MS } : null;
         await persist(); pause = checkpoint.waiting ? 'long' : 'chunk'; throw yielded;
       }
       if (!prior) {

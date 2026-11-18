@@ -30,7 +30,7 @@
       "maxDuration": 300
     },
     "app/api/queues/engine-qa-book/route.ts": {
-      "maxDuration": 300,
+      "maxDuration": 800,
       "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "engine-qa-book-v1" }]
     }
   },

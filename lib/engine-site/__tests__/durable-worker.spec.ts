@@ -3,7 +3,7 @@ import { canonicalHash } from '@/lib/canonical-json';
 import { engineTestDb } from './engine-test-db';
 import { startEnginePersonalJob, loadEngineOrderSnapshot } from '../personal-jobs';
 import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, type EngineSpendPolicy } from '../platform-policy';
-import { parseEngineCheckpoint, runEngineDurableInvocation, ENGINE_CHUNK_BUDGET_MS, ENGINE_LONG_BUDGET_MS, type PreparedEngineCall } from '../durable-worker';
+import { parseEngineCheckpoint, runEngineDurableInvocation, ENGINE_CHUNK_BUDGET_MS, ENGINE_LONG_BUDGET_MS, ENGINE_QA_QUEUE_BUDGET_MS, type PreparedEngineCall } from '../durable-worker';
 import { inspectEngineOrderMeter } from '../order-meter';
 import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
@@ -411,5 +411,77 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
     expect(configuredEngineSpendPolicy(env)).toEqual(policy);
     const s = await setup(); expect(() => assertEnginePolicyCurrent(s.checkpoint.authority, env)).not.toThrow();
     expect(() => assertEnginePolicyCurrent(s.checkpoint.authority, { ...env, ENGINE_SITE_SOURCE_REVISION: 'b'.repeat(40) })).toThrow('revision_mismatch');
+  });
+});
+
+describe('the invocation budget left after replaying the settled calls', () => {
+  const IMAGE_MS = 180_000; // An image reserve: 180 s + the 45 s persist margin, inside a 270 s chunk.
+  const REPLAY_MS = 60_000; // What replaying the order's settled calls costs before the first new call.
+  const state = async (s: Awaited<ReturnType<typeof setup>>) =>
+    parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
+
+  it('a first call the replay leaves no room for takes the bounded infrastructure retries, then the operator, instead of deferring forever', async () => {
+    const s = await setup(); let time = Date.now();
+    expect(REPLAY_MS + IMAGE_MS + 45_000).toBeGreaterThan(ENGINE_CHUNK_BUDGET_MS);
+    expect(IMAGE_MS + 45_000).toBeLessThanOrEqual(ENGINE_CHUNK_BUDGET_MS);
+    const run = () => s.invoke(async r => { time += REPLAY_MS; await r.call(s.plan('page_0_0', IMAGE_MS)); }, { now: () => time });
+    for (const failures of [1, 2]) {
+      expect(await run()).toMatchObject({ kind: 'held', code: 'engine_worker_replay_exceeds_budget', terminalWritten: false, operatorParked: false });
+      const saved = await state(s);
+      expect(saved).toMatchObject({ phase: 'story', waiting: null, recovery: { failures } });
+      expect(saved.calls).toEqual({});
+      expect(await s.db.order.findUnique({ where: { id: 'synthetic_order' } })).toMatchObject({ deliveryHoldReason: null, manualReviewRequired: false });
+      time = saved.recovery!.nextAt;
+    }
+    expect(await run()).toMatchObject({ kind: 'held', code: 'engine_worker_replay_exceeds_budget', terminalWritten: false, operatorParked: true });
+    expect(await state(s)).toMatchObject({ phase: 'operator', recovery: { failures: 3 } });
+    expect(await s.db.order.findUnique({ where: { id: 'synthetic_order' } })).toMatchObject({ status: 'needs_human_qa', manualReviewRequired: true,
+      deliveryHoldReason: 'engine_site_hold:infrastructure', lastError: 'engine_worker_replay_exceeds_budget' });
+    expect(await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } })).toMatchObject({ currentStage: 'engine_site_operator', lockedBy: null });
+    expect(await run()).toMatchObject({ kind: 'busy' });
+    expect(s.execute).not.toHaveBeenCalled();
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 0, pendingCalls: 0, blocked: false });
+  });
+
+  it('progress clears the retry count, and a call deferred after this invocation already made one still waits for the next invocation', async () => {
+    const s = await setup(); let time = Date.now(), slow = true;
+    const recipe = async (r: EngineRuntime) => { if (slow) time += REPLAY_MS; await r.call(s.plan('page_0_0', IMAGE_MS)); await r.call(s.plan('page_1_0', IMAGE_MS)); await r.advance('materialize'); };
+    expect(await s.invoke(recipe, { now: () => time })).toMatchObject({ kind: 'held', code: 'engine_worker_replay_exceeds_budget' });
+    time = (await state(s)).recovery!.nextAt; slow = false;
+    expect(await s.invoke(recipe, { now: () => time })).toMatchObject({ kind: 'progress', phase: 'story' });
+    expect(await state(s)).not.toHaveProperty('recovery');
+    expect(s.execute).toHaveBeenCalledTimes(1);
+    expect(await s.invoke(recipe, { now: () => time })).toMatchObject({ kind: 'progress', phase: 'materialize' });
+    expect(s.execute).toHaveBeenCalledTimes(2);
+  });
+
+  it('the hosted QA queue budget runs the same first call behind the same replay, under a lease that covers its invocation', async () => {
+    const s = await setup(); let time = Date.now(); const starts: number[] = [], leases: (number | undefined)[] = [];
+    const recipe = async (r: EngineRuntime) => {
+      starts.push(time);
+      leases.push((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.leaseExpiresAt?.getTime());
+      time += REPLAY_MS;
+      await r.call(s.plan('page_0_0', IMAGE_MS)); await r.call(s.plan('page_1_0', IMAGE_MS)); await r.advance('materialize');
+    };
+    const run = () => s.invoke(recipe, { now: () => time, invocationBudgetMs: ENGINE_QA_QUEUE_BUDGET_MS });
+    expect(await run()).toMatchObject({ kind: 'progress', phase: 'story' });
+    expect(s.execute).toHaveBeenCalledTimes(1);
+    expect(await run()).toMatchObject({ kind: 'progress', phase: 'materialize' });
+    expect(s.execute).toHaveBeenCalledTimes(2);
+    expect(leases).toEqual(starts.map(start => start + ENGINE_QA_QUEUE_BUDGET_MS + 120_000));
+    expect(await state(s)).not.toHaveProperty('recovery');
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 2, pendingCalls: 0, blocked: false });
+  });
+
+  it('the long executor gets the same guard, and only a chunk invocation may take a longer budget', async () => {
+    const s = await setup(); let time = Date.now();
+    expect(await s.invoke(async r => { time += ENGINE_LONG_BUDGET_MS - 60_000; await r.call(s.plan()); }, { executor: 'long', now: () => time }))
+      .toMatchObject({ kind: 'held', code: 'engine_worker_replay_exceeds_budget' });
+    time = (await state(s)).recovery!.nextAt;
+    for (const extra of [{ executor: 'long' as const, invocationBudgetMs: ENGINE_QA_QUEUE_BUDGET_MS }, { invocationBudgetMs: ENGINE_CHUNK_BUDGET_MS - 1 },
+      { invocationBudgetMs: ENGINE_LONG_BUDGET_MS }, { invocationBudgetMs: 700_000.5 }])
+      await expect(s.invoke(async r => { await r.call(s.plan()); }, { ...extra, now: () => time })).rejects.toThrow('engine_worker_budget_invalid');
+    expect(await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } })).toMatchObject({ lockedBy: null });
+    expect(s.execute).not.toHaveBeenCalled();
   });
 });
