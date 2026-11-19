@@ -20,7 +20,8 @@ import { createEngineStoryApiSource,simpleAnthropicDispatch } from './story-api-
 import { prepareEngineAnthropic,prepareEngineResponse,type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime,EngineProviderResult } from './durable-worker';
 import type { EngineOrderAuthority } from './contract';
-import { engineSiteFail, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID } from './contract';
+import { engineSiteFail, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED } from './contract';
+import { engineRefusalOutsideCalls } from './failure-policy';
 import {compactSchemaDefinitions} from '@/scripts/personal-opus-storyboard-transport';
 import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD} from './local-trial-recovery-policy';
 import type {SimpleStoryboardDiagnosticCall} from '@/lib/personal-wizard/simple-storyboard-diagnostic';
@@ -45,11 +46,14 @@ export type EngineStoryReadingOutcome={stage:'final_review'|'comparison'}&(
  {status:'refused';refusal:string;raw:unknown});
 /** Same four story operations and exact wire construction as the native recipe; no default transport. */
 export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:StorySnapshot,ports:EngineProviderPorts){
+ // The story writer's and source compiler's refusal of a saved answer, outside any call, is named (failure-policy), never a transient retry.
+ return engineRefusalOutsideCalls(runtime,ENGINE_STORY_PREPARATION_REFUSED,async runtime=>{
  const {source,outcomes}=await readEngineStorySource(runtime,snapshot,ports);
  // A settled answer the strict compiler refuses is the same decision on every replay: a quality hold, never an infrastructure retry.
  const readings=outcomes.map(outcome=>outcome.status==='admitted'?outcome.reading:engineSiteFail(ENGINE_STORY_READING_INVALID));
  if(readings.some(reading=>reading.findings.some(simpleStoryFindingIsMaterial)))engineSiteFail(ENGINE_STORY_READING_HELD);
  return {source,readings};
+ });
 }
 /**
  * The story operations and both readings, each with the strict compiler's own decision. The first refused reading ends the sequence,
@@ -95,6 +99,8 @@ export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:Sto
   engineSiteFail('engine_bound_repair_authority');
  if(prefix==='initial_repair_3'&&(!runtime.checkpoint.authority.storyboardAttemptExtension||!repair?.extension||canonicalHash(repair.extension)!==canonicalHash(runtime.checkpoint.authority.storyboardAttemptExtension)))engineSiteFail('engine_initial_extension_authority');
  if(prefix==='initial_repair_4'&&(!runtime.checkpoint.authority.storyboardConcurrencyPolicy||runtime.checkpoint.authority.storyboardAttemptExtension?.maxAttempts!==5||!repair?.extension||canonicalHash(repair.extension)!==canonicalHash(runtime.checkpoint.authority.storyboardAttemptExtension)))engineSiteFail('engine_initial_concurrency_authority');
+ // A compile, source or preflight refusal of the saved planner answer (outside any call) is named once, with its exact cause.
+ return engineRefusalOutsideCalls(runtime,ENGINE_STORYBOARD_PREPARATION_REFUSED,async runtime=>{
  let draft:unknown=null;
  const diagnostic=await runSimpleStoryboardDiagnostic({request:snapshot.request,writerResult:source,options:snapshot.options,signal:runtime.signal,
   ...enginePreparationContracts(runtime.checkpoint.authority),existingChildAppearance,...(repair?{repair}:{}),reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
@@ -113,6 +119,7 @@ export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:Sto
    if(call.stage==='storyboard')draft=answer.output;return answer.output;
   }});
  return {diagnostic,draft};
+ });
 }
 const admitted=new WeakSet<object>(),supportedAdmissions=new WeakSet<object>();
 type InitialPreparation=Awaited<ReturnType<typeof admitEngineInitialPreparation>>;

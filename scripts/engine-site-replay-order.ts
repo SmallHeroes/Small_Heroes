@@ -7,7 +7,7 @@
  *   orderFile, policyFile, manifestFile, objectsDir, outDir }
  * - orderFile: the Order row with its WizardSession ({ ..., wizardSession: { sessionId, data } }), exported read-only.
  * - policyFile: the deployment's spend policy JSON. manifestFile: [{ step, asset_id, wire_sha, receipt_sha, bytes_sha, bytes }].
- * - objectsDir: each receipt's bytes as downloaded from the private bucket, named by its asset id (or its bytes sha256).
+ * - objectsDir: each receipt's bytes as downloaded from the private bucket, named by its asset id or its bytes sha256 (optionally + .json).
  * Writes outDir/REPLAY-RESULT.json (safe fields) and outDir/REPLAY-ERROR.txt (the full local error chain with stacks).
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -40,7 +40,9 @@ async function main() {
   const manifest = JSON.parse(readFileSync(at(input.manifestFile), 'utf8')) as ManifestRow[];
   const receipts: ReplayReceipt[] = manifest.map(row => ({ step: row.step, assetId: row.asset_id, wireSha256: row.wire_sha,
     receiptSha256: row.receipt_sha, bytesSha256: row.bytes_sha, bytes: Number(row.bytes) }));
-  const objectFile = (receipt: ReplayReceipt) => [receipt.assetId, receipt.bytesSha256].map(name => path.join(at(input.objectsDir), name)).find(existsSync);
+  // A dashboard download may add a .json suffix; the bytes are still checked against the manifest.
+  const objectFile = (receipt: ReplayReceipt) => [receipt.assetId, receipt.bytesSha256].flatMap(name => [name, `${name}.json`])
+    .map(name => path.join(at(input.objectsDir), name)).find(existsSync);
   const outcome = await replayEngineOrderReceipts({
     orderId: input.orderId, qa: input.qa, expected: input.expected, receipts,
     order: JSON.parse(readFileSync(at(input.orderFile), 'utf8')),

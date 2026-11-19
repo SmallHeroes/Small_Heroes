@@ -12,7 +12,8 @@ import type { EngineRuntime } from './durable-worker';
 import type { EngineProviderPorts } from './provider-plans';
 import { prepareEngineResponse } from './provider-plans';
 import { prepareEngineStoryboard, type StorySnapshot } from './story-preparation';
-import { engineSiteFail } from './contract';
+import { engineSiteFail, ENGINE_STORYBOARD_PREPARATION_REFUSED } from './contract';
+import { engineRefusalOutsideCalls } from './failure-policy';
 import { isCurrentCustomerEngine, usesTypedCustomerCorrections } from './current-engine-policy';
 import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAIR_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP } from './storyboard-binding-policy';
 import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
@@ -69,6 +70,8 @@ export async function prepareEngineBoundStoryboard(runtime:EngineRuntime,snapsho
  const check=()=>{assertParent(parent,runtime,source);return engineBindingOrigin(parent,existing);};const origin=check(),authority=runtime.checkpoint.authority;
  if(authority.storyboardBindingPolicy!==ENGINE_STORYBOARD_BINDING||authority.responseSchemaPolicy!==ENGINE_RESPONSE_SCHEMA_POLICY||
   !authority.budget.steps.some(s=>s.id===ENGINE_BOUND_REVIEW_STEP))engineSiteFail('engine_binding_policy_required');
+ // A compile or preflight refusal of the bound draft (outside any call) is named once, with its exact cause.
+ return engineRefusalOutsideCalls(runtime,ENGINE_STORYBOARD_PREPARATION_REFUSED,async runtime=>{
  // Compile and compare BEFORE buying a review. The raw accepted draft is never changed or "fixed".
  const bound=compilePersonalStoryboard(input(snapshot,source,undefined,existing,authority),parent.draft,flags);assertEngineBoundWorld(parent,bound);
  const diagnostic=await reviewSimpleStoryboardDraft({request:snapshot.request,writerResult:source,options:snapshot.options,signal:runtime.signal,
@@ -81,6 +84,7 @@ export async function prepareEngineBoundStoryboard(runtime:EngineRuntime,snapsho
  check();assertEngineBoundWorld(parent,diagnostic.storyboard);
  if(diagnostic.draftOrigin?.canonicalSha256!==parent.draftSha256||canonicalHash(parent.draft)!==parent.draftSha256)engineSiteFail('engine_binding_draft_changed');
  return {diagnostic,draft:parent.draft,bindingParent:origin};
+ });
 }
 
 /** Whether this authority owns the bound repair (the current customer engine with both slots); every other authority keeps the old stop. */

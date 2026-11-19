@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { SimpleStoryboardDiagnosticError } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { SimpleStoryError } from '@/lib/personal-wizard/simple-story-engine';
 import { EngineSiteError, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED, engineQualityHoldDomain } from '../contract';
-import { engineDeterministicFailure, engineErrorCode, engineOwnershipLost } from '../failure-policy';
+import { engineDeterministicFailure, engineErrorCode, engineOwnershipLost, engineRefusalOutsideCalls } from '../failure-policy';
+import type { EngineRuntime } from '../durable-worker';
 import { engineFailureDiagnosis, engineFailureDiagnosisSchema } from '../failure-diagnosis';
 
 const INFRA = 'engine_infrastructure_unavailable';
@@ -58,6 +59,44 @@ describe('the stop code keeps the engine reason a wrapper carries', () => {
     expect(engineDeterministicFailure(wrapped('review', new EngineSiteError('engine_saved_response_invalid')))).toBe(false);
     expect(engineErrorCode(wrapped('review', new EngineSiteError('engine_saved_response_invalid')))).toBe('engine_saved_response_invalid');
     expect(engineDeterministicFailure(new SimpleStoryboardDiagnosticError('input_limit'))).toBe(false);
+  });
+});
+
+describe('a preparation stage names a refusal raised outside any call, whatever module raised it', () => {
+  const runtime = (call: EngineRuntime['call']) => ({ checkpoint: {} as EngineRuntime['checkpoint'], signal: new AbortController().signal, check() {}, call,
+    load: async () => null, result: async () => { throw Error('unused'); }, save: async () => {}, advance: async () => {} }) as EngineRuntime;
+  const answer = { output: {}, raw: {}, estimatedMicroUsd: 1 };
+  const plan = {} as Parameters<EngineRuntime['call']>[0];
+  const caught = async (work: Promise<unknown>) => { try { await work; } catch (error) { return error; } throw Error('expected a rejection'); };
+
+  it('wraps a compiler refusal of any module after a settled call, keeping it as the cause', async () => {
+    for (const refusal of [Error('storyboard_claim_basis_requirement_shape'), Error('storyboard_source_concurrency_frame'), new TypeError('x.map is not a function')]) {
+      const error = await caught(engineRefusalOutsideCalls(runtime(async () => answer), ENGINE_STORYBOARD_PREPARATION_REFUSED,
+        async r => { await r.call(plan); throw refusal; })) as Error & { cause?: unknown };
+      expect(error).toBeInstanceOf(EngineSiteError);
+      expect(engineErrorCode(error)).toBe(ENGINE_STORYBOARD_PREPARATION_REFUSED);
+      expect(error.cause).toBe(refusal);
+      expect(engineDeterministicFailure(error)).toBe(false);
+    }
+    const story = await caught(engineRefusalOutsideCalls(runtime(async () => answer), ENGINE_STORY_PREPARATION_REFUSED, async () => { throw Error('simple_story_compile_invalid'); }));
+    expect(engineErrorCode(story)).toBe(ENGINE_STORY_PREPARATION_REFUSED);
+  });
+
+  it('passes through anything raised inside a call, an engine code raised outside one, and a refusal after a caught call failure', async () => {
+    const database = Object.assign(Error('Invalid prisma invocation'), { code: 'P1001' });
+    const pause = Object.assign(Error('engine_worker_yield'), { code: 'audition_cancelled' });
+    for (const inside of [database, pause, new EngineSiteError('engine_worker_lease_lost'), new TypeError('fetch failed')])
+      expect(await caught(engineRefusalOutsideCalls(runtime(async () => { throw inside; }), ENGINE_STORYBOARD_PREPARATION_REFUSED,
+        async r => { await r.call(plan); }))).toBe(inside);
+    // A driver wrapper around a failed call is still inside the call's failure.
+    expect(await caught(engineRefusalOutsideCalls(runtime(async () => { throw database; }), ENGINE_STORYBOARD_PREPARATION_REFUSED,
+      async r => { try { await r.call(plan); } catch (error) { throw wrapped('review', error); } }))).toMatchObject({ code: 'review_callback_failed', cause: database });
+    const held = new EngineSiteError('engine_storyboard_held');
+    expect(await caught(engineRefusalOutsideCalls(runtime(async () => answer), ENGINE_STORYBOARD_PREPARATION_REFUSED, async r => { await r.call(plan); throw held; }))).toBe(held);
+    const late = Error('storyboard_claim_basis_staging_ref');
+    expect(await caught(engineRefusalOutsideCalls(runtime(async () => { throw database; }), ENGINE_STORYBOARD_PREPARATION_REFUSED,
+      async r => { await r.call(plan).catch(() => undefined); throw late; }))).toBe(late);
+    expect(await engineRefusalOutsideCalls(runtime(async () => answer), ENGINE_STORYBOARD_PREPARATION_REFUSED, async r => r.call(plan))).toBe(answer);
   });
 });
 

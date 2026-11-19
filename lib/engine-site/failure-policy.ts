@@ -4,8 +4,11 @@ import { lockEngineOrder } from './order-meter';
 import { lockOrderForExceptionCase,openExceptionCase } from '@/lib/generation-chunked/exception-case';
 import { recordEngineOperatorNotice } from './operator-notices';
 import { HOSTED_LOCATIONS_HELD } from './hosted-locations-policy';
-import { ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED } from './contract';
+import { ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED, EngineSiteError } from './contract';
 import type { EngineFailureDiagnosis } from './failure-diagnosis';
+import type { EngineRuntime } from './durable-worker';
+
+const ENGINE_INFRA_CODE = 'engine_infrastructure_unavailable';
 
 export const ENGINE_INFRA_SCOPE = 'engine_site_infrastructure';
 /** Caller already owns the Order fence. This is a manual case, never an automatic refund/redrive. */
@@ -57,7 +60,25 @@ export function engineErrorCode(error: unknown) {
     // The story writer's own refusal of a saved author or editor answer (SimpleStoryError: simple_story_<check>).
     if (current instanceof Error && /^simple_story_[a-z0-9_]+$/.test(current.message)) return ENGINE_STORY_PREPARATION_REFUSED;
   }
-  return 'engine_infrastructure_unavailable';
+  return ENGINE_INFRA_CODE;
+}
+/**
+ * Runs a story or storyboard preparation stage whose code reads no provider, store or database outside runtime.call. An exception raised
+ * outside a call, without an engine code of its own, is a refusal of the saved or supplied input (a compile, source or preflight rule of
+ * any of the compiler's modules), the same on every replay: it becomes `code`, with the original error as its cause. An exception from
+ * inside a call (a pause, a lease, a transport, storage or database fault) is rethrown unchanged.
+ */
+export async function engineRefusalOutsideCalls<T>(runtime: EngineRuntime, code: typeof ENGINE_STORYBOARD_PREPARATION_REFUSED | typeof ENGINE_STORY_PREPARATION_REFUSED,
+  work: (runtime: EngineRuntime) => Promise<T>): Promise<T> {
+  let inCall = false;
+  const tracked: EngineRuntime = { ...runtime, async call(plan) { inCall = true; const result = await runtime.call(plan); inCall = false; return result; } };
+  try { return await work(tracked); }
+  catch (error) {
+    const named = engineErrorCode(error);
+    // An engine error of its own (including an already named refusal of a nested stage) keeps its code.
+    if (inCall || error instanceof EngineSiteError || ![ENGINE_INFRA_CODE, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED].includes(named)) throw error;
+    throw Object.assign(new EngineSiteError(code), { cause: error });
+  }
 }
 export function engineOwnershipLost(error: unknown) {
   return ['engine_worker_order_ineligible', 'engine_worker_lease_lost', 'engine_worker_checkpoint_changed',
