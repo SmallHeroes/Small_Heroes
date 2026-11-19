@@ -46,7 +46,7 @@ export async function readEngineInfrastructureReview(db:PrismaClient,orderId:str
   if(s.order.deliveryHoldReason!=='engine_site_hold:infrastructure')return null;
   const resume=await resumeAllowed(db,s);
   return {kind:'infrastructure' as const,orderId,holdSha256:s.holdSha256,canResume:resume.allowed,resumeBlockedReason:resume.reason,
-    holdReason:s.order.deliveryHoldReason,code:s.order.lastError,caseId:s.exception?.id??null,
+    holdReason:s.order.deliveryHoldReason,code:s.order.lastError,diagnosis:s.checkpoint?.failure??null,caseId:s.exception?.id??null,
     actions:await db.atomicOperationReceipt.findMany({where:{orderId,kind:'engine_site_infrastructure_action_v1'},select:{result:true}})};
 }
 /** Server actor, exact hold+checkpoint+receipt binding, Order lock and existing atomic replay fence. No meter mutation. */

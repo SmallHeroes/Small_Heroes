@@ -79,9 +79,11 @@ function claimBasisSelfCheckReviewAddendum() {
   return [...lines.slice(0, at), CLAIM_BASIS_SELF_CHECK_REVIEW_RULE, ...lines.slice(at + 1)].join('\n');
 }
 export class SimpleStoryboardDiagnosticError extends Error {
-  constructor(readonly code: string) { super(`simple_storyboard_diagnostic_${code}`); }
+  /** `cause` keeps the original error of a failed callback; the code and message are unchanged. */
+  readonly cause?: unknown;
+  constructor(readonly code: string, cause?: unknown) { super(`simple_storyboard_diagnostic_${code}`); if (cause !== undefined) this.cause = cause; }
 }
-const fail = (code: string): never => { throw new SimpleStoryboardDiagnosticError(code); };
+const fail = (code: string, cause?: unknown): never => { throw new SimpleStoryboardDiagnosticError(code, cause); };
 
 /**
  * Injected diagnostic only. No default transport, key, network, reservation, retry or image authority.
@@ -192,7 +194,7 @@ async function runStoryboardDiagnostic(args: SimpleStoryboardDiagnosticArgs, sup
     calls.push({ ...record, context: { ...record.context }, ...measure(call.instructions, call.input, call.stage) });
     let output: unknown;
     try { output = await args.generate(call, args.signal); }
-    catch { return fail(args.signal.aborted ? 'cancelled' : `${call.stage}_callback_failed`); }
+    catch (error) { return fail(args.signal.aborted ? 'cancelled' : `${call.stage}_callback_failed`, error); }
     assertCurrent();
     return output;
   };

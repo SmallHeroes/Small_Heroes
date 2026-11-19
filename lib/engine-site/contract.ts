@@ -21,11 +21,19 @@ export const ENGINE_STORY_READING_HELD = 'engine_story_reading_held' as const;
 /** A saved story reading answer cannot be admitted (binding, schema or evidence after its one citation correction). */
 export const ENGINE_STORY_READING_INVALID = 'engine_story_reading_invalid' as const;
 /**
+ * The shared storyboard driver or compiler refused the order's saved planner answer or the engine's planned review input before any
+ * review call (failure-policy recognizes it; the stop diagnosis keeps the exact refusal). Replaying the receipts reaches it again.
+ */
+export const ENGINE_STORYBOARD_PREPARATION_REFUSED = 'engine_storyboard_preparation_refused' as const;
+/** The story writer refused the order's saved author or editor answer (its schema, hard checks or compile); a replay refuses again. */
+export const ENGINE_STORY_PREPARATION_REFUSED = 'engine_story_preparation_refused' as const;
+/**
  * Quality decisions made from saved provider results. They go to the operator on their first occurrence, never through the
  * infrastructure retry counter, and an operator resume cannot replay them. The value is the operator case domain.
  */
 const ENGINE_QUALITY_HOLDS: Readonly<Record<string, 'storyboard' | 'story'>> = Object.freeze({
   [ENGINE_STORYBOARD_HELD]: 'storyboard', [ENGINE_STORY_READING_HELD]: 'story', [ENGINE_STORY_READING_INVALID]: 'story',
+  [ENGINE_STORYBOARD_PREPARATION_REFUSED]: 'storyboard', [ENGINE_STORY_PREPARATION_REFUSED]: 'story',
 });
 export function engineQualityHoldDomain(code: string | null | undefined) {
   return code && Object.prototype.hasOwnProperty.call(ENGINE_QUALITY_HOLDS, code) ? ENGINE_QUALITY_HOLDS[code] : undefined;

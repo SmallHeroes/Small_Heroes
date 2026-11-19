@@ -16,7 +16,8 @@ import { handleEngineQaQueueWake } from '../qa-queue';
 import { runProductionPersonalWorker } from '../production-worker';
 import { inspectEngineOrderMeter } from '../order-meter';
 import type { EngineRecipe, PreparedEngineCall } from '../durable-worker';
-import { ENGINE_STORYBOARD_HELD, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, engineSiteFail } from '../contract';
+import { ENGINE_STORYBOARD_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, engineSiteFail } from '../contract';
+import { SimpleStoryboardDiagnosticError } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 
 const route = vi.hoisted(() => ({
   db: null as PrismaClient | null,
@@ -430,6 +431,29 @@ describe('deployment-bound hosted QA queue', () => {
     expect(route.send).toHaveBeenCalledTimes(3);
     expect(await db().order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'failed',
       deliveryHoldReason: 'engine_site_hold:failed', lastError: 'engine_reference_sheet_held' });
+  });
+
+  it('a refusal of the saved storyboard ends the chain on its first delivery with the exact refusal, not three identical replays', async () => {
+    const { parent } = await setup();
+    const pending = queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const { enqueueEngineQaOrder } = await import('../qa-queue');
+    const binding = engineQaQueueBinding(configuredEngineSpendPolicy())!;
+    const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue({ kind: 'completed',
+      result: { output: { synthetic: true }, raw: {}, estimatedMicroUsd: 20 } });
+    route.recipe = async runtime => { await runtime.call(fakeProviderCall(execute)); throw new SimpleStoryboardDiagnosticError('input_limit'); };
+    // The payment route's own two steps, without its per-process HTTP rate limit (this file already spends it).
+    await confirmEngineQaFakePayment(db(), orderId, parent.id, binding);
+    await enqueueEngineQaOrder(orderId, binding);
+    for (const payload of pending.values()) await handleEngineQaQueueWake(db(), payload);
+    expect(route.send).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenCalledTimes(1);
+    const cp = parseEngineCheckpoint((await db().generationJob.findUnique({ where: { orderId } }))?.pipelineCache);
+    expect(cp).toMatchObject({ phase: 'operator', failure: { chain: [{ name: 'Error', code: 'input_limit', message: 'simple_storyboard_diagnostic_input_limit' }] } });
+    expect(cp.recovery).toBeUndefined();
+    expect(await db().order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'needs_human_qa',
+      deliveryHoldReason: 'engine_site_hold:infrastructure', lastError: ENGINE_STORYBOARD_PREPARATION_REFUSED });
+    expect(route.fail).not.toHaveBeenCalled();
   });
 
   it('runs the first new call behind a 100 s replay in the queue invocation budget, which a 270 s chunk deferred on every delivery', async () => {

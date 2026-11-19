@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import type { QaStoryboardIssue, QaStoryboardReview } from '@/lib/engine-site/qa-storyboard-reviews';
 import type { QaStoryReading } from '@/lib/engine-site/qa-story-readings';
 const STORYBOARD_HOLD_CODE = 'engine_storyboard_held';
+const STORYBOARD_PREPARATION_REFUSED = 'engine_storyboard_preparation_refused';
 const STORY_HOLD_CODES = ['engine_story_reading_held', 'engine_story_reading_invalid'];
 const readingLabels: Record<QaStoryReading['step'], string> = { story_final_review: 'ביקורת הסיפור הסופי', story_comparison: 'השוואה בין הטיוטה לעריכה' };
 const severityLabels: Record<string, string> = { blocking: 'חוסם', meaningful: 'משמעותי', polish: 'ליטוש' };
@@ -22,7 +23,16 @@ export function PaymentNoticeList({cases,dismiss,disabled}:{cases:PaymentCase[];
 type BookReview = { kind?: 'book'; paymentCases?:PaymentCase[]; bookSha256: string; previousDecisionSha256: string | null; policySha256: string;
   policy: { mode: 'required' | 'off' }; readiness: string; holdReason: string | null; previewUrl: string; pdfUrl: string;
   history: { actorId: string; decidedAt: string; decision: string; bookSha256: string; reason: string }[] };
+type StopDiagnosis={chain:{name:string;code?:string;message?:string}[];at?:string};
+/** The saved stop diagnosis: technical evidence for the operator, never a decision. */
+function StopDiagnosisDetails({diagnosis}:{diagnosis?:StopDiagnosis|null}){
+  if(!diagnosis?.chain?.length)return <p>לא נשמר פירוט טכני לעצירה הזאת.</p>;
+  return <details><summary>פירוט טכני של העצירה</summary><ol dir="ltr">{diagnosis.chain.map((link,n)=><li key={n}>
+    <bdi>{link.name}{link.code?` · ${link.code}`:''}{link.message?` · ${link.message}`:''}</bdi></li>)}</ol>
+    {diagnosis.at&&<p dir="ltr"><small><bdi>{diagnosis.at}</bdi></small></p>}</details>;
+}
 type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];holdSha256:string;canResume:boolean;resumeBlockedReason?:string|null;holdReason:string;code:string;caseId:string|null;
+  diagnosis?:StopDiagnosis|null;
   storyboardReviews?: QaStoryboardReview[]; storyReadings?: QaStoryReading[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
 type Review=BookReview|InfrastructureReview|PaymentProofReview;
@@ -116,10 +126,13 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     <h2>פעולות מתועדות</h2><ol>{data.actions.map((r,n)=><li key={n}>{r.result.value.action} · {r.result.value.decidedAt} · {r.result.value.reason}</li>)}</ol>
   </main>;
   if(data?.kind==='infrastructure')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
-    <h1>הזמנה שממתינה לטיפול בתקלת תשתית</h1>{notices}<p role="status">{message}</p><p>הספר נשמר ללא מסירה. סיבת העצירה: {data.code}</p>
+    <h1>{data.code===STORYBOARD_PREPARATION_REFUSED?'לוח האיורים נעצר לפני הביקורת':'הזמנה שממתינה לטיפול בתקלת תשתית'}</h1>{notices}<p role="status">{message}</p>
+    <p>הספר נשמר ללא מסירה. סיבת העצירה: <bdi>{data.code}</bdi></p>
     <p>{data.canResume?'אפשר להמשיך לאחר שהתשתית חזרה לפעול.':data.resumeBlockedReason==='engine_operator_absolute_deadline'?
       'עבר גבול 24 השעות מתחילת העבודה. אי אפשר לחדש את ההרצה; ניתן לבחור עצירה במסלול המתועד.':
+      data.resumeBlockedReason===data.code?'זו החלטה שנגזרת מהתוצאות השמורות: חזרה עליהן תחזיר את אותה עצירה, ולכן אין המשך במסלול הרגיל.':
       'המשך חסום: יש קריאה שלא הוסדרה, סמכות שאינה תואמת או פעולה שאינה בטוחה לחידוש.'}</p>
+    <StopDiagnosisDetails diagnosis={data.diagnosis}/>
     <label>סיבת הפעולה <textarea value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} rows={3}/></label>
     <p><button disabled={busy||!reason.trim()||!data.canResume} onClick={()=>void act('resume')}>המשך במסלול הרגיל</button>{' '}
       <button disabled={busy||!reason.trim()} onClick={()=>void act('fail')}>עצירה והעברה להחזר</button></p>

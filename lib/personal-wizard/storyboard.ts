@@ -963,8 +963,9 @@ export async function authorPersonalStoryboard(source: Source, author: (call: {
   let raw: unknown;
   try {
     raw = await author({ instructions: storyboardInstructions(source), input: structuredClone(source.planningInput), schema: storyboardDraftSchema(source), signal });
-  } catch {
-    return fail(signal.aborted ? 'cancelled' : 'author_failed');
+  } catch (error) {
+    // Same code and message; the original error stays the cause.
+    throw Object.assign(Error(`personal_storyboard_${signal.aborted ? 'cancelled' : 'author_failed'}`), { cause: error });
   }
   if (signal.aborted) fail('cancelled');
   // Recheck after async authoring: a parent edit cannot resurrect an old request/result.

@@ -4,33 +4,71 @@ import { lockEngineOrder } from './order-meter';
 import { lockOrderForExceptionCase,openExceptionCase } from '@/lib/generation-chunked/exception-case';
 import { recordEngineOperatorNotice } from './operator-notices';
 import { HOSTED_LOCATIONS_HELD } from './hosted-locations-policy';
+import { ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED } from './contract';
+import type { EngineFailureDiagnosis } from './failure-diagnosis';
 
 export const ENGINE_INFRA_SCOPE = 'engine_site_infrastructure';
 /** Caller already owns the Order fence. This is a manual case, never an automatic refund/redrive. */
-export async function openEngineInfrastructureCase(tx: Prisma.TransactionClient, orderId:string, domain:string, code:string) {
+export async function openEngineInfrastructureCase(tx: Prisma.TransactionClient, orderId:string, domain:string, code:string,
+  diagnosis?: EngineFailureDiagnosis) {
   const lock=await lockOrderForExceptionCase(tx,orderId);if(!lock)throw Error('engine_order_missing');
   const row=await openExceptionCase(tx,{orderId,scope:ENGINE_INFRA_SCOPE,kind:'infra_transient',reason:code,
     initialStatus:'open',nextActionAt:null,metadata:{domain,operatorRequired:true},fenceExisting:true},lock);
   if(row.actionAttemptedAt||!['open','retry_scheduled'].includes(row.status))throw Error('engine_operator_case_conflict');
   await tx.exceptionCase.update({where:{id:row.id},data:{status:'open',nextActionAt:null,leaseExpiresAt:null,
     resolution:{operatorRequired:true,outcome:'infrastructure_hold',domain,code}}});
-  await recordEngineOperatorNotice(tx,{caseId:row.id,orderId,scope:ENGINE_INFRA_SCOPE,domain,code});
+  await recordEngineOperatorNotice(tx,{caseId:row.id,orderId,scope:ENGINE_INFRA_SCOPE,domain,code},diagnosis);
 }
 
 export const ENGINE_INFRA_MAX_FAILURES = 3;
 export const ENGINE_INFRA_BACKOFF_MS = [30_000, 120_000, 600_000] as const;
-export function engineErrorCode(error: unknown) {
+const ENGINE_CODE = /^engine_[a-z_]+$/;
+const MAX_CAUSES = 6;
+/** One error's own engine code: its string code property when it has one, otherwise its message. */
+function ownEngineCode(error: unknown) {
   const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
   const value = typeof code === 'string' ? code : error instanceof Error ? error.message : '';
-  return /^engine_[a-z_]+$/.test(value) ? value : 'engine_infrastructure_unavailable';
+  return ENGINE_CODE.test(value) ? value : undefined;
+}
+/**
+ * The shared storyboard driver's and compiler's own refusals: of a saved planner answer (compile and source checks) or of the
+ * engine's planned review input (the driver's preflight). Each is a function of the order's saved receipts, so a replay reaches the
+ * same refusal. Excluded: cancellation, and a failed provider callback, whose cause decides (a transport or database fault stays one).
+ */
+function storyboardPreparationRefusal(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  const driver = /^simple_storyboard_diagnostic_([a-z0-9_]+)$/.exec(error.message)?.[1];
+  if (driver !== undefined) return driver !== 'cancelled' && !driver.endsWith('_callback_failed');
+  return /^personal_storyboard_[a-z0-9_]+$/.test(error.message) &&
+    !['personal_storyboard_cancelled', 'personal_storyboard_author_failed'].includes(error.message);
+}
+/**
+ * The stop code: the first engine code along the error's cause chain (a wrapper keeps the engine's own reason), then a storyboard
+ * preparation refusal, otherwise the infrastructure category. The original exception itself is kept by engineFailureDiagnosis.
+ */
+export function engineErrorCode(error: unknown) {
+  const seen = new Set<unknown>();
+  for (let current = error, depth = 0; current !== undefined && current !== null && depth < MAX_CAUSES && !seen.has(current);
+    current = current instanceof Error ? (current as { cause?: unknown }).cause : undefined, depth += 1) {
+    seen.add(current);
+    const code = ownEngineCode(current);
+    if (code) return code;
+    if (storyboardPreparationRefusal(current)) return ENGINE_STORYBOARD_PREPARATION_REFUSED;
+    // The story writer's own refusal of a saved author or editor answer (SimpleStoryError: simple_story_<check>).
+    if (current instanceof Error && /^simple_story_[a-z0-9_]+$/.test(current.message)) return ENGINE_STORY_PREPARATION_REFUSED;
+  }
+  return 'engine_infrastructure_unavailable';
 }
 export function engineOwnershipLost(error: unknown) {
   return ['engine_worker_order_ineligible', 'engine_worker_lease_lost', 'engine_worker_checkpoint_changed',
     'engine_worker_cancelled', 'engine_order_not_dispatchable'].includes(engineErrorCode(error));
 }
-/** An explicit allowlist: unknown exceptions and transport outcomes can never authorize a refund. */
+/**
+ * An explicit allowlist: unknown exceptions and transport outcomes can never authorize a refund. It reads only the outermost
+ * error's own code, never a cause: a wrapper cannot turn a wrapped engine code into a refund.
+ */
 export function engineDeterministicFailure(error: unknown) {
-  const code = engineErrorCode(error);
+  const code = ownEngineCode(error) ?? 'engine_infrastructure_unavailable';
   return /^(engine_readmission_|engine_saved_|engine_final_|engine_claim_corrupt$|engine_result_corrupt$)/.test(code) ||
     ['engine_private_bytes_changed', 'engine_reader_order_changed', 'engine_reader_manifest_binding',
       'engine_budget_exhausted', 'engine_native_review_reask_limit', 'engine_runtime_policy_changed',

@@ -9,7 +9,8 @@ import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
 import { syntheticEngineOrderInput, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
 import type { EngineRuntime } from '../durable-worker';
-import { ENGINE_STORYBOARD_HELD, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, engineSiteFail } from '../contract';
+import { ENGINE_STORYBOARD_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, EngineSiteError, engineSiteFail } from '../contract';
+import { SimpleStoryboardDiagnosticError } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { decideEngineInfrastructure, readEngineInfrastructureReview } from '../infrastructure-review';
 import { readQaStoryboardReviews } from '../qa-storyboard-reviews';
 import { readQaStoryReadings } from '../qa-story-readings';
@@ -411,6 +412,59 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
     expect(configuredEngineSpendPolicy(env)).toEqual(policy);
     const s = await setup(); expect(() => assertEnginePolicyCurrent(s.checkpoint.authority, env)).not.toThrow();
     expect(() => assertEnginePolicyCurrent(s.checkpoint.authority, { ...env, ENGINE_SITE_SOURCE_REVISION: 'b'.repeat(40) })).toThrow('revision_mismatch');
+  });
+});
+
+describe('a stop keeps its original exception beside its stop code', () => {
+  const INFRA = 'engine_infrastructure_unavailable';
+  const state = async (s: Awaited<ReturnType<typeof setup>>) =>
+    parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
+  const order = (s: Awaited<ReturnType<typeof setup>>) => s.db.order.findUnique({ where: { id: 'synthetic_order' } });
+
+  it('a refusal of the saved storyboard parks at the operator on its first occurrence, with the exact refusal and no resume', async () => {
+    const s = await setup();
+    const recipe = async (r: EngineRuntime) => { await r.call(s.plan()); throw Error('personal_storyboard_draft_page_count'); };
+    expect(await s.invoke(recipe)).toMatchObject({ kind: 'held', code: ENGINE_STORYBOARD_PREPARATION_REFUSED, terminalWritten: false, operatorParked: true });
+    const saved = await state(s);
+    expect(saved).toMatchObject({ phase: 'operator', failure: { version: 'engine-failure-diagnosis/v1',
+      chain: [{ name: 'Error', message: 'personal_storyboard_draft_page_count' }] } });
+    expect(saved.recovery).toBeUndefined();
+    expect(await order(s)).toMatchObject({ status: 'needs_human_qa', deliveryHoldReason: 'engine_site_hold:infrastructure',
+      lastError: ENGINE_STORYBOARD_PREPARATION_REFUSED });
+    expect(await readEngineInfrastructureReview(s.db, 'synthetic_order')).toMatchObject({ code: ENGINE_STORYBOARD_PREPARATION_REFUSED,
+      canResume: false, resumeBlockedReason: ENGINE_STORYBOARD_PREPARATION_REFUSED, diagnosis: saved.failure });
+    expect(await s.invoke(recipe)).toMatchObject({ kind: 'busy' });
+    expect(s.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('an unknown fault keeps its cause through the driver wrapper, takes the bounded retries, and progress clears the record', async () => {
+    const s = await setup(); let time = Date.now(), broken = true;
+    const recipe = async (r: EngineRuntime) => {
+      await r.call(s.plan());
+      if (broken) throw new SimpleStoryboardDiagnosticError('review_callback_failed', new TypeError("Cannot read properties of undefined (reading 'pages')"));
+      await r.advance('materialize');
+    };
+    expect(await s.invoke(recipe, { now: () => time })).toMatchObject({ kind: 'held', code: INFRA, operatorParked: false });
+    const held = await state(s);
+    expect(held).toMatchObject({ phase: 'story', recovery: { failures: 1 }, failure: { chain: [
+      { name: 'Error', code: 'review_callback_failed', message: 'simple_storyboard_diagnostic_review_callback_failed' },
+      { name: 'TypeError', message: "Cannot read properties of undefined (reading 'pages')" }] } });
+    expect(await order(s)).toMatchObject({ deliveryHoldReason: null, lastError: null });
+    time = held.recovery!.nextAt; broken = false;
+    expect(await s.invoke(recipe, { now: () => time })).toMatchObject({ kind: 'progress', phase: 'materialize' });
+    const recovered = await state(s);
+    expect(recovered.failure).toBeUndefined(); expect(recovered.recovery).toBeUndefined();
+    expect(s.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('a wrapped engine code is recorded as itself, and a wrapped saved-result refusal never becomes a refund', async () => {
+    const s = await setup();
+    const recipe = async (r: EngineRuntime) => { await r.call(s.plan());
+      throw new SimpleStoryboardDiagnosticError('review_callback_failed', new EngineSiteError('engine_saved_response_invalid')); };
+    expect(await s.invoke(recipe)).toMatchObject({ kind: 'held', code: 'engine_saved_response_invalid', terminalWritten: false, operatorParked: false });
+    expect(await state(s)).toMatchObject({ phase: 'story', recovery: { failures: 1 }, failure: { chain: [
+      { name: 'Error', code: 'review_callback_failed' }, { name: 'EngineSiteError', code: 'engine_saved_response_invalid' }] } });
+    expect(await order(s)).toMatchObject({ status: 'generating', deliveryHoldReason: null });
   });
 });
 

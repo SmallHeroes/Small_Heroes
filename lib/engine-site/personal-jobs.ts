@@ -18,7 +18,15 @@ export async function loadEngineOrderSnapshot(db: PrismaClient, orderId: string)
   const qa = engineQaScope();
   if (engineQaRequired() && !qa) engineSiteFail('engine_qa_order_scope_required');
   await assertEnginePrivateDatabase(db);
-  const order = await db.order.findUnique({ where: { id: orderId }, include: { wizardSession: true } });
+  return admitEngineOrderSnapshot(await db.order.findUnique({ where: { id: orderId }, include: { wizardSession: true } }), qa);
+}
+export type EngineSnapshotOrder = NonNullable<Awaited<ReturnType<typeof findSnapshotOrder>>>;
+const findSnapshotOrder = (db: PrismaClient, orderId: string) => db.order.findUnique({ where: { id: orderId }, include: { wizardSession: true } });
+/**
+ * The order snapshot's scope and integrity checks: the worker applies them to the row it reads, and the offline replay of an order's
+ * saved receipts applies the same function to that row as exported.
+ */
+export function admitEngineOrderSnapshot(order: EngineSnapshotOrder | null, qa: ReturnType<typeof engineQaScope>) {
   if (!order || order.frozenProductVersion !== ENGINE_SITE_PROTOCOL || !order.userId || !order.wizardSession)
     engineSiteFail('engine_personal_order_required');
   if (qa ? !isEngineQaOrder(qa, order, order.wizardSession.sessionId)

@@ -10,6 +10,10 @@ import type { EnginePrivateStorage } from './private-storage';
 import { ENGINE_INFRA_MAX_FAILURES, ENGINE_INFRA_BACKOFF_MS, engineDeterministicFailure, engineErrorCode, engineOwnershipLost,openEngineInfrastructureCase } from './failure-policy';
 import { ENGINE_HOSTED_RESPONSES_WAIT_MS } from './current-engine-policy';
 import { hostedLocationsHoldSchema } from './hosted-locations-policy';
+import { engineFailureDiagnosis, engineFailureDiagnosisSchema } from './failure-diagnosis';
+import { createLogger } from '@/lib/logger';
+
+const logger = createLogger({ subsystem: 'engine-site-worker' });
 
 export const ENGINE_CHUNK_BUDGET_MS = 270_000;
 export const ENGINE_LONG_BUDGET_MS = 25 * 60_000;
@@ -29,6 +33,8 @@ const checkpointSchema = z.object({
   locationsSheetHold: hostedLocationsHoldSchema.optional(),
   recovery: z.object({ failures: z.number().int().nonnegative(), nextAt: z.number().int().nonnegative(),
     resumePhase: z.enum(['story','native','materialize','accept']).optional() }).strict().optional(),
+  /** The original exception behind the latest held write (stop code in lastError); progress clears it. */
+  failure: engineFailureDiagnosisSchema.optional(),
   calls: z.record(z.object({ wireSha256: z.string().length(64), requestAssetId: z.string().uuid(),
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
@@ -132,7 +138,7 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
     await tx.generationJob.update({ where: { orderId }, data: { pipelineCache: { engineSite: checkpoint } as unknown as Prisma.InputJsonValue,
       currentStage: checkpoint.waiting ? 'engine_site_long' : `engine_site_${checkpoint.phase}` } });
   }, new Date(now()));
-  const progress = () => { delete checkpoint.recovery; checkpoint.progressAt = now(); };
+  const progress = () => { delete checkpoint.recovery; delete checkpoint.failure; checkpoint.progressAt = now(); };
   const privateJson = async (value: unknown) => {
     await fence();
     const asset = await persistEnginePrivateAsset(db, options.storage, { ownerId: checkpoint.ownerId, draftId: checkpoint.draftId,
@@ -272,19 +278,25 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
     if (pause) return { kind: pause === 'long' ? 'long_step_required' as const : pause === 'pending' ? 'pending' as const : 'progress' as const,
       phase: checkpoint.phase, step: checkpoint.waiting?.step };
     const code = engineErrorCode(error);
-    if (engineOwnershipLost(error) || heartbeatFailure) return { kind: 'held' as const, code, terminalWritten: false, operatorParked: false };
+    // The stop code is a category; the diagnosis keeps the original exception and its causes (safe fields only) with the hold.
+    const diagnosis = engineFailureDiagnosis(error);
+    if (engineOwnershipLost(error) || heartbeatFailure) {
+      logger.warn('Engine worker stopped without a hold write', { orderId, code, ownershipLost: true, diagnosis });
+      return { kind: 'held' as const, code, terminalWritten: false, operatorParked: false, diagnosis };
+    }
     const terminal = engineDeterministicFailure(error);
     // A quality decision from saved results reaches the operator once; replaying the same receipts cannot change it.
     const qualityDomain = engineQualityHoldDomain(code);
     // terminalWritten: a committed terminal failure (the refund path). operatorParked: a committed operator park, which needs no
     // further worker delivery. Both stay false when the hold write fails or the lease is lost, so the caller keeps its retry.
-    let terminalWritten = false, operatorParked = false, operatorDecided = false;
+    let terminalWritten = false, operatorParked = false, operatorDecided = false, failureCount = 0, holdWritten = false;
     await engineLeaseWrite(db, orderId, workerId, async tx => {
       // An ambiguous paid call cannot be retried. Retain its reserve and park for an operator.
       const unknownCall = Object.values(checkpoint.calls).some(c => !c.settled && !c.pendingId) || code === 'engine_worker_pending_deadline';
       const failures = (checkpoint.recovery?.failures ?? 0) + 1;
       const operator = !terminal && (qualityDomain !== undefined || unknownCall || failures >= ENGINE_INFRA_MAX_FAILURES);
-      operatorDecided = operator;
+      operatorDecided = operator; failureCount = failures;
+      checkpoint.failure = diagnosis;
       const resumePhase=['story','native','materialize','accept'].includes(checkpoint.phase) ? checkpoint.phase as 'story'|'native'|'materialize'|'accept' : checkpoint.recovery?.resumePhase;
       if (qualityDomain) delete checkpoint.recovery;
       else checkpoint.recovery = { failures, nextAt: now() + ENGINE_INFRA_BACKOFF_MS[Math.min(failures, ENGINE_INFRA_MAX_FAILURES) - 1], ...(resumePhase?{resumePhase}:{}) };
@@ -292,14 +304,16 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         await tx.order.update({ where: { id: orderId }, data: { status: 'needs_human_qa', manualReviewRequired: true,
           deliveryHoldReason: terminal ? 'engine_site_hold:worker_failed' : 'engine_site_hold:infrastructure', lastError: code } });
         checkpoint.phase = terminal ? 'held' : 'operator';
-        if(operator)await openEngineInfrastructureCase(tx,orderId,qualityDomain??'worker',code);
+        if(operator)await openEngineInfrastructureCase(tx,orderId,qualityDomain??'worker',code,diagnosis);
       }
       await tx.generationJob.update({ where: { orderId }, data: { status: terminal ? 'failed' : 'running',
         currentStage: terminal ? 'failed' : operator ? 'engine_site_operator' : checkpoint.waiting ? 'engine_site_long' : `engine_site_${checkpoint.phase}`,
         failedAt: terminal ? new Date(now()) : null, retryable: !terminal && !operator, lastError: code,
         pipelineCache: { engineSite: checkpoint } as unknown as Prisma.InputJsonValue } });
-    }, new Date(now())).then(() => { terminalWritten = terminal; operatorParked = operatorDecided; }).catch(() => {});
-    return { kind: 'held' as const, code, terminalWritten, operatorParked };
+    }, new Date(now())).then(() => { terminalWritten = terminal; operatorParked = operatorDecided; holdWritten = true; }).catch(() => {});
+    logger.warn('Engine worker hold', { orderId, code, written: holdWritten, terminal: terminalWritten, operator: operatorParked,
+      failures: holdWritten ? failureCount : null, diagnosis });
+    return { kind: 'held' as const, code, terminalWritten, operatorParked, diagnosis };
   } finally {
     clearInterval(heartbeat); controller.abort();
     await db.generationJob.updateMany({ where: { orderId, lockedBy: workerId },
