@@ -11,6 +11,7 @@ import { syntheticEngineOrderInput, syntheticEngineQaEnv, syntheticQaOrigin } fr
 import type { EngineRuntime } from '../durable-worker';
 import { ENGINE_STORYBOARD_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, EngineSiteError, engineSiteFail } from '../contract';
 import { SimpleStoryboardDiagnosticError } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
+import { engineRefusalOutsideCalls } from '../failure-policy';
 import { decideEngineInfrastructure, readEngineInfrastructureReview } from '../infrastructure-review';
 import { readQaStoryboardReviews } from '../qa-storyboard-reviews';
 import { readQaStoryReadings } from '../qa-story-readings';
@@ -423,11 +424,12 @@ describe('a stop keeps its original exception beside its stop code', () => {
 
   it('a refusal of the saved storyboard parks at the operator on its first occurrence, with the exact refusal and no resume', async () => {
     const s = await setup();
-    const recipe = async (r: EngineRuntime) => { await r.call(s.plan()); throw Error('personal_storyboard_draft_page_count'); };
+    const recipe = async (r: EngineRuntime) => engineRefusalOutsideCalls(r, ENGINE_STORYBOARD_PREPARATION_REFUSED, async stage => {
+      await stage.call(s.plan()); throw Error('storyboard_claim_basis_requirement_shape'); });
     expect(await s.invoke(recipe)).toMatchObject({ kind: 'held', code: ENGINE_STORYBOARD_PREPARATION_REFUSED, terminalWritten: false, operatorParked: true });
     const saved = await state(s);
     expect(saved).toMatchObject({ phase: 'operator', failure: { version: 'engine-failure-diagnosis/v1',
-      chain: [{ name: 'Error', message: 'personal_storyboard_draft_page_count' }] } });
+      chain: [{ name: 'EngineSiteError', code: ENGINE_STORYBOARD_PREPARATION_REFUSED }, { name: 'Error', code: 'storyboard_claim_basis_requirement_shape' }] } });
     expect(saved.recovery).toBeUndefined();
     expect(await order(s)).toMatchObject({ status: 'needs_human_qa', deliveryHoldReason: 'engine_site_hold:infrastructure',
       lastError: ENGINE_STORYBOARD_PREPARATION_REFUSED });
@@ -447,8 +449,7 @@ describe('a stop keeps its original exception beside its stop code', () => {
     expect(await s.invoke(recipe, { now: () => time })).toMatchObject({ kind: 'held', code: INFRA, operatorParked: false });
     const held = await state(s);
     expect(held).toMatchObject({ phase: 'story', recovery: { failures: 1 }, failure: { chain: [
-      { name: 'Error', code: 'review_callback_failed', message: 'simple_storyboard_diagnostic_review_callback_failed' },
-      { name: 'TypeError', message: "Cannot read properties of undefined (reading 'pages')" }] } });
+      { name: 'Error', code: 'simple_storyboard_diagnostic_review_callback_failed' }, { name: 'TypeError' }] } });
     expect(await order(s)).toMatchObject({ deliveryHoldReason: null, lastError: null });
     time = held.recovery!.nextAt; broken = false;
     expect(await s.invoke(recipe, { now: () => time })).toMatchObject({ kind: 'progress', phase: 'materialize' });
@@ -463,8 +464,27 @@ describe('a stop keeps its original exception beside its stop code', () => {
       throw new SimpleStoryboardDiagnosticError('review_callback_failed', new EngineSiteError('engine_saved_response_invalid')); };
     expect(await s.invoke(recipe)).toMatchObject({ kind: 'held', code: 'engine_saved_response_invalid', terminalWritten: false, operatorParked: false });
     expect(await state(s)).toMatchObject({ phase: 'story', recovery: { failures: 1 }, failure: { chain: [
-      { name: 'Error', code: 'review_callback_failed' }, { name: 'EngineSiteError', code: 'engine_saved_response_invalid' }] } });
+      { name: 'Error', code: 'simple_storyboard_diagnostic_review_callback_failed' }, { name: 'EngineSiteError', code: 'engine_saved_response_invalid' }] } });
     expect(await order(s)).toMatchObject({ status: 'generating', deliveryHoldReason: null });
+  });
+
+  it('neither the saved diagnosis nor the worker logs carry a private value a runtime error quoted', async () => {
+    const s = await setup(); const canary = 'SYNTHETIC_PRIVATE_VALUE_44261';
+    const logged: string[] = [];
+    for (const method of ['log', 'warn', 'error'] as const)
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
+    const recipe = async (r: EngineRuntime) => { await r.call(s.plan()); (canary as unknown as Record<string, number>).privateField = 1; };
+    let time = Date.now();
+    for (let n = 0; n < 3; n += 1) {
+      expect(await s.invoke(recipe, { now: () => time })).toMatchObject({ kind: 'held', code: INFRA });
+      time = (await state(s)).recovery?.nextAt ?? time;
+    }
+    const saved = await state(s);
+    expect(saved).toMatchObject({ phase: 'operator', failure: { chain: [{ name: 'TypeError' }] } });
+    expect(JSON.stringify(saved)).not.toContain(canary);
+    expect(logged.some(line => line.includes('Engine worker hold'))).toBe(true);
+    expect(logged.some(line => line.includes('Engine operator case opened'))).toBe(true);
+    expect(logged.join('\n')).not.toContain(canary);
   });
 });
 

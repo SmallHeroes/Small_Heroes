@@ -1,5 +1,11 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-19 — Stop diagnosis keeps trusted identifiers only; cancellation is never a refusal (Codex HOLD F1/F2)
+
+- **F1.** A real runtime TypeError quotes the value it failed on, so the stop diagnosis no longer keeps any message text. Each link keeps an `*Error` class name and a trusted constant identifier only: an engine code, a story or storyboard compiler refusal (the audited `fail` helpers build those from literals or closed sets), or a library code from a fixed list (POSIX network and file codes, `UND_ERR_*`, `ERR_*`, Prisma `P1234`). The innermost error's source location (path:line:col) completes it. Private values reach neither the saved checkpoint nor the worker logs.
+- **F2.** A preparation stage names a refusal only with positive evidence: raised outside any call, while its signal is live, with no engine code and no cancellation, abort or pause marker in its chain, and with a compiler refusal identifier of its own family. A cancelled stage stays a cancellation on the existing path, and so does a code fault such as a TypeError. On its own, `engineErrorCode` names only engine codes.
+- The original replay still identifies the same failure (`engine_storyboard_preparation_refused`, caused by `storyboard_claim_basis_requirement_shape` at `storyboard-claim-basis.ts:153`), and both of Codex's RED probes now pass.
+
 ## 2026-11-19 — Reproduced: the planner's saved storyboard fails the claim-basis compile
 
 - The offline replay of order `cmwnep6g`'s five saved receipts, which Guy downloaded, verified every receipt and reproduced the first exception: `storyboard_claim_basis_requirement_shape` in `validateClaimBasis`, from `compilePersonalStoryboard` in `authorPersonalStoryboard`. Ten of the draft's eleven `show` requirements carry an `entityId`. The contract and the planner's own instructions allow one only on a `withhold` requirement, but the output schema has one flat requirement shape with `entityId` nullable for every kind. This is a refusal of saved input, not infrastructure or the review size.

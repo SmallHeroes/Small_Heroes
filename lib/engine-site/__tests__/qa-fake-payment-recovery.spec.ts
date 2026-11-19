@@ -18,6 +18,7 @@ import { inspectEngineOrderMeter } from '../order-meter';
 import type { EngineRecipe, PreparedEngineCall } from '../durable-worker';
 import { ENGINE_STORYBOARD_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, engineSiteFail } from '../contract';
 import { SimpleStoryboardDiagnosticError } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
+import { engineRefusalOutsideCalls } from '../failure-policy';
 
 const route = vi.hoisted(() => ({
   db: null as PrismaClient | null,
@@ -441,7 +442,8 @@ describe('deployment-bound hosted QA queue', () => {
     const binding = engineQaQueueBinding(configuredEngineSpendPolicy())!;
     const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue({ kind: 'completed',
       result: { output: { synthetic: true }, raw: {}, estimatedMicroUsd: 20 } });
-    route.recipe = async runtime => { await runtime.call(fakeProviderCall(execute)); throw new SimpleStoryboardDiagnosticError('input_limit'); };
+    route.recipe = async runtime => engineRefusalOutsideCalls(runtime, ENGINE_STORYBOARD_PREPARATION_REFUSED, async stage => {
+      await stage.call(fakeProviderCall(execute)); throw new SimpleStoryboardDiagnosticError('input_limit'); });
     // The payment route's own two steps, without its per-process HTTP rate limit (this file already spends it).
     await confirmEngineQaFakePayment(db(), orderId, parent.id, binding);
     await enqueueEngineQaOrder(orderId, binding);
@@ -449,7 +451,8 @@ describe('deployment-bound hosted QA queue', () => {
     expect(route.send).toHaveBeenCalledTimes(2);
     expect(execute).toHaveBeenCalledTimes(1);
     const cp = parseEngineCheckpoint((await db().generationJob.findUnique({ where: { orderId } }))?.pipelineCache);
-    expect(cp).toMatchObject({ phase: 'operator', failure: { chain: [{ name: 'Error', code: 'input_limit', message: 'simple_storyboard_diagnostic_input_limit' }] } });
+    expect(cp).toMatchObject({ phase: 'operator', failure: { chain: [{ name: 'EngineSiteError', code: ENGINE_STORYBOARD_PREPARATION_REFUSED },
+      { name: 'Error', code: 'simple_storyboard_diagnostic_input_limit' }] } });
     expect(cp.recovery).toBeUndefined();
     expect(await db().order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'needs_human_qa',
       deliveryHoldReason: 'engine_site_hold:infrastructure', lastError: ENGINE_STORYBOARD_PREPARATION_REFUSED });

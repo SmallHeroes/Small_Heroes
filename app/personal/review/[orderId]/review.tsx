@@ -23,12 +23,12 @@ export function PaymentNoticeList({cases,dismiss,disabled}:{cases:PaymentCase[];
 type BookReview = { kind?: 'book'; paymentCases?:PaymentCase[]; bookSha256: string; previousDecisionSha256: string | null; policySha256: string;
   policy: { mode: 'required' | 'off' }; readiness: string; holdReason: string | null; previewUrl: string; pdfUrl: string;
   history: { actorId: string; decidedAt: string; decision: string; bookSha256: string; reason: string }[] };
-type StopDiagnosis={chain:{name:string;code?:string;message?:string}[];at?:string};
-/** The saved stop diagnosis: technical evidence for the operator, never a decision. */
+type StopDiagnosis={chain:{name:string;code?:string}[];at?:string};
+/** The saved stop diagnosis (error classes, trusted constant codes, one source location): technical evidence for the operator, never a decision. */
 function StopDiagnosisDetails({diagnosis}:{diagnosis?:StopDiagnosis|null}){
   if(!diagnosis?.chain?.length)return <p>לא נשמר פירוט טכני לעצירה הזאת.</p>;
   return <details><summary>פירוט טכני של העצירה</summary><ol dir="ltr">{diagnosis.chain.map((link,n)=><li key={n}>
-    <bdi>{link.name}{link.code?` · ${link.code}`:''}{link.message?` · ${link.message}`:''}</bdi></li>)}</ol>
+    <bdi>{link.name}{link.code?` · ${link.code}`:''}</bdi></li>)}</ol>
     {diagnosis.at&&<p dir="ltr"><small><bdi>{diagnosis.at}</bdi></small></p>}</details>;
 }
 type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];holdSha256:string;canResume:boolean;resumeBlockedReason?:string|null;holdReason:string;code:string;caseId:string|null;

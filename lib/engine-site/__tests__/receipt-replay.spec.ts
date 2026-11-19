@@ -4,7 +4,9 @@ import { canonicalHash } from '@/lib/canonical-json';
 import { SimpleStoryboardDiagnosticError } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { engineTestDb } from './engine-test-db';
 import { syntheticEngineOrderInput, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
-import { authorityDigest, ENGINE_STORYBOARD_PREPARATION_REFUSED } from '../contract';
+import { authorityDigest, ENGINE_STORYBOARD_PREPARATION_REFUSED, EngineSiteError, engineQualityHoldDomain } from '../contract';
+import { engineErrorCode, engineRefusalOutsideCalls } from '../failure-policy';
+import { prepareEngineStoryboard } from '../story-preparation';
 import { parseEngineCheckpoint, runEngineDurableInvocation, type EngineRuntime, type PreparedEngineCall } from '../durable-worker';
 import { readEngineCallResult } from '../order-meter';
 import { startEnginePersonalJob } from '../personal-jobs';
@@ -12,7 +14,7 @@ import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orde
 import { enginePolicyDigest, type EngineSpendPolicy } from '../platform-policy';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from '../private-assets';
 import type { EnginePrivateStorage } from '../private-storage';
-import { replayEngineOrderReceipts, type ReplayEvidence, type ReplayReceipt } from '../receipt-replay';
+import { admitReplayEvidence, replayEngineOrderReceipts, replayRuntime, type ReplayEvidence, type ReplayReceipt } from '../receipt-replay';
 
 const policy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sourceRevision: 'a'.repeat(40), maximumMicroUsd: 10_000_000,
   maximumCalls: 200, approvalReference: 'SYNTHETIC_TEST_ONLY', approvedBy: 'synthetic_test', approvedAt: '2026-11-04T00:00:00.000Z',
@@ -68,12 +70,12 @@ async function settledOrder() {
 describe('offline replay of an order\'s saved receipts', () => {
   it('replays the settled calls through their own admission and exposes the first exception after them, with no provider call', async () => {
     const o = await settledOrder(); const plans = STEPS.map(step => o.plan(step));
-    const outcome = await replayEngineOrderReceipts(o.evidence, () => async r => {
-      for (const plan of plans) await r.call(plan);
-      throw Error('personal_storyboard_draft_page_count');
-    });
+    const outcome = await replayEngineOrderReceipts(o.evidence, () => async r => engineRefusalOutsideCalls(r, ENGINE_STORYBOARD_PREPARATION_REFUSED, async stage => {
+      for (const plan of plans) await stage.call(plan);
+      throw Error('storyboard_claim_basis_requirement_shape');
+    }));
     expect(outcome).toMatchObject({ status: 'failed', code: ENGINE_STORYBOARD_PREPARATION_REFUSED, replayedSteps: STEPS,
-      diagnosis: { chain: [{ name: 'Error', message: 'personal_storyboard_draft_page_count' }] } });
+      diagnosis: { chain: [{ name: 'EngineSiteError', code: ENGINE_STORYBOARD_PREPARATION_REFUSED }, { name: 'Error', code: 'storyboard_claim_basis_requirement_shape' }] } });
     for (const plan of plans) expect(plan.admitSaved).toHaveBeenCalledWith({ output: { synthetic: true }, raw: { synthetic: true }, estimatedMicroUsd: 20 });
     expect(o.execute).not.toHaveBeenCalled();
   });
@@ -103,6 +105,23 @@ describe('offline replay of an order\'s saved receipts', () => {
     expect(await replayEngineOrderReceipts({ ...o.evidence, receipts: [...o.evidence.receipts, { ...o.evidence.receipts[0], step: 'not_a_slot' }] }, () => replay))
       .toEqual({ status: 'evidence_refused', reason: 'receipt_step' });
     expect(await replayEngineOrderReceipts(o.evidence, () => replay)).toEqual({ status: 'completed', replayedSteps: STEPS });
+  });
+
+  it('an already aborted storyboard stage stays a cancellation through the real stage: never a saved-input refusal or a quality hold', async () => {
+    const o = await settledOrder();
+    const { snapshot, checkpoint } = admitReplayEvidence(o.evidence);
+    const runtime = replayRuntime(checkpoint, o.evidence, []);
+    const aborted = new AbortController(); aborted.abort(); runtime.signal = aborted.signal;
+    const denied = () => { throw Error('provider_denied'); };
+    let caught: unknown;
+    try { await prepareEngineStoryboard(runtime, snapshot, {} as never, { fetch: denied as never, openAIKey: denied, anthropicKey: denied }, 'initial'); }
+    catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(SimpleStoryboardDiagnosticError);
+    expect(caught).toMatchObject({ code: 'cancelled' });
+    expect(caught).not.toBeInstanceOf(EngineSiteError);
+    expect(engineErrorCode(caught)).toBe('engine_infrastructure_unavailable');
+    expect(engineQualityHoldDomain(engineErrorCode(caught))).toBeUndefined();
+    expect(o.execute).not.toHaveBeenCalled();
   });
 
   it('runs the engine\'s own recipe offline: with no saved story receipt it stops at the story author, with every port denied', async () => {

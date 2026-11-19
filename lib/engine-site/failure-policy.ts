@@ -5,7 +5,7 @@ import { lockOrderForExceptionCase,openExceptionCase } from '@/lib/generation-ch
 import { recordEngineOperatorNotice } from './operator-notices';
 import { HOSTED_LOCATIONS_HELD } from './hosted-locations-policy';
 import { ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED, EngineSiteError } from './contract';
-import type { EngineFailureDiagnosis } from './failure-diagnosis';
+import { engineErrorChain, STORY_REFUSAL_FAMILY, STORYBOARD_REFUSAL_FAMILY, trustedIdentifier, type EngineFailureDiagnosis } from './failure-diagnosis';
 import type { EngineRuntime } from './durable-worker';
 
 const ENGINE_INFRA_CODE = 'engine_infrastructure_unavailable';
@@ -26,7 +26,6 @@ export async function openEngineInfrastructureCase(tx: Prisma.TransactionClient,
 export const ENGINE_INFRA_MAX_FAILURES = 3;
 export const ENGINE_INFRA_BACKOFF_MS = [30_000, 120_000, 600_000] as const;
 const ENGINE_CODE = /^engine_[a-z_]+$/;
-const MAX_CAUSES = 6;
 /** One error's own engine code: its string code property when it has one, otherwise its message. */
 function ownEngineCode(error: unknown) {
   const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
@@ -34,39 +33,37 @@ function ownEngineCode(error: unknown) {
   return ENGINE_CODE.test(value) ? value : undefined;
 }
 /**
- * The shared storyboard driver's and compiler's own refusals: of a saved planner answer (compile and source checks) or of the
- * engine's planned review input (the driver's preflight). Each is a function of the order's saved receipts, so a replay reaches the
- * same refusal. Excluded: cancellation, and a failed provider callback, whose cause decides (a transport or database fault stays one).
- */
-function storyboardPreparationRefusal(error: unknown) {
-  if (!(error instanceof Error)) return false;
-  const driver = /^simple_storyboard_diagnostic_([a-z0-9_]+)$/.exec(error.message)?.[1];
-  if (driver !== undefined) return driver !== 'cancelled' && !driver.endsWith('_callback_failed');
-  return /^personal_storyboard_[a-z0-9_]+$/.test(error.message) &&
-    !['personal_storyboard_cancelled', 'personal_storyboard_author_failed'].includes(error.message);
-}
-/**
- * The stop code: the first engine code along the error's cause chain (a wrapper keeps the engine's own reason), then a storyboard
- * preparation refusal, otherwise the infrastructure category. The original exception itself is kept by engineFailureDiagnosis.
+ * The stop code: the first engine code along the error's cause chain (a wrapper keeps the engine's own reason), otherwise the
+ * infrastructure category. A preparation refusal is named only by engineRefusalOutsideCalls, where the stage decides it. The original
+ * exception's safe record is engineFailureDiagnosis.
  */
 export function engineErrorCode(error: unknown) {
-  const seen = new Set<unknown>();
-  for (let current = error, depth = 0; current !== undefined && current !== null && depth < MAX_CAUSES && !seen.has(current);
-    current = current instanceof Error ? (current as { cause?: unknown }).cause : undefined, depth += 1) {
-    seen.add(current);
-    const code = ownEngineCode(current);
+  for (const link of engineErrorChain(error)) {
+    const code = ownEngineCode(link);
     if (code) return code;
-    if (storyboardPreparationRefusal(current)) return ENGINE_STORYBOARD_PREPARATION_REFUSED;
-    // The story writer's own refusal of a saved author or editor answer (SimpleStoryError: simple_story_<check>).
-    if (current instanceof Error && /^simple_story_[a-z0-9_]+$/.test(current.message)) return ENGINE_STORY_PREPARATION_REFUSED;
   }
   return ENGINE_INFRA_CODE;
 }
+
+/** Control flow, never a refusal: a cancellation, an abort or the worker's pause, anywhere in the chain. */
+function controlFlow(link: unknown) {
+  if (!(link instanceof Error)) return false;
+  const own = (link as { code?: unknown }).code;
+  return link.name === 'AbortError' || [own, link.message].some(value => typeof value === 'string' &&
+    (/(?:^|_)cancelled$/.test(value) || value === 'audition_cancelled' || value === 'engine_worker_yield' || value === 'ABORT_ERR'));
+}
+/** A compiler failure helper's own refusal (a trusted family identifier), never a failed callback, an author wrapper or a cancellation. */
+const refusalLink = (family: RegExp) => (link: unknown) => {
+  const id = trustedIdentifier(link);
+  return id !== undefined && family.test(id) && !/_(?:callback_failed|author_failed)$/.test(id);
+};
 /**
- * Runs a story or storyboard preparation stage whose code reads no provider, store or database outside runtime.call. An exception raised
- * outside a call, without an engine code of its own, is a refusal of the saved or supplied input (a compile, source or preflight rule of
- * any of the compiler's modules), the same on every replay: it becomes `code`, with the original error as its cause. An exception from
- * inside a call (a pause, a lease, a transport, storage or database fault) is rethrown unchanged.
+ * Runs a story or storyboard preparation stage whose code reads no provider, store or database outside runtime.call. Its exception is
+ * a refusal of the saved or supplied input (any of the compiler's modules) only with positive evidence: raised outside a call, while the
+ * stage's signal is live, with no engine code and no cancellation or pause anywhere in its chain, and carrying a compiler refusal
+ * identifier of that stage's family (STORYBOARD_REFUSAL_FAMILY / STORY_REFUSAL_FAMILY). Then it becomes `code`, the original as its
+ * cause, and the same receipts reach it again on every replay. Anything else is rethrown unchanged: a pause, cancellation, lease,
+ * transport, storage or database fault, an engine error, a code fault (such as a TypeError), and a refusal after a failed call.
  */
 export async function engineRefusalOutsideCalls<T>(runtime: EngineRuntime, code: typeof ENGINE_STORYBOARD_PREPARATION_REFUSED | typeof ENGINE_STORY_PREPARATION_REFUSED,
   work: (runtime: EngineRuntime) => Promise<T>): Promise<T> {
@@ -74,9 +71,10 @@ export async function engineRefusalOutsideCalls<T>(runtime: EngineRuntime, code:
   const tracked: EngineRuntime = { ...runtime, async call(plan) { inCall = true; const result = await runtime.call(plan); inCall = false; return result; } };
   try { return await work(tracked); }
   catch (error) {
-    const named = engineErrorCode(error);
-    // An engine error of its own (including an already named refusal of a nested stage) keeps its code.
-    if (inCall || error instanceof EngineSiteError || ![ENGINE_INFRA_CODE, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED].includes(named)) throw error;
+    const chain = engineErrorChain(error);
+    const family = code === ENGINE_STORYBOARD_PREPARATION_REFUSED ? STORYBOARD_REFUSAL_FAMILY : STORY_REFUSAL_FAMILY;
+    if (inCall || runtime.signal.aborted || engineErrorCode(error) !== ENGINE_INFRA_CODE || chain.some(controlFlow) || !chain.some(refusalLink(family)))
+      throw error;
     throw Object.assign(new EngineSiteError(code), { cause: error });
   }
 }
