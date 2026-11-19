@@ -37,6 +37,27 @@ export const stagingSchema = z.object({ ref: z.string().trim().min(1).max(160), 
 export const claimBasisFrameSchema = z.object({ requirements: z.array(claimBasisRequirementSchema).max(6), depicted: drawnInstantDepictedSchema.nullable(),
   staging: z.array(stagingSchema).max(12) }).strict();
 export type ClaimBasisRequirement = z.infer<typeof claimBasisRequirementSchema>;
+/**
+ * storyboard-requirement-shape/v1 (engineContinuity.requirementShape): the same requirement as two explicit shapes, in the flat shape's key
+ * order. show/avoid can only give entityId and revealPage null; withhold must give an id and a page. Every value it admits is a value of the
+ * flat schema (the compiler parses the flat schema and keeps its shape rule), so it only removes the shape the compiler refuses.
+ */
+export const shapedClaimBasisRequirementSchema = z.union([
+  claimBasisRequirementSchema.extend({ kind: z.enum(['show', 'avoid']), entityId: z.null(), revealPage: z.null() }).strict(),
+  claimBasisRequirementSchema.extend({ kind: z.literal('withhold'), entityId: id, revealPage: z.number().int().min(1).max(16) }).strict(),
+]);
+/**
+ * A draft (or moments) schema whose moments frames carry the shaped requirement: only each frame's `requirements` element changes; the
+ * array bounds, every other key, its order and the frame count are the existing schema's. Fails closed on a schema without those frames.
+ */
+export function withRequirementShape<T extends z.AnyZodObject>(schema: T): T {
+  const moments = schema.shape.moments, frames = moments instanceof z.ZodObject ? moments.shape.frames : undefined;
+  const frame = frames instanceof z.ZodArray ? frames.element : undefined, requirements = frame instanceof z.ZodObject ? frame.shape.requirements : undefined;
+  if (!(moments instanceof z.ZodObject) || !(frames instanceof z.ZodArray) || !(frame instanceof z.ZodObject) ||
+      !(requirements instanceof z.ZodArray) || requirements.element !== claimBasisRequirementSchema) return fail('requirement_shape_schema');
+  const shapedFrame = frame.extend({ requirements: new z.ZodArray({ ...requirements._def, type: shapedClaimBasisRequirementSchema }) });
+  return schema.extend({ moments: moments.extend({ frames: new z.ZodArray({ ...frames._def, type: shapedFrame }) }) }) as unknown as T;
+}
 export type HiddenOverride = { pageNumber: number; kind: 'relation' | 'attribute'; entityId: string; attribute?: string };
 export const claimBasisMomentsSchema = z.object({ version: z.literal(STORYBOARD_MOMENTS_VERSION),
   frames: z.array(claimBasisFrameSchema).min(3).max(25) }).strict();
@@ -199,6 +220,9 @@ export const CLAIM_BASIS_STORYBOARD_ADDENDUM = `CLAIM BASIS (storyboard-claim-ba
 - Withheld until a reveal: when something must not appear before its reveal, use a requirement {kind: "withhold", entityId (an entity or cast id), revealPage, subject, evidence}: revealPage is the FIRST later frame whose visible ids include that entity, evidence the exact sentence of that page that reveals it; the entity stays out of every visible id list before it. Never write it as "avoid" with a quote that cannot establish an absence. show and avoid requirements give entityId and revealPage null.
 - Visible state: a frame shows exactly the entities in its visibleCastIds and visibleEntityIds. Override and describe only those; an entity that is not visible needs no override, and the compiler drops any override of one. The composition never places a visible entity differently from its relation at the drawn instant: placement comes from the relations.
 - Self-check resolutions name book-level sections exactly: book:plan.<key>, book:continuity.<key>, book:sequence.<key> or book:moments.<key>.`;
+
+/** Under storyboard-requirement-shape/v1 only (appended to the planner's claim-basis addendum): the two shapes the schema admits. */
+export const REQUIREMENT_SHAPE_STORYBOARD_RULE = `- Requirement shape (storyboard-requirement-shape/v1): every requirement is exactly one of two shapes. show or avoid: {kind, subject, evidence, entityId: null, revealPage: null}; name what it concerns in its subject, never in entityId. withhold: {kind: "withhold", subject, evidence, entityId, revealPage}, only for an entity kept out of the picture until its reveal as described above. A shown entity is never a withhold.`;
 
 /** Under the contract the drawn-instant completeness rule is stated for visible entities (it replaces that contract's first rule). */
 export const CLAIM_BASIS_DRAWN_INSTANT_RULE = `- A frame's drawn instant is where the first occurrence of its depicted.evidence ends in the page text. A change the same page makes later - a sequence transition whose evidence, or a continuity change whose storyEvidence, first occurs after that point - has not happened yet at the drawn instant: for every entity VISIBLE in that frame (its visibleCastIds and visibleEntityIds), override it in depicted.relations (its relation at that instant) or depicted.attributes (its value at that instant), with its own exact same-page quote. That override is the value the later change moves the entity FROM (where it still is at the instant), never the value the page reaches afterwards: an override equal to the page's end state is refused. An entity that is not visible needs no override.`;

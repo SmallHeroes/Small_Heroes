@@ -47,7 +47,7 @@ import { STORYBOARD_SELF_CHECK_VERSION, STORYBOARD_SELF_CHECK_NAMES_VERSION, STO
 import { STORYBOARD_REVIEW_IMPACT_VERSION, storyboardReviewIssueSchema, storyboardReviewRefs, storyboardImpactDisposition, storyboardFrameClaims } from './storyboard-review-impact';
 import { storyboardDiagnosis, diagnosisDigest, chainAttempts, changedSections, STORYBOARD_MAX_ATTEMPTS, type ChainAttempt, type StoryboardDiagnosis } from './storyboard-diagnosis';
 import { recoveryState, assertNextAttempt, StageRecoveryError } from './stage-recovery';
-import { canonicalStagingRefs } from './storyboard-claim-basis';
+import { canonicalStagingRefs, withRequirementShape, REQUIREMENT_SHAPE_STORYBOARD_RULE } from './storyboard-claim-basis';
 import { CLAIM_BASIS_CONTRACT_VERSION, CLAIM_BASIS_STORYBOARD_ADDENDUM, CLAIM_BASIS_DRAWN_INSTANT_RULE, claimBasisMomentsSchema, claimBasisMomentsPolicy,
   claimBasisWholeBookDraftSchema, ownedClaimBasisWholeBookDraftSchema, claimBasisIssueSchema, dropHiddenOverrides, droppedRefs, validateClaimBasis,
   sourceSpans, citationBinds, claimBasisSectionsView, CLAIM_BASIS_STAGING_FIELDS_VERSION, STAGEABLE_PLAN_FIELDS, type HiddenOverride,
@@ -141,7 +141,8 @@ const contractVersions = (f: ContractFlags) => [f.actorOwnedAppearance && 'actor
   f.claimBasisContract && CLAIM_BASIS_CONTRACT_VERSION, f.calibrationContract && STORYBOARD_CALIBRATION_VERSION,
   f.presenceContract && STORYBOARD_PRESENCE_VERSION, f.stateParityContract && STORYBOARD_STATE_PARITY_VERSION,
   f.instanceDistinctionContract && INSTANCE_DISTINCTION_VERSION, f.engineContinuity?.materialFunction && (f.engineContinuity.materialFunctionPolicy ?? ENTITY_MATERIAL_FUNCTION_VERSION), f.engineContinuity?.companionScale && COMPANION_SCALE_VERSION,
-  f.engineContinuity?.sourceConcurrency && SOURCE_CONCURRENCY_VERSION, f.engineContinuity?.sceneRelations && sceneRelationsVersion(f.engineContinuity.workpieceEdges)]
+  f.engineContinuity?.sourceConcurrency && SOURCE_CONCURRENCY_VERSION, f.engineContinuity?.sceneRelations && sceneRelationsVersion(f.engineContinuity.workpieceEdges),
+  f.engineContinuity?.requirementShape]
   .filter((v): v is string => typeof v === 'string').sort();
 /** An attempt's context: its contracts, the held candidate and review it corrects (none for a first plan) and the diagnosis it consumes. */
 const contextDigestOf = (contracts: string[], target: { parentStoryboardDigest: string; review: unknown } | undefined, diagnosis: string | null) =>
@@ -163,6 +164,8 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
   if(engineContinuity?.sourceConcurrency && (presenceContract!==true||stateParityContract!==true))fail('source_concurrency_policy');
   if (engineContinuity?.sceneRelations && (!engineContinuity.sourceConcurrency || !instanceDistinctionContract ||
       !reviewImpactPolicy || !calibrationContract)) fail('scene_relations_policy');
+  // The requirement shape is the claim basis's requirement made explicit on the wire, so it needs that contract.
+  if (engineContinuity?.requirementShape && claimBasisContract !== true) fail('requirement_shape_policy');
   if (actorOwnedAppearance !== undefined && actorOwnedAppearance !== true) fail('appearance_policy');
   // Instance distinction keys entities by the landmark-kind syntax and extends kinds to props, so it needs that contract.
   if (instanceDistinctionContract !== undefined && (instanceDistinctionContract !== true || landmarkKindContract !== true)) fail('instance_distinction_policy');
@@ -890,7 +893,7 @@ export const storyboardInstructions = (source: { actorOwnedAppearance?: true; mo
   + (source.visibleMomentContract ? '\n' + VISIBLE_MOMENT_STORYBOARD_ADDENDUM : '')
   + (source.selfCheckContract ? '\n' + (source.presenceContract ? presenceSelfCheckStoryboardAddendum()
     : source.calibrationContract ? calibrationSelfCheckStoryboardAddendum() : SELF_CHECK_STORYBOARD_ADDENDUM) : '')
-  + (source.claimBasisContract ? '\n' + CLAIM_BASIS_STORYBOARD_ADDENDUM : '')
+  + (source.claimBasisContract ? '\n' + CLAIM_BASIS_STORYBOARD_ADDENDUM + (source.engineContinuity?.requirementShape ? '\n' + REQUIREMENT_SHAPE_STORYBOARD_RULE : '') : '')
   + (source.calibrationContract ? '\n' + (source.stateParityContract ? stateParityPlannerCalibration() : CALIBRATION_STORYBOARD_ADDENDUM) : '')
   + (source.presenceContract ? '\n' + PRESENCE_STORYBOARD_ADDENDUM : '')
   + (source.stateParityContract ? '\n' + STATE_PARITY_PLANNER_ADDENDUM : '')
@@ -918,7 +921,10 @@ const appearanceBaseStoryboardDraftSchema = (source: { actorOwnedAppearance?: tr
   const material=source.engineContinuity?.materialFunction ? withMaterialFunction(located, source.engineContinuity.materialFunctionPolicy) : located;
   if(source.engineContinuity?.sourceConcurrency&&source.presenceContract!==true)fail('source_concurrency_policy');
   const concurrent = source.engineContinuity?.sourceConcurrency ? withSourceConcurrency(material) : material;
-  return source.engineContinuity?.sceneRelations ? withStoryboardSceneRelations(concurrent, undefined, source.engineContinuity.workpieceEdges) : concurrent;
+  const related = source.engineContinuity?.sceneRelations ? withStoryboardSceneRelations(concurrent, undefined, source.engineContinuity.workpieceEdges) : concurrent;
+  // storyboard-requirement-shape/v1: only the claim basis's requirement element changes; absent, the exact schema object above.
+  if (source.engineContinuity?.requirementShape && source.claimBasisContract !== true) fail('requirement_shape_policy');
+  return source.engineContinuity?.requirementShape ? withRequirementShape(related) : related;
 };
 const baseStoryboardDraftSchema = (source: { actorOwnedAppearance?: true; momentContract?: true; drawnInstantContract?: true;
   selfCheckContract?: true; claimBasisContract?: true; calibrationContract?: true; presenceContract?: true }) =>

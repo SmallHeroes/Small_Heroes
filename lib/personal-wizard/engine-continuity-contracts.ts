@@ -2,9 +2,16 @@ import { z } from 'zod';
 
 export const ENTITY_MATERIAL_FUNCTION_V2 = 'entity-material-function/v2' as const;
 export type MaterialFunctionPolicy = typeof ENTITY_MATERIAL_FUNCTION_V2;
+/**
+ * Prospective only (storyboard-requirement-shape/v1): under the claim basis the planner's requirement is two explicit shapes on the wire
+ * (show/avoid with entityId and revealPage null; withhold with both set), so a withhold-only field cannot be filled on show/avoid. The
+ * compiler's own shape rule is unchanged and stays the check; absent, every schema, instruction, digest and wire byte is the existing one.
+ */
+export const STORYBOARD_REQUIREMENT_SHAPE_V1 = 'storyboard-requirement-shape/v1' as const;
+export type RequirementShapePolicy = typeof STORYBOARD_REQUIREMENT_SHAPE_V1;
 /** Prospective engine contracts only; existing sources/grants have no such field. */
 export const engineContinuityOptionsSchema = z.object({ materialFunction: z.literal(true).optional(), companionScale: z.literal(true).optional(),
-  materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(),
+  materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(), requirementShape: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
   sourceConcurrency:z.literal(true).optional(), sceneRelations:z.literal(true).optional(), workpieceEdges:z.literal(true).optional() })
   .strict().refine(v => Object.keys(v).length > 0 && (!v.materialFunctionPolicy || v.materialFunction === true) && (!v.workpieceEdges || v.sceneRelations === true && v.sourceConcurrency === true));
 export type EngineContinuityOptions = z.infer<typeof engineContinuityOptionsSchema>;

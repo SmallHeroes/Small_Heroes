@@ -1,5 +1,15 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-19 — storyboard-requirement-shape/v1: the planner can no longer fill withhold fields on show/avoid (prospective, QA-scoped)
+
+- **Problem.** The claim basis's flat requirement schema let a `show` requirement carry `entityId`. The compiler refuses that shape, and it stopped order cmwnep6g: 10 of its 12 saved requirements were `show` requirements with an `entityId`.
+- **Change.** A new prospective contract, `storyboard-requirement-shape/v1`, puts the requirement on the planner wire as two explicit shapes. On show/avoid, `entityId` and `revealPage` are null-typed; on withhold, both are required.
+  - It is carried as `engineContinuity.requirementShape` and enters the source's contracts and digest. A short planner rule states the same two shapes.
+  - The compiler's own shape rule is unchanged and stays the check.
+  - New orders get it only through the queue-scoped QA spend policy (`engineProfile.storyboardRequirementShapePolicy`, current engine only). The flag carries into the order authority and its preparation contracts.
+- **Old orders unchanged.** Without the policy every schema, instruction, digest and wire byte is the existing one. The real replay of cmwnep6g re-admits all 5 receipts, including the `initial_storyboard` wire `f39f2c13…`, and reaches the same refusal.
+- **Real-order measurement, offline and in memory.** Of the order's saved requirements, the shaped schema admits 2 of 12. Its own story planned under the contract gives an 84,091-byte planner wire (+1,034 bytes), within the 104,000-byte route limit.
+
 ## 2026-11-19 — Stop diagnosis keeps trusted identifiers only; cancellation is never a refusal (Codex HOLD F1/F2)
 
 - **F1.** A real runtime TypeError quotes the value it failed on, so the stop diagnosis no longer keeps any message text. Each link keeps an `*Error` class name and a trusted constant identifier only: an engine code, a story or storyboard compiler refusal (the audited `fail` helpers build those from literals or closed sets), or a library code from a fixed list (POSIX network and file codes, `UND_ERR_*`, `ERR_*`, Prisma `P1234`). The innermost error's source location (path:line:col) completes it. Private values reach neither the saved checkpoint nor the worker logs.

@@ -6,7 +6,7 @@ import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineOrderStep
 import { ENGINE_HOSTED_LOCATIONS_REPAIR } from '../hosted-locations-policy';
 import { engineOrderAuthoritySchema } from '../contract';
 import { enginePreparationContracts } from '../storyboard-concurrency-policy';
-import { ENTITY_MATERIAL_FUNCTION_V2 } from '@/lib/personal-wizard/engine-continuity-contracts';
+import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { authority } from './fixtures';
 import { syntheticEngineActivationEnv, syntheticEngineQaEnv } from './synthetic-order';
@@ -154,6 +154,53 @@ describe('isolated Wizard QA read-only readiness', () => {
     expect(await (await GET()).json()).toMatchObject({ qaScope: true, payment: 'fake', maxOrders: 5, availableOrders: 1,
       spendPolicy: { maximumUsd: 12, maximumCalls: 121, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1,
         materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 } });
+  });
+
+  it('pins the requirement shape to the queue-scoped QA profile: same recipe and limits, a new digest, and only new orders get the contract', async () => {
+    setQaEnvironment();
+    const parsed = JSON.parse(process.env.ENGINE_SITE_SPEND_POLICY!);
+    const former = { ...parsed, qaWorkerDispatch: ENGINE_QA_QUEUE_DISPATCH, engineProfile: { ...parsed.engineProfile,
+      hostedLocationsRepairPolicy: ENGINE_HOSTED_LOCATIONS_REPAIR, materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1 } };
+    const env = { ...syntheticEngineActivationEnv(), ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake',
+      ENGINE_SITE_QA_MAX_ORDERS: '6', GENERATION_SECRET: 'SYNTHETIC_GENERATION_KEY', VERCEL_DEPLOYMENT_ID: 'dpl_synthetic',
+      ENGINE_SITE_SPEND_POLICY: JSON.stringify(former) };
+    const before = configuredEngineSpendPolicy(env);
+    const next = { ...former, engineProfile: { ...former.engineProfile, storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1 } };
+    const scoped = { ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(next) };
+    const after = configuredEngineSpendPolicy(scoped);
+    expect(engineOrderSteps(after)).toEqual(engineOrderSteps(before));
+    expect(enginePolicyDigest(after)).not.toBe(enginePolicyDigest(before));
+    expect(engineProfileAuthority(after)).toMatchObject({ storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1 });
+    expect(engineProfileAuthority(before)).not.toHaveProperty('storyboardRequirementShapePolicy');
+    const base = authority();
+    const order = (policy: typeof after) => engineOrderAuthoritySchema.parse({ ...base, ...engineProfileAuthority(policy), sourceRevision: policy.sourceRevision,
+      policySha256: enginePolicyDigest(policy), budget: { ...base.budget, maximumMicroUsd: 12_000_000, maximumCalls: 121, steps: engineOrderSteps(policy) } });
+    const bound = order(after), old = order(before);
+    // The planner contract travels only with the new order's authority; an older order's preparation contracts are byte-identical.
+    expect(enginePreparationContracts(bound).engineContinuity).toMatchObject({ requirementShape: STORYBOARD_REQUIREMENT_SHAPE_V1,
+      materialFunction: true, materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 });
+    expect(enginePreparationContracts(old)).toEqual(enginePreparationContracts({ ...bound, storyboardRequirementShapePolicy: undefined }));
+    expect(enginePreparationContracts(old).engineContinuity).not.toHaveProperty('requirementShape');
+    expect(() => enginePreparationContracts({ ...old, currentEngine: undefined, materialFunctionPolicy: undefined,
+      storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1 }))
+      .toThrow('engine_requirement_shape_policy');
+    expect(engineOrderAuthoritySchema.safeParse({ ...base, storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1 }).success).toBe(false);
+    expect(engineOrderAuthoritySchema.safeParse({ ...bound, storyboardRequirementShapePolicy: 'storyboard-requirement-shape/v0' }).success).toBe(false);
+    expect(() => assertEnginePolicyCurrent(bound, scoped)).not.toThrow();
+    expect(() => assertEnginePolicyCurrent({ ...bound, storyboardRequirementShapePolicy: undefined }, scoped)).toThrow('engine_runtime_policy_changed');
+    expect(() => assertEnginePolicyCurrent(old, scoped)).toThrow('engine_runtime_policy_changed');
+    expect(() => assertEnginePolicyCurrent(bound, env)).toThrow('engine_runtime_policy_changed');
+    expect(() => configuredEngineSpendPolicy({ ...scoped, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...next, qaWorkerDispatch: undefined,
+      engineProfile: { ...next.engineProfile, hostedLocationsRepairPolicy: undefined, materialFunctionPolicy: undefined, storyComparisonPolicy: undefined } }) }))
+      .toThrow('engine_requirement_shape_qa_scope_required');
+
+    for (const [key, value] of Object.entries(scoped)) vi.stubEnv(key, value);
+    runtime.query.mockResolvedValue([{ safe: true }]);
+    runtime.slots.mockResolvedValue(5);
+    runtime.parents.mockResolvedValue(1);
+    runtime.bucket.mockResolvedValue({ data: { public: false } });
+    expect(await (await GET()).json()).toMatchObject({ qaScope: true, payment: 'fake', maxOrders: 6, availableOrders: 1,
+      spendPolicy: { storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1 } });
   });
 
   it('makes no database or bucket request when a staging deployment points to the wrong project', async () => {

@@ -14,7 +14,7 @@ import { calibrationSelfCheckWireSchema } from './storyboard-calibration';
 import { momentWholeBookDraftSchema, ownedMomentWholeBookDraftSchema, storyboardMomentsSchema, drawnInstantWholeBookDraftSchema,
   ownedDrawnInstantWholeBookDraftSchema, drawnInstantMomentsSchema } from './storyboard-moments';
 import { selfCheckWireSchema } from './storyboard-self-check';
-import { claimBasisMomentsSchema, claimBasisFrameSchema } from './storyboard-claim-basis';
+import { claimBasisMomentsSchema, claimBasisFrameSchema, withRequirementShape } from './storyboard-claim-basis';
 import { presenceMomentsSchema, presenceFrameSchema } from './storyboard-presence';
 import { createPersonalStoryProvider } from './story-openai';
 import { createStoryEditorProvider } from './story-editor-openai';
@@ -64,6 +64,8 @@ export function personalBookProviderSchema(call: BookVisualCall) {
   if(engine?.sourceConcurrency&&(call.context.presenceContract!==true||call.context.stateParityContract!==true))throw new BookProviderError('book_provider_context');
   if (engine?.sceneRelations && (!engine.sourceConcurrency || !call.context.instanceDistinctionContract ||
       !call.context.calibrationContract || call.stage === 'review' && !call.context.reviewImpactPolicy)) throw new BookProviderError('book_provider_context');
+  // storyboard-requirement-shape/v1 shapes the claim basis's planner requirement, so the planner wire needs that contract.
+  if (engine?.requirementShape && call.stage === 'storyboard' && call.context.claimBasisContract !== true) throw new BookProviderError('book_provider_context');
   const located = <T extends z.AnyZodObject>(draft: T): T => {
     const schema = call.context.instanceDistinctionContract ? withLocationPopulations(draft) : draft;
     const material=engine?.materialFunction?withMaterialFunction(schema, engine.materialFunctionPolicy):schema;
@@ -82,7 +84,9 @@ export function personalBookProviderSchema(call: BookVisualCall) {
   if (call.stage === 'storyboard' && call.context.momentContract && call.context.drawnInstantContract) {
     // Opt-in drawn-instant contract: exactly the moments shape below, with actorStates in every depicted instant.
     const draft = located(call.context.actorOwnedAppearance ? ownedDrawnInstantWholeBookDraftSchema : drawnInstantWholeBookDraftSchema);
-    return withSelfCheck(draft.extend({
+    // storyboard-requirement-shape/v1: the claim-basis frames' requirement element only; absent, the exact existing schema.
+    const shaped = <T extends z.AnyZodObject>(schema: T): T => engine?.requirementShape ? withRequirementShape(schema) : schema;
+    return shaped(withSelfCheck(draft.extend({
       plan: draft.shape.plan.extend({
         pages: z.array(draft.shape.plan.shape.pages.element.omit({ pageNumber: true })).length(count + 1),
         continuity: draft.shape.plan.shape.continuity.extend({
@@ -97,7 +101,7 @@ export function personalBookProviderSchema(call: BookVisualCall) {
       moments: call.context.presenceContract ? presenceMomentsSchema.extend({ frames: z.array(presenceFrameSchema).length(count + 1) })
         : call.context.claimBasisContract ? claimBasisMomentsSchema.extend({ frames: z.array(claimBasisFrameSchema).length(count + 1) })
         : drawnInstantMomentsSchema.extend({ frames: z.array(drawnInstantMomentsSchema.shape.frames.element).length(count + 1) }),
-    }));
+    })));
   }
   if (call.stage === 'storyboard' && call.context.momentContract) {
     // Opt-in moments contract: same page-order metadata removal, plus one moments frame per page (cover first).

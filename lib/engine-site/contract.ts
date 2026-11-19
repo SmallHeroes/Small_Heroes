@@ -10,7 +10,7 @@ import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, ENGINE_HOSTED_RESPONSES_W
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_REPAIR_STEPS } from './hosted-locations-policy';
 import { engineImageModelPolicySchema } from './image-model-policy';
 import {localAttemptExtensionPolicySchema} from './local-attempt-extension-policy';
-import { ENTITY_MATERIAL_FUNCTION_V2 } from '@/lib/personal-wizard/engine-continuity-contracts';
+import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { SOURCE_CONCURRENCY_VERSION } from '@/lib/personal-wizard/storyboard-source-concurrency';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 
@@ -73,6 +73,8 @@ export const engineOrderAuthoritySchema = z.object({
   materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: the historical comparison wire and rule. */
   storyComparisonPolicy: z.literal(STORY_COMPARISON_IMPACT_V1).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation. Absent: the historical flat planner requirement wire. */
+  storyboardRequirementShapePolicy: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
   /** Opus author through Message Batches (polled across invocations). Only within the current customer bundle. */
   authorTransport: z.literal(ENGINE_AUTHOR_BATCH).optional(),
   sourceRevision: z.string().regex(/^[a-f0-9]{40}$/),
@@ -106,6 +108,8 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['materialFunctionPolicy'], message: 'material_function_current_engine_only' });
   if (value.storyComparisonPolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyComparisonPolicy'], message: 'story_comparison_current_engine_only' });
+  if (value.storyboardRequirementShapePolicy !== undefined && !current)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRequirementShapePolicy'], message: 'requirement_shape_current_engine_only' });
   if (value.hostedResponsesWaitPolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['hostedResponsesWaitPolicy'], message: 'hosted_wait_current_engine_only' });
   if (value.hostedLocationsRepairPolicy && (!current || !usesCorrectedLocationSpatialDirection(value) ||
