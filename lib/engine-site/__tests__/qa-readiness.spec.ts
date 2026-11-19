@@ -8,6 +8,8 @@ import { engineOrderAuthoritySchema } from '../contract';
 import { enginePreparationContracts } from '../storyboard-concurrency-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
+import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
+import { engineRefusalRepairAvailable } from '../storyboard-refusal-repair-policy';
 import { authority } from './fixtures';
 import { syntheticEngineActivationEnv, syntheticEngineQaEnv } from './synthetic-order';
 
@@ -201,6 +203,48 @@ describe('isolated Wizard QA read-only readiness', () => {
     runtime.bucket.mockResolvedValue({ data: { public: false } });
     expect(await (await GET()).json()).toMatchObject({ qaScope: true, payment: 'fake', maxOrders: 6, availableOrders: 1,
       spendPolicy: { storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1 } });
+  });
+
+  it('pins the compile-refusal repair to the queue-scoped QA profile: same slots and limits, a new digest, only new orders get it', async () => {
+    setQaEnvironment();
+    const parsed = JSON.parse(process.env.ENGINE_SITE_SPEND_POLICY!);
+    const former = { ...parsed, qaWorkerDispatch: ENGINE_QA_QUEUE_DISPATCH, engineProfile: { ...parsed.engineProfile,
+      hostedLocationsRepairPolicy: ENGINE_HOSTED_LOCATIONS_REPAIR, materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1,
+      storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1 } };
+    const env = { ...syntheticEngineActivationEnv(), ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake',
+      ENGINE_SITE_QA_MAX_ORDERS: '7', GENERATION_SECRET: 'SYNTHETIC_GENERATION_KEY', VERCEL_DEPLOYMENT_ID: 'dpl_synthetic',
+      ENGINE_SITE_SPEND_POLICY: JSON.stringify(former) };
+    const before = configuredEngineSpendPolicy(env);
+    const next = { ...former, engineProfile: { ...former.engineProfile, storyboardRefusalRepairPolicy: STORYBOARD_REFUSAL_REPAIR_VERSION } };
+    const scoped = { ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(next) };
+    const after = configuredEngineSpendPolicy(scoped);
+    // No new slot, cap or call: the repair uses the order's reserved first base repair slot and its review.
+    expect(engineOrderSteps(after)).toEqual(engineOrderSteps(before));
+    expect(enginePolicyDigest(after)).not.toBe(enginePolicyDigest(before));
+    const base = authority();
+    const order = (policy: typeof after) => engineOrderAuthoritySchema.parse({ ...base, ...engineProfileAuthority(policy), sourceRevision: policy.sourceRevision,
+      policySha256: enginePolicyDigest(policy), budget: { ...base.budget, maximumMicroUsd: 12_000_000, maximumCalls: 121, steps: engineOrderSteps(policy) } });
+    const bound = order(after), old = order(before);
+    expect(bound.storyboardRefusalRepairPolicy).toBe(STORYBOARD_REFUSAL_REPAIR_VERSION);
+    expect([engineRefusalRepairAvailable(bound), engineRefusalRepairAvailable(old)]).toEqual([true, false]);
+    // A planner-side contract it is not: the preparation contracts (and so every planner and review wire input) are the same.
+    expect(enginePreparationContracts(bound)).toEqual(enginePreparationContracts(old));
+    expect(engineOrderAuthoritySchema.safeParse({ ...base, storyboardRefusalRepairPolicy: STORYBOARD_REFUSAL_REPAIR_VERSION }).success).toBe(false);
+    expect(engineOrderAuthoritySchema.safeParse({ ...bound, storyboardRefusalRepairPolicy: 'storyboard-compile-refusal-repair/v0' }).success).toBe(false);
+    expect(() => assertEnginePolicyCurrent(bound, scoped)).not.toThrow();
+    expect(() => assertEnginePolicyCurrent({ ...bound, storyboardRefusalRepairPolicy: undefined }, scoped)).toThrow('engine_runtime_policy_changed');
+    expect(() => assertEnginePolicyCurrent(old, scoped)).toThrow('engine_runtime_policy_changed');
+    expect(() => configuredEngineSpendPolicy({ ...scoped, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...next, qaWorkerDispatch: undefined,
+      engineProfile: { ...next.engineProfile, hostedLocationsRepairPolicy: undefined, materialFunctionPolicy: undefined, storyComparisonPolicy: undefined,
+        storyboardRequirementShapePolicy: undefined } }) })).toThrow('engine_refusal_repair_qa_scope_required');
+
+    for (const [key, value] of Object.entries(scoped)) vi.stubEnv(key, value);
+    runtime.query.mockResolvedValue([{ safe: true }]);
+    runtime.slots.mockResolvedValue(6);
+    runtime.parents.mockResolvedValue(1);
+    runtime.bucket.mockResolvedValue({ data: { public: false } });
+    expect(await (await GET()).json()).toMatchObject({ qaScope: true, payment: 'fake', maxOrders: 7, availableOrders: 1,
+      spendPolicy: { storyboardRefusalRepairPolicy: STORYBOARD_REFUSAL_REPAIR_VERSION, storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1 } });
   });
 
   it('makes no database or bucket request when a staging deployment points to the wrong project', async () => {

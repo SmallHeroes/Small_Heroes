@@ -18,6 +18,7 @@ import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAI
 import { LOCATION_SHEET_PROJECTION_V2 } from '@/lib/personal-wizard/location-sheet-projection';
 import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
+import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
 import { SOURCE_CONCURRENCY_VERSION as ENGINE_SOURCE_CONCURRENCY_POLICY } from '@/lib/personal-wizard/storyboard-source-concurrency';
 
 export const ENGINE_RECIPE_VERSION = 'engine-site-native-production/v1';
@@ -37,13 +38,15 @@ export const engineSpendPolicySchema = z.object({
     materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(),
     storyComparisonPolicy: z.literal(STORY_COMPARISON_IMPACT_V1).optional(),
     storyboardRequirementShapePolicy: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
+    storyboardRefusalRepairPolicy: z.literal(STORYBOARD_REFUSAL_REPAIR_VERSION).optional(),
   }).strict().optional(),
 }).strict();
 export type EngineSpendPolicy = z.infer<typeof engineSpendPolicySchema>;
 /** Exact authority fields a policy's profile adds to every new order (the profile names its own bundle version). */
 export function engineProfileAuthority(policy: EngineSpendPolicy) {
   if (!policy.engineProfile) return {};
-  const { hostedResponsesWaitPolicy, hostedLocationsRepairPolicy, materialFunctionPolicy, storyComparisonPolicy, storyboardRequirementShapePolicy } = policy.engineProfile;
+  const { hostedResponsesWaitPolicy, hostedLocationsRepairPolicy, materialFunctionPolicy, storyComparisonPolicy, storyboardRequirementShapePolicy,
+    storyboardRefusalRepairPolicy } = policy.engineProfile;
   return { currentEngine: policy.engineProfile.version, authorTransport: ENGINE_AUTHOR_BATCH,
     responseSchemaPolicy: ENGINE_RESPONSE_SCHEMA_POLICY, storyboardBindingPolicy: ENGINE_STORYBOARD_BINDING,
     locationSheetPolicy: LOCATION_SHEET_PROJECTION_V2, storyboardConcurrencyPolicy: ENGINE_SOURCE_CONCURRENCY_POLICY,
@@ -52,7 +55,8 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
     ...(hostedLocationsRepairPolicy ? { hostedLocationsRepairPolicy } : {}),
     ...(materialFunctionPolicy ? { materialFunctionPolicy } : {}),
     ...(storyComparisonPolicy ? { storyComparisonPolicy } : {}),
-    ...(storyboardRequirementShapePolicy ? { storyboardRequirementShapePolicy } : {}) } as const;
+    ...(storyboardRequirementShapePolicy ? { storyboardRequirementShapePolicy } : {}),
+    ...(storyboardRefusalRepairPolicy ? { storyboardRefusalRepairPolicy } : {}) } as const;
 }
 /** `currentEngine`: the bundle's slots (`true` is v1). The typed correction bundles replace the legacy prep_storyboard_0 pair. */
 export function engineRecipeSteps(options?: { initialStoryboardRecovery?: true; currentEngine?: true | EngineCurrentVersion;
@@ -121,6 +125,8 @@ export function configuredEngineSpendPolicy(env: Readonly<Record<string, string 
     engineSiteFail('engine_story_comparison_qa_scope_required');
   if (policy.engineProfile?.storyboardRequirementShapePolicy && !policy.qaWorkerDispatch)
     engineSiteFail('engine_requirement_shape_qa_scope_required');
+  if (policy.engineProfile?.storyboardRefusalRepairPolicy && !policy.qaWorkerDispatch)
+    engineSiteFail('engine_refusal_repair_qa_scope_required');
   if (policy.engineProfile?.hostedLocationsRepairPolicy && (!policy.qaWorkerDispatch ||
       !usesCorrectedLocationSpatialDirection({ currentEngine: policy.engineProfile.version })))
     engineSiteFail('engine_hosted_locations_repair_scope');
@@ -141,7 +147,7 @@ export function assertEnginePolicyCurrent(authority: EngineOrderAuthority, env: 
   if (authority.policySha256 !== enginePolicyDigest(policy) || authority.sourceRevision !== policy.sourceRevision)
     engineSiteFail('engine_runtime_policy_changed');
   const profile = engineProfileAuthority(policy) as Record<string, unknown>;
-  for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy', 'hostedResponsesWaitPolicy', 'hostedLocationsRepairPolicy', 'materialFunctionPolicy', 'storyComparisonPolicy', 'storyboardRequirementShapePolicy'] as const)
+  for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy', 'hostedResponsesWaitPolicy', 'hostedLocationsRepairPolicy', 'materialFunctionPolicy', 'storyComparisonPolicy', 'storyboardRequirementShapePolicy', 'storyboardRefusalRepairPolicy'] as const)
     if (canonicalHash(authority[key] ?? null) !== canonicalHash(profile[key] ?? null)) engineSiteFail('engine_runtime_policy_changed');
   digestSchema.parse(authority.policySha256);
 }

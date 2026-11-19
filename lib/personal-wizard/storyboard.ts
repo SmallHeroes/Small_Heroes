@@ -39,7 +39,8 @@ import { STORYBOARD_PRESERVATION_VERSION, PRESERVATION_STORYBOARD_ADDENDUM, asse
 import { SCENE_LOCATION_CONTRACT_VERSION, SCENE_LOCATION_STORYBOARD_ADDENDUM } from './storyboard-scene-location';
 import { COMPILER_RULES_CONTRACT_VERSION, COMPILER_RULES_STORYBOARD_ADDENDUM } from './storyboard-compiler-rules';
 import { STORYBOARD_REPAIR_VERSION, REPAIR_STORYBOARD_ADDENDUM, STORYBOARD_ATTEMPT_EXTENSION_V2, STORYBOARD_BOUND_REPAIR_VERSION, assertStoryboardRepair,
-  storyboardRepairFindings, BOUND_REPAIR_SCOPE_ADDENDUM, type StoryboardRepair } from './storyboard-repair';
+  storyboardRepairFindings, BOUND_REPAIR_SCOPE_ADDENDUM, type StoryboardRepair, STORYBOARD_REFUSAL_REPAIR_VERSION, REFUSAL_REPAIR_STORYBOARD_ADDENDUM,
+  isRefusalRepair, type AnyStoryboardRepair, type StoryboardRepairFinding } from './storyboard-repair';
 import { boundRepairScope, boundRepairChangeScope, assertBoundRepairScope, type BoundRepairScope } from './storyboard-bound-repair-scope';
 import { VISIBLE_MOMENT_CONTRACT_VERSION, VISIBLE_MOMENT_STORYBOARD_ADDENDUM } from './storyboard-visible-moment';
 import { STORYBOARD_SELF_CHECK_VERSION, STORYBOARD_SELF_CHECK_NAMES_VERSION, STORYBOARD_SELF_CHECK_SOURCE_SPANS_VERSION, SELF_CHECK_STORYBOARD_ADDENDUM, selfCheckSchema, validateStoryboardSelfCheck,
@@ -68,6 +69,9 @@ const withoutSelfCheck = (draft: unknown) => { const { selfCheck: _selfCheck, ..
 const PLAN_CHECKS = ['approved_facts', 'child_agency', 'companion_role', 'resilience', 'causal_adventure'] as const;
 const storyboardWriterResultSchema = z.union([anyPersonalStoryResultSchema, currentSimpleStoryResultSchema]);
 type Source = ReturnType<typeof preparePersonalStoryboard>;
+/** A compile-refusal repair's re-derived parent: the refused answer, its code, its source link and the attempt chain that records it. */
+type RefusedPlan = { parentSourceDigest: string; draft: unknown; code: string; chain: ChainAttempt[];
+  target: { parentStoryboardDigest: string; review: unknown }; parentCompile?: StoryboardRepair['parentCompile'] };
 type Compiled = ReturnType<typeof compileWholeBookDraft>;
 type BookData = {
   version: typeof PERSONAL_STORYBOARD_VERSION;
@@ -150,7 +154,7 @@ const contextDigestOf = (contracts: string[], target: { parentStoryboardDigest: 
 
 /** Offline/archive diagnostic bridge. Current operations use the strict wrapper below. */
 export function preparePersonalStoryboard(request: unknown, writerResult: unknown, options: PersonalWizardOptions, actorOwnedAppearance?: true, momentContract?: true,
-  landmarkKindContract?: true, preservation?: StoryboardPreservation, sceneLocationContract?: true, compilerRulesContract?: true, repair?: StoryboardRepair,
+  landmarkKindContract?: true, preservation?: StoryboardPreservation, sceneLocationContract?: true, compilerRulesContract?: true, repair?: AnyStoryboardRepair,
   drawnInstantContract?: true, visibleMomentContract?: true, selfCheckContract?: true, reviewImpactPolicy?: true, claimBasisContract?: true,
   calibrationContract?: true, presenceContract?: true, stateParityContract?: true, instanceDistinctionContract?: true, engineContinuity?: EngineContinuityOptions, existingChildAppearance?: ExistingChildAppearance) {
   // An existing child appearance admits no repair or preservation, except exactly one bound repair (storyboard-bound-repair/v1) of the bound
@@ -249,7 +253,8 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
   const contracts = contractVersions({ actorOwnedAppearance, momentContract, landmarkKindContract, sceneLocationContract, compilerRulesContract,
     drawnInstantContract, visibleMomentContract, selfCheckContract, reviewImpactPolicy, preservation, claimBasisContract, calibrationContract, presenceContract, stateParityContract,
     instanceDistinctionContract, engineContinuity });
-  const held = repair === undefined ? undefined : (() => {
+  const ordinaryRepair = repair !== undefined && !isRefusalRepair(repair) ? repair : undefined;
+  const held = ordinaryRepair === undefined ? undefined : ((repair: StoryboardRepair) => {
     const added = new Set(repair.addedContracts ?? []);
     if (added.has('drawnInstantContract') && drawnInstantContract !== true) fail('repair_policy');
     if (added.has('visibleMomentContract') && visibleMomentContract !== true) fail('repair_policy');
@@ -303,7 +308,7 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
     // An owner's bounded extension (storyboard-attempt-extension/v1): exactly one attempt above the base ceiling, only once the base ceiling
     // is spent (never earlier, never a reset), under the recovery rule; it is bound in the source digest and this attempt's context. A further
     // owner extension (v2) is exactly one attempt above the extension the parent attempt used, which it names, only once that one is spent.
-    const extension = repair.extension, ancestor = repair.parentRepair?.extension;
+    const extension = repair.extension, ancestor = repair.parentRepair && !isRefusalRepair(repair.parentRepair) ? repair.parentRepair.extension : undefined;
     if (extension && (!selfCheckContract || (extension.version === STORYBOARD_ATTEMPT_EXTENSION_V2
       ? !ancestor || canonicalJson(extension.previous) !== canonicalJson(ancestor) || chain.length !== ancestor.maxAttempts
       : extension.maxAttempts !== STORYBOARD_MAX_ATTEMPTS + 1 || chain.length !== STORYBOARD_MAX_ATTEMPTS)))
@@ -344,6 +349,45 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
       ...(repair.addedContracts ? { addedContracts: [...repair.addedContracts] } : {}), ...(contractFindings ? { contractFindings } : {}),
       ...(repair.parentCompile ? { parentCompile: { ...repair.parentCompile } } : {}), ...(extension ? { extension: { ...extension } } : {}),
       ...(repair.binding ? { binding: repair.binding } : {}), ...(boundScope ? { boundScope } : {}), ...(typedFindings ? { typedFindings } : {}) };
+  })(ordinaryRepair);
+  // A compile-refusal repair (storyboard-compile-refusal-repair/v1): its source link and its refusal are re-derived here, never trusted. The
+  // refused answer is the stage's first attempt (its chain records it with the refusal as its one finding), so this is a targeted correction.
+  const refusalRepair = repair !== undefined && isRefusalRepair(repair) ? repair : undefined;
+  const refused: RefusedPlan | undefined = refusalRepair === undefined ? undefined : ((): RefusedPlan => {
+    let parentSource: Source;
+    try {
+      parentSource = preparePersonalStoryboard(request, writerResult, options, actorOwnedAppearance, momentContract, landmarkKindContract, undefined,
+        sceneLocationContract, compilerRulesContract, undefined, drawnInstantContract, visibleMomentContract, selfCheckContract, reviewImpactPolicy,
+        claimBasisContract, calibrationContract, presenceContract, stateParityContract, instanceDistinctionContract, engineContinuity);
+    } catch (error) { throw Object.assign(new Error('personal_storyboard_refusal_repair_binding'), { cause: error }); }
+    if (parentSource.sourceDigest !== refusalRepair.parentSourceDigest) fail('refusal_repair_binding');
+    let code: unknown;
+    try {
+      if (refusalRepair.parentCompile) compilePersonalStoryboard(parentSource, structuredClone(refusalRepair.draft), refusalRepair.parentCompile);
+      else compilePersonalStoryboard(parentSource, structuredClone(refusalRepair.draft));
+    } catch (error) { code = error instanceof Error ? error.message : null; }
+    if (code === undefined) fail('refusal_repair_not_refused');
+    if (code !== refusalRepair.code) fail('refusal_repair_binding');
+    const parentRecovery = recoveryOf.get(parentSource) ?? fail('refusal_repair_binding');
+    const findings: StoryboardRepairFinding[] = [{ scope: 'book', category: 'compile_refusal', verdict: 'contradiction', observation: refusalRepair.code }];
+    const candidateDigest = digest({ version: STORYBOARD_REFUSAL_REPAIR_VERSION, draft: refusalRepair.draft });
+    const chain: ChainAttempt[] = [...parentRecovery.chain, { storyboardDigest: candidateDigest, contextDigest: parentRecovery.context,
+      contracts: parentRecovery.contracts, draft: structuredClone(refusalRepair.draft), findings }];
+    const target = { parentStoryboardDigest: candidateDigest, review: { refusal: STORYBOARD_REFUSAL_REPAIR_VERSION, code: refusalRepair.code } };
+    if (selfCheckContract) {
+      try {
+        const state = recoveryState(chainAttempts(chain), { maxAttempts: STORYBOARD_MAX_ATTEMPTS });
+        if (state.mode !== 'targeted_correction') fail('refusal_repair_policy');
+        assertNextAttempt(state, { contextDigest: contextDigestOf(contracts, target, null), diagnosisDigest: null });
+      } catch (error) {
+        if (error instanceof StageRecoveryError) fail(`repair_recovery_${error.code}`);
+        throw error;
+      }
+    }
+    // An ordinary repair above it finds no typed findings of an earlier review here (the refusal had no review).
+    priorTypedOf.set(refusalRepair, null);
+    return { parentSourceDigest: refusalRepair.parentSourceDigest, draft: structuredClone(refusalRepair.draft), code: refusalRepair.code, chain, target,
+      ...(refusalRepair.parentCompile ? { parentCompile: { ...refusalRepair.parentCompile } } : {}) };
   })();
   const sourceDigest = digest({ version: PERSONAL_STORYBOARD_VERSION, optionsFingerprint: prepared.accepted.optionsFingerprint,
     request: prepared.accepted.canonical, companionAuthority: prepared.brief.companion, companionVisualAuthority,
@@ -371,6 +415,8 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
       ...(held.addedContracts ? { addedContracts: held.addedContracts } : {}), ...(held.diagnosis ? { diagnosis: diagnosisDigest(held.diagnosis) } : {}),
       ...(held.parentCompile ? { parentCompile: held.parentCompile } : {}), ...(held.extension ? { extension: held.extension } : {}),
       ...(held.binding ? { binding: held.binding } : {}), ...(held.boundScope ? { changeScope: held.boundScope } : {}) } } : {}),
+    ...(refused ? { storyboardRefusalRepair: { version: STORYBOARD_REFUSAL_REPAIR_VERSION, parentSourceDigest: refused.parentSourceDigest,
+      draft: digest(refused.draft), code: refused.code, ...(refused.parentCompile ? { parentCompile: refused.parentCompile } : {}) } } : {}),
     ...('editing' in result ? { editing: result.editing } : {}), ...(result.planning ? { planning: result.planning } : {}),
     ...('simpleSource' in result ? { simpleSourceEvidence: simpleStoryboardSourceEvidence(result) } : {}) });
   const source = {
@@ -396,6 +442,8 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
       ...(held.parentRepair ? { parentRepair: held.parentRepair } : {}), ...(held.addedContracts ? { addedContracts: held.addedContracts } : {}),
       ...(held.parentCompile ? { parentCompile: held.parentCompile } : {}), ...(held.extension ? { extension: held.extension } : {}),
       ...(held.binding ? { binding: held.binding } : {}) } } : {}),
+    ...(refused ? { refusalRepair: { refusal: STORYBOARD_REFUSAL_REPAIR_VERSION, parentSourceDigest: refused.parentSourceDigest, draft: refused.draft,
+      code: refused.code, ...(refused.parentCompile ? { parentCompile: refused.parentCompile } : {}) } } : {}),
     ...(held?.boundScope ? { boundRepairScope: held.boundScope } : {}),
     brief: prepared.brief, companionVisualAuthority, companionDescription: companionVisualAuthority.description,
     ...(companionScale ? { companionScale } : {}),
@@ -415,7 +463,7 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
       excludedSubjects: prepared.brief.excludedSubjects, resilienceMode: prepared.brief.resilienceMode,
       // Under the claim basis a repair carries the narrative plan only when its held review held a check that judges the plan (the previous
       // storyboard already embodies it, and the review still reads it); otherwise exactly as before.
-      ...(claimBasisContract && held && !held.findings.some(f => f.scope === 'book' && (PLAN_CHECKS as readonly string[]).includes(f.category))
+      ...(claimBasisContract && (refused || held && !held.findings.some(f => f.scope === 'book' && (PLAN_CHECKS as readonly string[]).includes(f.category)))
         ? {} : { narrativePlan: result.plan }),
       length: { narrativeSpreads: story.pages.length, displayPages: result.displayPages },
       ...(prior ? { priorApprovedStoryboard: { version: STORYBOARD_PRESERVATION_VERSION, parentStoryboardDigest: prior.parentStoryboardDigest, storyboard: prior.draft } } : {}),
@@ -427,12 +475,15 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
         ...(held.repeated ? { repeatedReferences: held.repeated } : {}),
         ...(held.contractFindings ? { contractFindings: held.contractFindings } : {}),
         ...(held.diagnosis ? { diagnosis: held.diagnosis } : {}), ...(held.boundScope ? { changeScope: boundRepairChangeScope(held.boundScope) } : {}) } } : {}),
+      // A compile-refusal repair: the refused answer (under the claim basis without its own self-check, as a held one), its code and its source.
+      ...(refused ? { priorRefusedStoryboard: { version: STORYBOARD_REFUSAL_REPAIR_VERSION, parentSourceDigest: refused.parentSourceDigest,
+        storyboard: claimBasisContract ? withoutSelfCheck(refused.draft) : refused.draft, refusal: { code: refused.code } } } : {}),
     },
   };
   sources.set(source, canonicalJson(source));
   const ownDiagnosis = held?.diagnosis ?? null;
-  recoveryOf.set(source, { chain: held?.chain ?? [], diagnosis: ownDiagnosis, contracts,
-    context: contextDigestOf(contracts, repair, ownDiagnosis ? diagnosisDigest(ownDiagnosis) : null) });
+  recoveryOf.set(source, { chain: held?.chain ?? refused?.chain ?? [], diagnosis: ownDiagnosis, contracts,
+    context: contextDigestOf(contracts, refused ? refused.target : ordinaryRepair, ownDiagnosis ? diagnosisDigest(ownDiagnosis) : null) });
   return source;
 }
 
@@ -444,7 +495,7 @@ function parentStoryboardDigest(request: unknown, writerResult: unknown, options
 /** New/current operation: an archive or stripped receipt is never current evidence. */
 export function prepareCurrentPersonalStoryboard(request: unknown, writerResult: unknown, options: PersonalWizardOptions, actorOwnedAppearance?: true,
   momentContract?: true, landmarkKindContract?: true, preservation?: StoryboardPreservation, sceneLocationContract?: true, compilerRulesContract?: true,
-  repair?: StoryboardRepair, drawnInstantContract?: true, visibleMomentContract?: true, selfCheckContract?: true, reviewImpactPolicy?: true,
+  repair?: AnyStoryboardRepair, drawnInstantContract?: true, visibleMomentContract?: true, selfCheckContract?: true, reviewImpactPolicy?: true,
   claimBasisContract?: true, calibrationContract?: true, presenceContract?: true, stateParityContract?: true, instanceDistinctionContract?: true, engineContinuity?: EngineContinuityOptions, existingChildAppearance?: ExistingChildAppearance) {
   return preparePersonalStoryboard(request, admitCurrentStoryboardStory(request, writerResult, options), options, actorOwnedAppearance, momentContract,
     landmarkKindContract, preservation, sceneLocationContract, compilerRulesContract, repair, drawnInstantContract, visibleMomentContract,
@@ -811,7 +862,7 @@ export function personalStoryboardFrame(book: PersonalStoryboard, rawReview: unk
   const source = assertBook(book);
   if (!current) return fail('current_source_required');
   const currentSource = preparePersonalStoryboard(current.request, current.writerResult, current.options, source.actorOwnedAppearance, source.momentContract,
-    source.landmarkKindContract, source.preservation, source.sceneLocationContract, source.compilerRulesContract, source.repair, source.drawnInstantContract,
+    source.landmarkKindContract, source.preservation, source.sceneLocationContract, source.compilerRulesContract, source.repair ?? source.refusalRepair, source.drawnInstantContract,
     source.visibleMomentContract, source.selfCheckContract, source.reviewImpactPolicy, source.claimBasisContract, source.calibrationContract,
     source.presenceContract, source.stateParityContract, source.instanceDistinctionContract, source.engineContinuity, source.existingChildAppearance);
   if (currentSource.sourceDigest !== book.sourceDigest) fail('stale_book');
@@ -868,7 +919,7 @@ export function currentPersonalStoryboardFrame(book: PersonalStoryboard, rawRevi
   if (!current) return fail('current_source_required');
   admitCurrentStoryboardStory(source.request, source.result, current.options);
   const admitted = prepareCurrentPersonalStoryboard(current.request, current.writerResult, current.options, source.actorOwnedAppearance, source.momentContract,
-    source.landmarkKindContract, source.preservation, source.sceneLocationContract, source.compilerRulesContract, source.repair, source.drawnInstantContract,
+    source.landmarkKindContract, source.preservation, source.sceneLocationContract, source.compilerRulesContract, source.repair ?? source.refusalRepair, source.drawnInstantContract,
     source.visibleMomentContract, source.selfCheckContract, source.reviewImpactPolicy, source.claimBasisContract, source.calibrationContract,
     source.presenceContract, source.stateParityContract, source.instanceDistinctionContract, source.engineContinuity, source.existingChildAppearance);
   if (admitted.sourceDigest !== book.sourceDigest) fail('stale_book');
@@ -878,7 +929,7 @@ export function currentPersonalStoryboardFrame(book: PersonalStoryboard, rawRevi
 
 /** Opt-in moments contract adds its addendum and schema; otherwise the exact existing instruction/schema. */
 export const storyboardInstructions = (source: { actorOwnedAppearance?: true; momentContract?: true; landmarkKindContract?: true; preservation?: unknown;
-  sceneLocationContract?: true; compilerRulesContract?: true; repair?: unknown; drawnInstantContract?: true; visibleMomentContract?: true;
+  sceneLocationContract?: true; compilerRulesContract?: true; repair?: unknown; refusalRepair?: unknown; drawnInstantContract?: true; visibleMomentContract?: true;
   selfCheckContract?: true; claimBasisContract?: true; calibrationContract?: true; presenceContract?: true; stateParityContract?: true;
   instanceDistinctionContract?: true; engineContinuity?: EngineContinuityOptions; existingChildAppearance?: ExistingChildAppearance; boundRepairScope?: BoundRepairScope }) => {
   if (source.stateParityContract !== undefined && (source.stateParityContract !== true || source.calibrationContract !== true ||
@@ -900,7 +951,8 @@ export const storyboardInstructions = (source: { actorOwnedAppearance?: true; mo
   + (source.engineContinuity?.sourceConcurrency?'\n'+SOURCE_CONCURRENCY_PLANNER_ADDENDUM:'')
   + (source.engineContinuity?.sceneRelations ? '\n' + sceneRelationsPlannerInstructions(source.engineContinuity.workpieceEdges) : '')
   + (source.existingChildAppearance ? '\n' + EXISTING_CHILD_APPEARANCE_INSTRUCTION : '')
-  + (source.repair ? '\n' + REPAIR_STORYBOARD_ADDENDUM + (source.boundRepairScope ? '\n' + BOUND_REPAIR_SCOPE_ADDENDUM : '') : '');
+  + (source.repair ? '\n' + REPAIR_STORYBOARD_ADDENDUM + (source.boundRepairScope ? '\n' + BOUND_REPAIR_SCOPE_ADDENDUM : '') : '')
+  + (source.refusalRepair ? '\n' + REFUSAL_REPAIR_STORYBOARD_ADDENDUM : '');
 };
 /** The drawn-instant addendum under the claim basis: its completeness rule stated for visible entities (replaced, never contradicted). */
 function claimBasisDrawnInstantAddendum(concurrency?:true) {

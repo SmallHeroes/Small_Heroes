@@ -13,7 +13,10 @@ import { runSimpleStoryboardDiagnostic } from '@/lib/personal-wizard/simple-stor
 import { personalBookProviderPayload,decodePersonalBookProviderOutput } from '@/lib/personal-wizard/book-openai';
 import { STORYBOARD_REVIEW_CAPACITY } from '@/lib/personal-wizard/storyboard-review-capacity';
 import type { ExistingChildAppearance } from '@/lib/personal-wizard/existing-child-appearance';
-import { STORYBOARD_BOUND_REPAIR_VERSION, type StoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
+import { STORYBOARD_BOUND_REPAIR_VERSION, isRefusalRepair, isCompileRefusalCode, type StoryboardRepair, type AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
+import { EngineSiteError } from './contract';
+import { engineErrorChain, trustedIdentifier } from './failure-diagnosis';
+import { engineRefusalRepairAvailable, chainHasRefusalRepair, ENGINE_REFUSAL_REPAIR_STEP } from './storyboard-refusal-repair-policy';
 import { ENGINE_BOUND_REPAIR_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP } from './storyboard-binding-policy';
 import { prepareSolWritingWire } from '@/scripts/personal-sol-writing-transport';
 import { createEngineStoryApiSource,simpleAnthropicDispatch } from './story-api-source';
@@ -31,11 +34,19 @@ import { isCurrentCustomerEngine, usesTypedCustomerCorrections } from './current
 export type StorySnapshot={request:ReviewedPersonalBookRequest;options:PersonalWizardOptions};
 export const engineStoryboardSupported=(status:string)=>['review_supported','review_supported_with_notes'].includes(status);
 /** Complete untruncated schema/source, bounded only for the explicit owner-test repair slot. */
-export function localInitialRepairBody(authority:EngineOrderAuthority,call:SimpleStoryboardDiagnosticCall,repair:StoryboardRepair|undefined,step='initial_storyboard_repair_1'){
+export function localInitialRepairBody(authority:EngineOrderAuthority,call:SimpleStoryboardDiagnosticCall,anyRepair:AnyStoryboardRepair|undefined,step='initial_storyboard_repair_1'){
+ // A compile-refusal repair uses only the first base repair slot, and any chain containing one only this order's own refusal-repair policy.
+ if(chainHasRefusalRepair(anyRepair)&&!engineRefusalRepairAvailable(authority)||isRefusalRepair(anyRepair)&&step!==ENGINE_REFUSAL_REPAIR_STEP)
+  engineSiteFail('engine_initial_repair_authority');
+ const repair=isRefusalRepair(anyRepair)?undefined:anyRepair;
+ if(isRefusalRepair(anyRepair)){
+  if(call.stage!=='storyboard'||call.maxOutputTokens>50_000||authority.budget.steps.find(s=>s.id===step)?.maximumMicroUsd!==LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD)engineSiteFail('engine_initial_repair_authority');
+ }else{
  const extended=(step==='initial_storyboard_repair_3'||step==='initial_storyboard_repair_4'&&authority.storyboardConcurrencyPolicy&&authority.storyboardAttemptExtension?.maxAttempts===5)&&authority.storyboardAttemptExtension&&repair?.extension&&canonicalHash(authority.storyboardAttemptExtension)===canonicalHash(repair.extension);
  // The current engine's bound repair uses the same complete repair wire and reserve as its base repairs.
  const bound=step===ENGINE_BOUND_REPAIR_STEP&&usesTypedCustomerCorrections(authority)&&repair?.binding===STORYBOARD_BOUND_REPAIR_VERSION;
  if(!(['initial_storyboard_repair_1','initial_storyboard_repair_2'].includes(step)&&repair?.binding===undefined||extended||bound)||!repair||call.stage!=='storyboard'||call.maxOutputTokens>50_000||(authority.purpose!=='test'&&!isCurrentCustomerEngine(authority))||authority.budget.steps.find(s=>s.id===step)?.maximumMicroUsd!==LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD)engineSiteFail('engine_initial_repair_authority');
+ }
  const body=personalBookProviderPayload(call,'gpt-6.1-sol');body.text.format.schema=compactSchemaDefinitions(body.text.format.schema);
  if(Buffer.byteLength(JSON.stringify({...body,background:true,store:false}))>LOCAL_INITIAL_REPAIR_WIRE_BYTES)engineSiteFail('engine_initial_repair_wire_limit');return body;
 }
@@ -92,22 +103,30 @@ export async function readEngineStorySource(runtime:EngineRuntime,snapshot:Story
  return {source,outcomes};
 }
 export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:StorySnapshot,source:Awaited<ReturnType<typeof prepareEngineStorySource>>['source'],
- ports:EngineProviderPorts,prefix:'initial'|'prep'|'initial_repair_1'|'initial_repair_2'|'initial_repair_3'|'initial_repair_4'|'bound_repair',existingChildAppearance?:ExistingChildAppearance,repair?:StoryboardRepair){
+ ports:EngineProviderPorts,prefix:'initial'|'prep'|'initial_repair_1'|'initial_repair_2'|'initial_repair_3'|'initial_repair_4'|'bound_repair',existingChildAppearance?:ExistingChildAppearance,anyRepair?:AnyStoryboardRepair){
+ // A compile-refusal repair is the first repair of the stage's first plan, in the first repair slot, under this order's own policy only.
+ if(chainHasRefusalRepair(anyRepair)&&!engineRefusalRepairAvailable(runtime.checkpoint.authority)||isRefusalRepair(anyRepair)&&(prefix!=='initial_repair_1'||existingChildAppearance))
+  engineSiteFail('engine_refusal_repair_authority');
+ const repair=isRefusalRepair(anyRepair)?undefined:anyRepair;
  // A bound repair exists only as the current engine's one repair of a held bound board: with its appearance, its marker and both slots.
  if((prefix==='bound_repair')!==(repair?.binding!==undefined)||prefix==='bound_repair'&&(!existingChildAppearance||repair?.binding!==STORYBOARD_BOUND_REPAIR_VERSION||
   !usesTypedCustomerCorrections(runtime.checkpoint.authority)||![ENGINE_BOUND_REPAIR_STEP,ENGINE_BOUND_REPAIR_REVIEW_STEP].every(id=>runtime.checkpoint.authority.budget.steps.some(s=>s.id===id))))
   engineSiteFail('engine_bound_repair_authority');
  if(prefix==='initial_repair_3'&&(!runtime.checkpoint.authority.storyboardAttemptExtension||!repair?.extension||canonicalHash(repair.extension)!==canonicalHash(runtime.checkpoint.authority.storyboardAttemptExtension)))engineSiteFail('engine_initial_extension_authority');
  if(prefix==='initial_repair_4'&&(!runtime.checkpoint.authority.storyboardConcurrencyPolicy||runtime.checkpoint.authority.storyboardAttemptExtension?.maxAttempts!==5||!repair?.extension||canonicalHash(repair.extension)!==canonicalHash(runtime.checkpoint.authority.storyboardAttemptExtension)))engineSiteFail('engine_initial_concurrency_authority');
+ // The stage's planner answer and whether its review was reached, so a compile refusal of the FIRST plan before any review can be named.
+ const planned:{draft?:unknown;sourceDigest?:string;reviewed?:true}={};
+ try{
  // A compile, source or preflight refusal of the saved planner answer (outside any call) is named once, with its exact cause.
- return engineRefusalOutsideCalls(runtime,ENGINE_STORYBOARD_PREPARATION_REFUSED,async runtime=>{
+ return await engineRefusalOutsideCalls(runtime,ENGINE_STORYBOARD_PREPARATION_REFUSED,async runtime=>{
  let draft:unknown=null;
  const diagnostic=await runSimpleStoryboardDiagnostic({request:snapshot.request,writerResult:source,options:snapshot.options,signal:runtime.signal,
-  ...enginePreparationContracts(runtime.checkpoint.authority),existingChildAppearance,...(repair?{repair}:{}),reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
+  ...enginePreparationContracts(runtime.checkpoint.authority),existingChildAppearance,...(anyRepair?{repair:anyRepair}:{}),reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
   generate:async call=>{
+   if(call.stage==='review')planned.reviewed=true;
    let body;
    if(call.stage==='storyboard'&&prefix.startsWith('initial_repair_')){
-    body=localInitialRepairBody(runtime.checkpoint.authority,call,repair,prefix.replace('initial_repair_','initial_storyboard_repair_'));
+    body=localInitialRepairBody(runtime.checkpoint.authority,call,anyRepair,prefix.replace('initial_repair_','initial_storyboard_repair_'));
    }else if(call.stage==='storyboard'&&prefix==='bound_repair')body=localInitialRepairBody(runtime.checkpoint.authority,call,repair,ENGINE_BOUND_REPAIR_STEP);
    else body=call.stage==='storyboard'?prepareSolWritingWire(call).payload:personalBookProviderPayload(call,'gpt-6.1-sol');
    const repairStep=prefix.replace('initial_repair_','initial_storyboard_repair_');
@@ -116,10 +135,29 @@ export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:Sto
     prefix==='bound_repair'?(call.stage==='storyboard'?ENGINE_BOUND_REPAIR_STEP:ENGINE_BOUND_REPAIR_REVIEW_STEP):
      (call.stage==='storyboard'?repairStep:`${repairStep}_review`);
    const answer=await runtime.call(prepareEngineResponse(runtime.checkpoint.authority,step,body,x=>decodePersonalBookProviderOutput(call,x),ports));
-   if(call.stage==='storyboard')draft=answer.output;return answer.output;
+   if(call.stage==='storyboard'){draft=answer.output;planned.draft=answer.output;planned.sourceDigest=call.context.sourceDigest;}return answer.output;
   }});
  return {diagnostic,draft};
  });
+ }catch(error){
+  // The stage's first planner answer, refused (positive evidence, failure-policy) after its call settled and before any review call: kept
+  // with the refusal for this order's bounded compile-refusal repair, where it is recompiled, never trusted.
+  if(prefix==='initial'&&planned.draft!==undefined&&!planned.reviewed&&error instanceof EngineSiteError&&error.code===ENGINE_STORYBOARD_PREPARATION_REFUSED)
+   plannerRefusals.set(error,{draft:planned.draft,sourceDigest:planned.sourceDigest!});
+  throw error;
+ }
+}
+const plannerRefusals=new WeakMap<object,{draft:unknown;sourceDigest:string}>();
+/**
+ * The refused first planner answer this stage error carries: the saved answer, the digest of the source it was planned from, and the compiler's
+ * refusal identifier (the first compile-refusal identifier in its cause chain). Undefined for every other error, including a refusal by the
+ * driver itself (input, source or binding checks) or one after a review call.
+ */
+export function engineStoryboardRefusal(error:unknown){
+ if(!(error instanceof EngineSiteError)||error.code!==ENGINE_STORYBOARD_PREPARATION_REFUSED)return undefined;
+ const planned=plannerRefusals.get(error);
+ const code=planned?engineErrorChain(error).slice(1).map(trustedIdentifier).find(isCompileRefusalCode):undefined;
+ return planned&&code?{draft:structuredClone(planned.draft),sourceDigest:planned.sourceDigest,code}:undefined;
 }
 const admitted=new WeakSet<object>(),supportedAdmissions=new WeakSet<object>();
 type InitialPreparation=Awaited<ReturnType<typeof admitEngineInitialPreparation>>;

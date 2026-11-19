@@ -49,7 +49,9 @@ import { LOCATION_GUIDE_LEGEND, locationSpatialGuide } from '@/lib/personal-wiza
 import { prepareEngineStorySource,prepareEngineStoryboard,engineStoryboardSupported,assertEngineInitialPreparation,assertEngineSupportedPreparationCache,type AdmittedEngineInitialPreparation } from './story-preparation';
 import { admitEngineBindingParent,prepareEngineBoundStoryboard,engineBindingOrigin,assertEngineBoundWorld,engineBoundRepairAvailable,
   prepareEngineBoundRepair,engineBoundRepairOrigin } from './storyboard-binding';
-import type { StoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
+import type { StoryboardRepair, AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
+import { prepareEngineInitialStoryboards } from './storyboard-initial-stage';
+import { engineRefusalRepairAvailable, chainHasRefusalRepair } from './storyboard-refusal-repair-policy';
 import {assertEngineChildBindingPreparation,type AdmittedEngineChildBindingPreparation} from './local-trial-child-binding';
 import {assertEngineLocationRepairPreparation,locationRepairFindings,type AdmittedEngineLocationRepairPreparation} from './local-trial-location-repair';
 import {checkLocalEntitiesPreparation,localCurrentLocationAttempt,localCurrentTransition,localEntitiesSheetPair,localMediaRecovery,localReplayAttempts,localSpentReviewReasks,withLocalSettledMedia,type LocalEntitiesPreparation} from './local-current-entities';
@@ -61,7 +63,7 @@ const supported = (status: string) => ['review_supported', 'review_supported_wit
 type OrderSnapshot = { ownerId: string; request: ReviewedPersonalBookRequest; options: PersonalWizardOptions;
   appearance: { kind: 'description'; description: string } | { kind: 'private_photo'; assetId: string };
   photoBytes?: { sha256: string; bytes: number } };
-function restoreBoard(snapshot: OrderSnapshot, sourceResult: unknown, rawDraft: unknown, rawReview: unknown, existing?: ExistingChildAppearance,repair?:StoryboardRepair,authority?:EngineOrderAuthority) {
+function restoreBoard(snapshot: OrderSnapshot, sourceResult: unknown, rawDraft: unknown, rawReview: unknown, existing?: ExistingChildAppearance,repair?:AnyStoryboardRepair,authority?:EngineOrderAuthority) {
   const source = prepareCurrentPersonalStoryboard(snapshot.request, sourceResult, snapshot.options,
     true, true, true, undefined, true, true, repair, true, true, true, true, true, true, true, true, true,
     (authority?enginePreparationContracts(authority):PREPARATION_CONTRACTS).engineContinuity, existing);
@@ -76,7 +78,7 @@ async function fiveViews(bytes: Buffer) {
 }
 
 /** Production glue for the existing simple story/source/compiler/native loops. No local grants, directories or CLI. */
-export type EngineNativeChildPreparation={source:unknown;readings:unknown;initialRepair?:StoryboardRepair;initialDraft:unknown;initialReview:unknown;
+export type EngineNativeChildPreparation={source:unknown;readings:unknown;initialRepair?:AnyStoryboardRepair;initialDraft:unknown;initialReview:unknown;
  appearance:ReturnType<typeof existingChildAppearanceData>;adoption:unknown;child:AuditionImage;childB64:string};
 export type EngineNativeSheetObservation = ReturnType<typeof auditionSheetContext> & { role: 'entities' | 'locations'; attempt: AuditionAttempt; candidateB64: string };
 /**
@@ -238,19 +240,18 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     if (!prepared) {
       if(args.initialPreparation)assertEngineInitialPreparation(args.initialPreparation,authority,runtime.checkpoint);
       const {source,readings}=args.initialPreparation??await prepareEngineStorySource(runtime,snapshot,ports);
-      let initial=args.initialPreparation?.initial??await prepareEngineStoryboard(runtime,snapshot,source,ports,'initial');
-      let initialRepair:StoryboardRepair|undefined=args.initialPreparation&&'initialRepair' in args.initialPreparation?args.initialPreparation.initialRepair:undefined;
-      if(!engineStoryboardSupported(initial.diagnostic.status)&&args.initialPreparation){
-        initialRepair={parentStoryboardDigest:initial.diagnostic.storyboardDigest,draft:initial.draft,review:initial.diagnostic.rawReview,
-          parentCompile:{selfCheckNames:true,stagingFields:true,selfCheckSourceSpans:true}};
-        initial=await prepareEngineStoryboard(runtime,snapshot,source,ports,'initial_repair_1',undefined,initialRepair);
-      }else if(!args.initialPreparation&&isCurrentCustomerEngine(authority)){
-        // The engine's ordinary base ceiling: each held plan gets one focused repair from its own review, chained, at most two.
-        for(const prefix of ['initial_repair_1','initial_repair_2'] as const){
-          if(engineStoryboardSupported(initial.diagnostic.status))break;
+      let initial:Awaited<ReturnType<typeof prepareEngineStoryboard>>,initialRepair:AnyStoryboardRepair|undefined;
+      if(!args.initialPreparation&&isCurrentCustomerEngine(authority)){
+        // The engine's ordinary base ceiling: each held plan gets one focused repair from its own review, chained, at most two; under the
+        // order's own policy a compile refusal of the first plan's answer takes the first of them (storyboard-initial-stage).
+        ({initial,initialRepair}=await prepareEngineInitialStoryboards(runtime,snapshot,source,ports));
+      }else{
+        initial=args.initialPreparation?.initial??await prepareEngineStoryboard(runtime,snapshot,source,ports,'initial');
+        initialRepair=args.initialPreparation&&'initialRepair' in args.initialPreparation?args.initialPreparation.initialRepair:undefined;
+        if(!engineStoryboardSupported(initial.diagnostic.status)&&args.initialPreparation){
           initialRepair={parentStoryboardDigest:initial.diagnostic.storyboardDigest,draft:initial.draft,review:initial.diagnostic.rawReview,
-            ...(initialRepair?{parentRepair:initialRepair}:{}),parentCompile:{selfCheckNames:true,stagingFields:true,selfCheckSourceSpans:true}};
-          initial=await prepareEngineStoryboard(runtime,snapshot,source,ports,prefix,undefined,initialRepair);
+            parentCompile:{selfCheckNames:true,stagingFields:true,selfCheckSourceSpans:true}};
+          initial=await prepareEngineStoryboard(runtime,snapshot,source,ports,'initial_repair_1',undefined,initialRepair);
         }
       }
       if(!engineStoryboardSupported(initial.diagnostic.status))engineSiteFail(ENGINE_STORYBOARD_HELD);
@@ -339,6 +340,8 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         canonicalJson(appearance.child.clothing) !== canonicalJson(initial.book.plan.actorAppearance!.child.clothing)) engineSiteFail('engine_child_origin_changed');
     // A bound repair restores only under the authority that owns it; its board recompiles with that exact repair input.
     if(prepared.bindingRepair!==undefined&&(!authority.storyboardBindingPolicy||!engineBoundRepairAvailable(authority)))engineSiteFail('engine_bound_repair_authority');
+    // A compile-refusal repair restores only under the order's own refusal-repair policy (its board recompiles with that exact input).
+    if(chainHasRefusalRepair(prepared.initialRepair)&&!engineRefusalRepairAvailable(authority))engineSiteFail('engine_refusal_repair_authority');
     const restored = restoreBoard(snapshot, prepared.source, prepared.draft, prepared.review, appearance,prepared.bindingRepair,runtime.checkpoint.authority), book = restored.book;
     if(authority.storyboardBindingPolicy){
       const parent=admitEngineBindingParent(runtime,snapshot,prepared.source,{draft:prepared.initialDraft,diagnostic:{

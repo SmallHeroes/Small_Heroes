@@ -33,9 +33,31 @@ export type StoryboardAttemptExtension = { version: typeof STORYBOARD_ATTEMPT_EX
  * compile options (a parent compiled under storyboard-self-check-names/v1, and also storyboard-claim-basis-staging-fields/v1, recompiles under
  * them); `extension` an owner's bounded attempt extension. All absent: exactly the original shape.
  */
-export type StoryboardRepair = { parentStoryboardDigest: string; draft: unknown; review: unknown; parentRepair?: StoryboardRepair;
+export type StoryboardRepair = { parentStoryboardDigest: string; draft: unknown; review: unknown; parentRepair?: StoryboardRepair | StoryboardRefusalRepair;
   addedContracts?: (typeof REPAIR_ADDABLE_CONTRACTS)[number][]; parentCompile?: { selfCheckNames: true; stagingFields?: true; selfCheckSourceSpans?: true };
   extension?: StoryboardAttemptExtension; binding?: typeof STORYBOARD_BOUND_REPAIR_VERSION };
+/**
+ * Opt-in COMPILE-REFUSAL repair (storyboard-compile-refusal-repair/v1): one focused re-plan of the stage's FIRST planner answer when the
+ * storyboard compiler refused it before any review. The input is the refused answer, the compiler's refusal code and the source link (the
+ * digest of the source it was planned from). Nothing is trusted: the storyboard engine prepares that source again, requires its digest, and
+ * recompiles the refused answer under it, which must refuse with exactly that code. The refused answer is a failed attempt of the stage (its
+ * attempt chain records it; the attempt ceiling is never reset), and the returned storyboard gets the normal compile and the normal review.
+ * It is always the first repair of a chain (no parent repair, added contract, extension or binding), at most one per chain; an ordinary
+ * repair of its held result names it as `parentRepair`. Absent, nothing changes.
+ */
+export const STORYBOARD_REFUSAL_REPAIR_VERSION = 'storyboard-compile-refusal-repair/v1' as const;
+export type StoryboardRefusalRepair = { refusal: typeof STORYBOARD_REFUSAL_REPAIR_VERSION; parentSourceDigest: string; draft: unknown; code: string;
+  parentCompile?: StoryboardRepair['parentCompile'] };
+export type AnyStoryboardRepair = StoryboardRepair | StoryboardRefusalRepair;
+export const isRefusalRepair = (repair: unknown): repair is StoryboardRefusalRepair =>
+  !!repair && typeof repair === 'object' && !Array.isArray(repair) && 'refusal' in repair;
+/**
+ * A storyboard compiler refusal of a planner answer: an identifier of the storyboard compilers' own `fail` helpers. The planner callback's
+ * failure and a cancellation are control flow, never a compile refusal; the driver's own codes are a different family.
+ */
+export const COMPILE_REFUSAL_CODE = /^(?:personal_storyboard|storyboard)_[a-z0-9_]{1,100}$/;
+const CONTROL_CODES = new Set(['personal_storyboard_cancelled', 'personal_storyboard_author_failed']);
+export const isCompileRefusalCode = (code: unknown): code is string => typeof code === 'string' && COMPILE_REFUSAL_CODE.test(code) && !CONTROL_CODES.has(code);
 /**
  * A BOUND repair (storyboard-bound-repair/v1): one focused repair of a BOUND storyboard (an accepted parent draft recompiled, unchanged, with
  * the admitted existing child appearance) that its own new bound review held. The parent is recompiled with that same appearance, so the child
@@ -54,6 +76,11 @@ export const BOUND_REPAIR_SCOPE_ADDENDUM = `BOUND REPAIR SCOPE (${STORYBOARD_BOU
 export const REPAIR_STORYBOARD_ADDENDUM = `REPAIR CONTRACT (one focused repair of a reviewed storyboard): priorReviewedStoryboard.storyboard is your previous storyboard for this exact final manuscript, and priorReviewedStoryboard.reviewFindings lists every check an independent review did not support: a book-level finding, or a page finding with its pageNumber (0 is the cover), each with the reviewer's category, verdict and observation.
 Return the complete storyboard again. Keep every part that no finding implicates exactly as it was: the same ids, designs, invariants, clothing, locations, props, page plans, cameras, compositions, cast, states, transitions, moments and sequence entries, with the same wording, values and order.
 Change only what each finding needs so that it no longer applies, within the final manuscript and every rule above: depict only what the text establishes by the drawn instant, never add a state or transformation the text does not state, and cite as evidence only text that supports the depicted state itself. Where resolving a finding changes a state that later pages inherit, make exactly the matching change on those pages too.`;
+
+/** Under storyboard-compile-refusal-repair/v1 only: the re-plan of a planner answer the compiler refused before any review. */
+export const REFUSAL_REPAIR_STORYBOARD_ADDENDUM = `COMPILE REFUSAL REPAIR (${STORYBOARD_REFUSAL_REPAIR_VERSION}): priorRefusedStoryboard.storyboard is your previous storyboard for this exact final manuscript. The storyboard compiler refused it before any review: priorRefusedStoryboard.refusal.code names the compiler rule it broke, one of the rules above.
+Return the complete storyboard again. Keep every part the refusal does not concern exactly as it was: the same ids, designs, invariants, clothing, locations, props, page plans, cameras, compositions, cast, states, transitions, moments and sequence entries, with the same wording, values and order.
+Change only what that rule needs, everywhere in the storyboard where it applies, within the final manuscript and every rule above. Never change what the text establishes to satisfy it. The storyboard is then compiled and reviewed as a new plan: its self-check is a complete plan's self-check, with no resolutions.`;
 
 const HASH = /^[a-f0-9]{64}$/;
 const fail = (code: string): never => { throw Error(`personal_storyboard_${code}`); };
@@ -76,7 +103,18 @@ function extensionShape(value: unknown): value is StoryboardAttemptExtension {
  * repair need none), so an owner's extension, which raises the stage ceiling one attempt at a time, raises the bound with it to its ceiling
  * minus two (never below MAX_REPAIR_DEPTH); without one the bound is exactly MAX_REPAIR_DEPTH, as before.
  */
-export function assertStoryboardRepair(repair: unknown, depth = 0, ancestorExtension?: StoryboardAttemptExtension, maxDepth?: number): asserts repair is StoryboardRepair {
+export function assertStoryboardRepair(repair: unknown, depth = 0, ancestorExtension?: StoryboardAttemptExtension, maxDepth?: number): asserts repair is AnyStoryboardRepair {
+  // A compile-refusal repair is the innermost repair of its chain: exactly its own fields, never an extension (also not a named previous one).
+  if (isRefusalRepair(repair)) {
+    const r = repair as Partial<StoryboardRefusalRepair>, keys = Object.keys(r).sort();
+    if (depth > (maxDepth ?? MAX_REPAIR_DEPTH) || ancestorExtension !== undefined || r.refusal !== STORYBOARD_REFUSAL_REPAIR_VERSION ||
+        keys.filter(k => k !== 'parentCompile').join(',') !== 'code,draft,parentSourceDigest,refusal' ||
+        typeof r.parentSourceDigest !== 'string' || !HASH.test(r.parentSourceDigest) || !isCompileRefusalCode(r.code) ||
+        !r.draft || typeof r.draft !== 'object' || Array.isArray(r.draft)) fail('repair_policy');
+    if ('parentCompile' in r && (!r.parentCompile || r.parentCompile.selfCheckNames !== true ||
+        Object.entries(r.parentCompile).some(([k, v]) => !['selfCheckNames', 'stagingFields', 'selfCheckSourceSpans'].includes(k) || v !== true))) fail('repair_policy');
+    return;
+  }
   const r = repair as Partial<StoryboardRepair> | null;
   const keys = r && typeof r === 'object' && !Array.isArray(r) ? Object.keys(r).sort() : [];
   const optional: string[] = keys.filter(k => k === 'parentRepair' || k === 'addedContracts' || k === 'parentCompile' || k === 'extension' || k === 'binding');

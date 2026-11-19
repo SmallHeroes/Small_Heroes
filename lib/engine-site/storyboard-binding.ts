@@ -7,7 +7,7 @@ import { existingChildAppearanceData, assertExistingChildAppearance, type Existi
 import { PREPARATION_CONTRACTS } from '@/lib/personal-wizard/source-preparation-contracts';
 import { STORYBOARD_REVIEW_CAPACITY } from '@/lib/personal-wizard/storyboard-review-capacity';
 import { personalBookProviderPayload, decodePersonalBookProviderOutput } from '@/lib/personal-wizard/book-openai';
-import { STORYBOARD_BOUND_REPAIR_VERSION, assertStoryboardRepair, type StoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
+import { STORYBOARD_BOUND_REPAIR_VERSION, assertStoryboardRepair, type StoryboardRepair, type AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
 import type { EngineRuntime } from './durable-worker';
 import type { EngineProviderPorts } from './provider-plans';
 import { prepareEngineResponse } from './provider-plans';
@@ -26,18 +26,19 @@ const flags = {selfCheckNames:true,stagingFields:true,selfCheckSourceSpans:true}
 const parents = new WeakMap<object,string>();
 const freeze = <T>(v:T):T => { if(v&&typeof v==='object'&&!Object.isFrozen(v)){for(const x of Object.values(v))freeze(x);Object.freeze(v);}return v; };
 
-function input(snapshot:StorySnapshot, source:unknown, repair?:StoryboardRepair, existing?:ExistingChildAppearance,authority?:EngineOrderAuthority){
+function input(snapshot:StorySnapshot, source:unknown, repair?:AnyStoryboardRepair, existing?:ExistingChildAppearance,authority?:EngineOrderAuthority){
  return prepareCurrentPersonalStoryboard(snapshot.request,source,snapshot.options,true,true,true,undefined,true,true,repair,
   true,true,true,true,true,true,true,true,true,(authority?enginePreparationContracts(authority):PREPARATION_CONTRACTS).engineContinuity,existing);
 }
 function scope(runtime:EngineRuntime){const c=runtime.checkpoint,a=c.authority;return {orderId:a.orderId,requestSha256:a.requestSha256,optionsSha256:a.optionsSha256,ownerId:c.ownerId,draftId:c.draftId,
  ...(a.storyboardConcurrencyPolicy?{storyboardConcurrencyPolicy:a.storyboardConcurrencyPolicy}:{}),
  ...(a.materialFunctionPolicy?{materialFunctionPolicy:a.materialFunctionPolicy}:{}),
- ...(a.storyboardRequirementShapePolicy?{storyboardRequirementShapePolicy:a.storyboardRequirementShapePolicy}:{})};}
+ ...(a.storyboardRequirementShapePolicy?{storyboardRequirementShapePolicy:a.storyboardRequirementShapePolicy}:{}),
+ ...(a.storyboardRefusalRepairPolicy?{storyboardRefusalRepairPolicy:a.storyboardRefusalRepairPolicy}:{})};}
 /** The caller must have obtained source/initial through its live runtime or complete raw receipt replay.
  * This compiler rechecks the actual draft + bound review; a supplied diagnostic alone is never authority. */
 export function admitEngineBindingParent(runtime:EngineRuntime,snapshot:StorySnapshot,source:unknown,
- initial:{draft:unknown;diagnostic:{sourceDigest:string;storyboardDigest:string;rawReview:unknown}},repair?:StoryboardRepair){
+ initial:{draft:unknown;diagnostic:{sourceDigest:string;storyboardDigest:string;rawReview:unknown}},repair?:AnyStoryboardRepair){
  const original=input(snapshot,source,repair,undefined,runtime.checkpoint.authority),book=compilePersonalStoryboard(original,initial.draft,flags),review=storyboardReviewDisposition(book,initial.diagnostic.rawReview);
  if(!supported(review.disposition)||book.sourceDigest!==initial.diagnostic.sourceDigest||book.storyboardDigest!==initial.diagnostic.storyboardDigest)engineSiteFail('engine_binding_parent_not_supported');
  const parent=freeze({version:ENGINE_STORYBOARD_BINDING,scope:scope(runtime),source,sourceSha256:canonicalHash(source),draft:initial.draft,

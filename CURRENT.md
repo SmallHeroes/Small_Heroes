@@ -1,5 +1,24 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-19 — storyboard-compile-refusal-repair/v1: a refused first plan gets the first base repair slot (prospective, QA-scoped)
+
+- **Problem.** When the storyboard compiler refuses the planner's saved first answer before any review, the order stops for the operator (`engine_storyboard_preparation_refused`), even though its base repair slots are unused.
+- **The repair input** (`storyboard-repair.ts`, `storyboard.ts`) is the refused answer, the compiler's refusal code and the source link (the digest of the source it was planned from).
+  - The compiler layer trusts none of it. It prepares that source again and requires its digest. It then recompiles the refused answer, which must refuse with exactly that code.
+  - The planner gets `priorRefusedStoryboard` (under the claim basis without its own self-check and without the narrative plan, as for a held repair) and a short addendum.
+  - The result gets the normal compile, as a new plan, and the normal review.
+- **No reset.**
+  - The refused answer is the stage's first failed attempt: its chain entry has the refusal as its one finding.
+  - A held result is therefore the second consecutive failure, and its ordinary repair needs the bound diagnosis.
+  - A refusal repair is always the innermost repair (no parent repair, extension or binding), at most one per chain.
+- **Engine** (`storyboard-initial-stage.ts`, `story-preparation.ts`, `storyboard-refusal-repair-policy.ts`).
+  - The selection: `engineProfile.storyboardRefusalRepairPolicy`, QA queue scope only → authority `storyboardRefusalRepairPolicy`, current engine only.
+  - The trigger: the stage's first planner answer, refused (positive evidence) after its call settled and before any review call, is kept with its refusal.
+  - The repair runs in `initial_storyboard_repair_1` and its review. A held result gets the one remaining ordinary repair (`initial_storyboard_repair_2`), chained to it. A refused repair result, or any refusal the engine cannot name, stops unchanged.
+  - No slot, cap or call is added. Without the policy the calls and their order are exactly the existing ones.
+  - Restore and binding accept the chain only under the order's own policy.
+- **Real order, offline.** cmwnep6g replays unchanged. With the policy set in memory after its saved planner answer, the real recipe plans the repair in `initial_storyboard_repair_1`: a 111,600-byte wire against the 120,000-byte limit, carrying the refused 9-frame answer and `storyboard_claim_basis_requirement_shape`.
+
 ## 2026-11-19 — storyboard-requirement-shape/v1: the planner can no longer fill withhold fields on show/avoid (prospective, QA-scoped)
 
 - **Problem.** The claim basis's flat requirement schema let a `show` requirement carry `entityId`. The compiler refuses that shape, and it stopped order cmwnep6g: 10 of its 12 saved requirements were `show` requirements with an `entityId`.

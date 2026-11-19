@@ -19,7 +19,7 @@ import { CLAIM_BASIS_REVIEW_ADDENDUM, CLAIM_BASIS_SELF_CHECK_REVIEW_RULE, CLAIM_
 import { CALIBRATION_REVIEW_IMPACT_ADDENDUM, CALIBRATION_REVIEW_ADDENDUM, calibrationClaimBasisReviewAddendum, calibrationSelfCheckReviewAddendum } from './storyboard-calibration';
 import { PRESENCE_REVIEW_ADDENDUM } from './storyboard-presence';
 import type { StoryboardPreservation } from './storyboard-preservation';
-import type { StoryboardRepair } from './storyboard-repair';
+import type { AnyStoryboardRepair } from './storyboard-repair';
 import { PERSONAL_BOOK_REVIEW_INSTRUCTION, type BookVisualCall } from './book-runner';
 import { personalBookOutputLimits } from './book-config';
 import { stateParityReviewerCalibration, STATE_PARITY_REVIEW_ADDENDUM } from './storyboard-state-parity';
@@ -107,7 +107,7 @@ export type SimpleStoryboardDiagnosticArgs = {
   /** Opt-in compiler-rules instruction contract; absent keeps the exact existing calls. */
   compilerRulesContract?: true;
   /** Opt-in focused repair of a held storyboard of this source (same contracts, calls and caps); absent keeps the exact existing calls. */
-  repair?: StoryboardRepair;
+  repair?: AnyStoryboardRepair;
   /** Opt-in drawn-instant contract (needs the moments contract); absent keeps the exact existing calls. */
   drawnInstantContract?: true;
   /** Opt-in visible-moment instruction contract (needs the moments contract; the review is unchanged); absent keeps the exact existing calls. */
