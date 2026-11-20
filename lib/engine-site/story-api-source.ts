@@ -43,7 +43,15 @@ export function projectEngineStoryApiReceipt(authority: EngineOrderAuthority, ca
     usage: { inputTokens: raw.usage.input_tokens, outputTokens: raw.usage.output_tokens },
     costKind: 'anthropic_api_usage_estimate_not_invoice' as const, wireSha256, rawSha256: hash(raw) };
 }
-/** Rebuild through the exact existing source/compiler admission; API records never pretend to be CLI stdout. */
+/** Adapter from the durable worker receipt to the source compiler's Responses receipt. */
+export function engineSolStoryEditorRecord(answer: EngineProviderResult) {
+  return { ...answer, stage: 'editor' as const,
+    raw: { ...(answer.raw as object), output_text: engineResponseText(answer.raw) },
+    metadata: { reportedModel: 'gpt-6.1-sol', serviceTier: 'default', responseId: (answer.raw as { id: string }).id,
+      status: 'completed', kind: 'provider_reported_usage_estimate_not_invoice' } };
+}
+
+/** Rebuild through the exact existing source/compiler admission; API records keep their own provider provenance. */
 export function createEngineStoryApiSource(authority: EngineOrderAuthority, request: unknown,
   options: PersonalWizardOptions, seed: string, generated: Awaited<ReturnType<typeof writeSimpleStory>>,
   records: Record<'author' | 'editor', EngineProviderResult>) {
@@ -53,9 +61,6 @@ export function createEngineStoryApiSource(authority: EngineOrderAuthority, requ
   return admitCurrentSimpleStorySource(request, { ...generated.result, simpleSource: {
     version: ANTHROPIC_SIMPLE_SOURCE_VERSION, evidence: generated.evidence,
     author: projectEngineStoryApiReceipt(authority, author, records.author),
-    editor: projectSimpleSolReceipt(editor, { stage: 'editor', ...records.editor,
-      raw: { ...(records.editor.raw as object), output_text: engineResponseText(records.editor.raw) },
-      metadata: { reportedModel: 'gpt-6.1-sol', serviceTier: 'default', responseId: (records.editor.raw as { id: string }).id,
-        status: 'completed', kind: 'provider_reported_usage_estimate_not_invoice' } }),
+    editor: projectSimpleSolReceipt(editor, engineSolStoryEditorRecord(records.editor)),
   } }, options);
 }

@@ -6,9 +6,13 @@ import { parseEngineCheckpoint, runEngineDurableInvocation, type EngineRuntime }
 import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
 import { syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
-import { ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID } from '../contract';
+import { ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID } from '../contract';
 import { readQaStoryReadings } from '../qa-story-readings';
-import { prepareEngineStorySource } from '../story-preparation';
+import { assertEngineStoryRepairLineage, prepareEngineStorySource } from '../story-preparation';
+import { ENGINE_REPAIRED_STORY_READINGS, ENGINE_STORY_REPAIR_EDITOR } from '../story-content-repair-policy';
+import { STORY_CONTENT_REPAIR_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
+import { HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION } from '@/lib/personal-wizard/simple-story-source';
+import { prepareCurrentPersonalStoryboard } from '@/lib/personal-wizard/storyboard';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { SIMPLE_CHILD_MOMENTUM_VERSION } from '@/lib/personal-wizard/simple-story-experience';
@@ -24,6 +28,8 @@ const legacy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sour
   engineProfile: { version: ENGINE_CURRENT_CUSTOMER_V9, hostedResponsesWaitPolicy: ENGINE_HOSTED_RESPONSES_WAIT_POLICY,
     imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'medium' } } };
 const optIn: EngineSpendPolicy = { ...legacy, engineProfile: { ...legacy.engineProfile!, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1 } };
+const repairEnabled: EngineSpendPolicy = { ...optIn, qaWorkerDispatch: 'vercel-qa-queue/v1',
+  engineProfile: { ...optIn.engineProfile!, storyContentRepairPolicy: STORY_CONTENT_REPAIR_POLICY } };
 const FACT = 'f_synthetic0001', BATCH = 'https://api.anthropic.com/v1/messages/batches', RESPONSES = 'https://api.openai.com/v1/responses';
 const orderId = 'synthetic_order';
 const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
@@ -48,7 +54,8 @@ const story = (stage: 'author' | 'editor') => ({ title: 'תמר ודיני מש�
   ...(stage === 'editor' ? { editorChanges: ['Synthetic unchanged story, not literary acceptance.'] } : {}) });
 
 type Unit = { id: string; text: string };
-type Packet = { original?: { pages: { units: Unit[] }[] }; revised?: { pages: { units: Unit[] }[] }; manuscript?: unknown };
+type NumberedManuscript = { pages: { units: Unit[] }[] };
+type Packet = { original?: NumberedManuscript; revised?: NumberedManuscript; manuscript?: NumberedManuscript };
 const ref = (u: Unit) => ({ startId: u.id, endId: u.id, anchor: citationTokens(u.text).slice(0, 2).join(' ') });
 const page5 = (packet: Packet) => ({ o: packet.original!.pages[4].units, r: packet.revised!.pages[4].units });
 const row = (packet: Packet, extra: Record<string, unknown>) => {
@@ -59,7 +66,15 @@ const row = (packet: Packet, extra: Record<string, unknown>) => {
 type Reviewer = (packet: Packet) => Record<string, unknown>[];
 const FINAL_SUMMARY = 'Synthetic final-only reading with no findings.', COMPARISON_SUMMARY = 'Synthetic comparison reading for the operator view.';
 
-async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, correct?: (input: any) => unknown) {
+type RepairScenario = { finalFinding?: 'meaningful' | 'polish'; repair?: 'scoped' | 'unchanged' | 'out_of_scope';
+  stayHeld?: boolean; pauseForEditor?: boolean };
+const FIX = 'דיני הנהנה כשתמר החזירה לה את הציור.';
+function finalFinding(packet: Packet, severity: 'meaningful' | 'polish') {
+  return { severity, kind: 'issue', criterion: 'Show the brief response that resolves the central misunderstanding.',
+    explanation: 'The response that leads to the shared game belongs in this scene.', original: [],
+    revised: [ref(packet.manuscript!.pages[4].units[0])] };
+}
+async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, correct?: (input: any) => unknown, scenario?: RepairScenario) {
   const s = await engineTestDb(); stores.push(s);
   const objects = new Map<string, Buffer>();
   const storage: EnginePrivateStorage = { put: async (key, bytes) => { objects.set(key, bytes); }, read: async key => objects.get(key)!,
@@ -77,7 +92,9 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
   await startEnginePersonalJob(s.db, orderId, policy);
   const loaded = await loadEngineOrderSnapshot(s.db, orderId);
 
-  let responses = 0, comparisonAnswer: unknown = null;
+  let responses = 0, comparisonAnswer: unknown = null, repairPosts = 0, repairPolls = 0;
+  let pendingRepair: unknown;
+  const snapshots: { packet: Packet; packetDigest: string }[] = [];
   const fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input), json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'request-id': 'req_synthetic' } });
     if (url === BATCH && init?.method === 'POST') return json({ id: 'msgbatch_synthetic', processing_status: 'in_progress' });
@@ -85,34 +102,141 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
     if (url === `${BATCH}/msgbatch_synthetic/results`) return new Response(JSON.stringify({ custom_id: 'story_author', result: { type: 'succeeded', message: {
       id: 'msg_synthetic_author', type: 'message', model: 'claude-opus-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(story('author')) }],
       usage: { input_tokens: 100, output_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, service_tier: 'batch' } } } }) + '\n');
+    if (scenario?.pauseForEditor && url === `${RESPONSES}/resp_synthetic_content_repair` && init?.method === 'GET') {
+      repairPolls++;
+      return json(pendingRepair);
+    }
     if (url !== RESPONSES || init?.method !== 'POST') throw Error(`synthetic_unexpected_${url}`);
     const body = JSON.parse(String(init.body)), name = body.text.format.name;
     let output: unknown = story('editor');
     if (name === 'engine_story_reading') {
-      const { packetDigest, packet } = JSON.parse(body.input) as { packetDigest: string; packet: Packet };
-      output = packet.manuscript ? { packetDigest, summary: FINAL_SUMMARY, findings: [] }
+      const inspected = JSON.parse(body.input) as { packetDigest: string; packet: Packet };
+      snapshots.push(inspected);
+      const { packetDigest, packet } = inspected;
+      const findings = scenario?.finalFinding && (!repairPosts || scenario.stayHeld) && packet.manuscript
+        ? [finalFinding(packet, scenario.finalFinding)] : [];
+      output = packet.manuscript ? { packetDigest, summary: FINAL_SUMMARY, findings }
         : comparisonAnswer = { packetDigest, summary: COMPARISON_SUMMARY, findings: comparisonRows(packet) };
     } else if (name === 'engine_story_citation_correction') {
       if (!correct) throw Error('synthetic_correction_unexpected');
       output = correct(JSON.parse(body.input));
+    } else {
+      const input = JSON.parse(body.input);
+      if (input.editablePages) {
+        repairPosts++;
+        expect(input.editablePages).toEqual([5]);
+        expect(input.readerObservations.findings).toHaveLength(1);
+        const edited = story('editor');
+        if (scenario?.repair === 'scoped' || scenario?.repair === 'out_of_scope') edited.pages[4].text += ` ${FIX}`;
+        if (scenario?.repair === 'out_of_scope') edited.pages[1].text += ' שינוי מחוץ לתחום.';
+        edited.editorChanges = [`${input.readerObservations.findings[0].id} changed: Fixed only the cited reaction.`];
+        output = edited;
+        if (scenario?.pauseForEditor) {
+          pendingRepair = { id: 'resp_synthetic_content_repair', model: 'gpt-6.1-sol', service_tier: 'default', status: 'completed',
+            usage: { input_tokens: 100, output_tokens: 100 }, output_text: JSON.stringify(output) };
+          return json({ id: 'resp_synthetic_content_repair', status: 'queued' });
+        }
+      }
     }
     return json({ id: `resp_synthetic_${responses++}`, model: 'gpt-6.1-sol', service_tier: 'default', status: 'completed',
       usage: { input_tokens: 100, output_tokens: 100 }, output_text: JSON.stringify(output) });
   });
   const ports = { fetch: fetch as unknown as typeof globalThis.fetch, openAIKey: () => 'SYNTHETIC_ONLY', anthropicKey: () => 'SYNTHETIC_ONLY' };
-  const recipe = async (r: EngineRuntime) => { await prepareEngineStorySource(r, loaded.snapshot, ports); };
+  let admitted: Awaited<ReturnType<typeof prepareEngineStorySource>> | undefined;
+  const recipe = async (runtime: EngineRuntime) => {
+    const result = await prepareEngineStorySource(runtime, loaded.snapshot, ports, s.db);
+    assertEngineStoryRepairLineage(runtime, result.source);
+    const { request, options } = loaded.snapshot;
+    prepareCurrentPersonalStoryboard(request, result.source, options);
+    admitted = result;
+    await runtime.advance('native');
+  };
   let result: Awaited<ReturnType<typeof runEngineDurableInvocation>> | undefined;
-  for (let hop = 0; hop < 12 && result?.kind !== 'held'; hop++)
+  for (let hop = 0; hop < 12 && result?.kind !== 'held' && !admitted; hop++)
     result = await runEngineDurableInvocation(s.db, orderId, { storage, executor: 'chunk', recipe, assertAdmission: async () => {} });
   const storageSpy = vi.fn(() => storage);
   const read = (actor = s.parent.id, origin = syntheticQaOrigin) => readQaStoryReadings(s.db, storageSpy, orderId, actor, origin);
   const rowsNow = async () => ({ order: await s.db.order.findUnique({ where: { id: orderId } }),
     job: await s.db.generationJob.findUnique({ where: { orderId } }) });
-  return { ...s, result, fetch, read, storage, storageSpy, objects, rowsNow, comparisonAnswer: () => comparisonAnswer,
+  return { ...s, result, admitted, fetch, read, storage, storageSpy, objects, rowsNow, snapshots, repairPosts, repairPolls,
+    comparisonAnswer: () => comparisonAnswer,
     checkpoint: async () => parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId } }))!.pipelineCache) };
 }
 const admittedFinal = { step: 'story_final_review', status: 'admitted', summary: FINAL_SUMMARY, citationCorrected: false, findings: [] };
 const quote = (u: Unit) => ({ pageNumber: 5, quote: u.text });
+
+describe('hosted story content recovery through the durable worker', () => {
+  it('keeps the pre-policy stop for an admitted content finding', async () => {
+    const run = await heldOrder(optIn, () => [], undefined, { finalFinding: 'meaningful' });
+    expect(run.result).toMatchObject({ kind: 'held', code: ENGINE_STORY_READING_HELD });
+    expect(run.repairPosts).toBe(0);
+    expect(Object.keys((await run.checkpoint()).calls)).toHaveLength(4);
+  });
+
+  it('continues with one scoped edit and a fresh pair of readings, including a worker pause', async () => {
+    const run = await heldOrder(repairEnabled, () => [], undefined, { finalFinding: 'meaningful', repair: 'scoped', pauseForEditor: true });
+    expect(run.result).toMatchObject({ kind: 'progress', phase: 'native' });
+    expect(run.repairPosts).toBe(1);
+    expect(run.repairPolls).toBe(1);
+    const checkpoint = await run.checkpoint();
+    expect(Object.keys(checkpoint.calls).sort()).toEqual([
+      'story_author', 'story_editor', 'story_final_review', 'story_comparison', ENGINE_STORY_REPAIR_EDITOR,
+      ...Object.values(ENGINE_REPAIRED_STORY_READINGS),
+    ].sort());
+    const admitted = run.admitted!;
+    expect(admitted.readings.every(reading => reading.findings.length === 0)).toBe(true);
+    expect(admitted.source.simpleSource.version).toBe(HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION);
+    expect(admitted.source.manuscript.pages[4].text).toContain(FIX);
+    expect(admitted.source.accounting).toMatchObject({ providerCalls: 3, reservedUsd: 12, estimatedUsd: null });
+    expect(run.snapshots.map(record => record.packetDigest)).toHaveLength(4);
+    expect(new Set(run.snapshots.map(record => record.packetDigest)).size).toBe(4);
+    const pageText = (manuscript: NumberedManuscript) =>
+      manuscript.pages[4].units.map(unit => unit.text).join(' ').replace(/\s+/gu, ' ');
+    expect(pageText(run.snapshots[2].packet.manuscript!)).toContain(FIX);
+    expect(pageText(run.snapshots[3].packet.original!)).not.toContain(FIX);
+    expect(pageText(run.snapshots[3].packet.revised!)).toContain(FIX);
+  });
+
+  it('saves both rounds for the operator when the fresh review still holds', async () => {
+    const run = await heldOrder(repairEnabled, () => [], undefined, { finalFinding: 'meaningful', repair: 'scoped', stayHeld: true });
+    expect(run.result).toMatchObject({ kind: 'held', code: ENGINE_STORY_READING_HELD, operatorParked: true });
+    expect(run.repairPosts).toBe(1);
+    const before = await run.rowsNow(), calls = run.fetch.mock.calls.length;
+    const readings = await run.read();
+    expect(readings?.map(reading => [reading.step, reading.status])).toEqual([
+      ['story_final_review', 'admitted'], ['story_comparison', 'admitted'],
+      [ENGINE_REPAIRED_STORY_READINGS.final_review, 'admitted'], [ENGINE_REPAIRED_STORY_READINGS.comparison, 'admitted'],
+    ]);
+    expect(await run.rowsNow()).toEqual(before);
+    expect(run.fetch.mock.calls.length).toBe(calls);
+  });
+
+  it.each([['unchanged', 'repair_no_text_change'], ['out_of_scope', 'repair_scope_changed']] as const)(
+    'records the %s repair and stops before buying another review', async (repair, cause) => {
+      const run = await heldOrder(repairEnabled, () => [], undefined, { finalFinding: 'meaningful', repair });
+      expect(run.result).toMatchObject({ kind: 'held', code: ENGINE_STORY_CONTENT_REPAIR_REFUSED, operatorParked: true,
+        diagnosis: { chain: expect.arrayContaining([expect.objectContaining({ code: `simple_story_source_${cause}` })]) } });
+      expect(Object.keys((await run.checkpoint()).calls)).toHaveLength(5);
+      expect(run.repairPosts).toBe(1);
+      expect((await run.read())?.map(reading => reading.status)).toEqual(['admitted', 'admitted']);
+    });
+
+  it('stops with the saved finding before claiming the editor when the repair sequence does not fit the budget', async () => {
+    const run = await heldOrder({ ...repairEnabled, maximumMicroUsd: 2_000_000 }, () => [], undefined, { finalFinding: 'meaningful' });
+    expect(run.result).toMatchObject({ kind: 'held', code: ENGINE_STORY_CONTENT_REPAIR_REFUSED, operatorParked: true,
+      diagnosis: { chain: expect.arrayContaining([expect.objectContaining({ code: 'engine_story_content_repair_budget' })]) } });
+    expect(run.repairPosts).toBe(0);
+    expect(Object.keys((await run.checkpoint()).calls)).toHaveLength(4);
+    expect((await run.read())?.[0]).toMatchObject({ status: 'admitted', findings: [expect.objectContaining({ blocks: true })] });
+  });
+
+  it('continues with the original source when there is only polish', async () => {
+    const run = await heldOrder(repairEnabled, () => [], undefined, { finalFinding: 'polish' });
+    expect(run.result).toMatchObject({ kind: 'progress', phase: 'native' });
+    expect(run.repairPosts).toBe(0);
+    expect(Object.keys((await run.checkpoint()).calls)).toHaveLength(4);
+  });
+});
 
 describe('the QA operator view of a text hold is the engine\'s own compiled decision, under the order\'s authority', () => {
   it('shows a historical comparison answer carrying an impact as refused under an authority without the policy', async () => {

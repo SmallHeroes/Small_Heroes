@@ -103,7 +103,7 @@ function assertStoryResultBinding(result: z.infer<typeof personalStoryResultObje
   }
 }
 export const personalStoryResultSchema = personalStoryResultObjectSchema.superRefine(assertStoryResultBinding);
-/** Explicit same-book diagnostic only. The ordinary two-call and archive schemas are not widened. */
+/** Repaired manuscripts use an explicit three-writing-call envelope. The ordinary and archive schemas retain their existing shape. */
 export const personalSimpleRepairResultObjectSchema = personalStoryResultObjectSchema.extend({
   accounting: personalStoryResultObjectSchema.shape.accounting.extend({ providerCalls: z.literal(3),
     usage: personalStoryResultObjectSchema.shape.accounting.shape.usage.max(3).length(3) }),

@@ -46,7 +46,7 @@ import { PICTURE_BOOK_DRAWING_DIRECTION, PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, PI
 import { blockedRouteDrawing, initialBlockedRoutesOnPage, locationSpatialDirection } from '@/lib/personal-wizard/location-spatial-direction';
 import {scaleCoverage} from '@/lib/personal-wizard/companion-scale';
 import { LOCATION_GUIDE_LEGEND, locationSpatialGuide } from '@/lib/personal-wizard/location-spatial-guide';
-import { prepareEngineStorySource,prepareEngineStoryboard,engineStoryboardSupported,assertEngineInitialPreparation,assertEngineSupportedPreparationCache,type AdmittedEngineInitialPreparation } from './story-preparation';
+import { prepareEngineStorySource,prepareEngineStoryboard,engineStoryboardSupported,assertEngineInitialPreparation,assertEngineSupportedPreparationCache,assertEngineStoryRepairLineage,type AdmittedEngineInitialPreparation } from './story-preparation';
 import { admitEngineBindingParent,prepareEngineBoundStoryboard,engineBoundRepairAvailable,
   prepareEngineBoundRepair,assertEngineRestoredBinding } from './storyboard-binding';
 import type { StoryboardRepair, AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
@@ -239,7 +239,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     }
     if (!prepared) {
       if(args.initialPreparation)assertEngineInitialPreparation(args.initialPreparation,authority,runtime.checkpoint);
-      const {source,readings}=args.initialPreparation??await prepareEngineStorySource(runtime,snapshot,ports);
+      const {source,readings}=args.initialPreparation??await prepareEngineStorySource(runtime,snapshot,ports,args.db);
       let initial:Awaited<ReturnType<typeof prepareEngineStoryboard>>,initialRepair:AnyStoryboardRepair|undefined;
       if(!args.initialPreparation&&isCurrentCustomerEngine(authority)){
         // The engine's ordinary base ceiling: each held plan gets one focused repair from its own review, chained, at most two; under the
@@ -332,6 +332,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         companion: companionImage, companionB64: companionBytes.toString('base64') };
       await runtime.save('prepared_source', prepared); await runtime.advance('native');
     }
+    assertEngineStoryRepairLineage(runtime, prepared.source);
     const child = put(prepared.child, Buffer.from(prepared.childB64, 'base64'));
     const companion = put(prepared.companion, Buffer.from(prepared.companionB64, 'base64'));
     const initial = restoreBoard(snapshot, prepared.source, prepared.initialDraft, prepared.initialReview,undefined,prepared.initialRepair,runtime.checkpoint.authority);

@@ -3,15 +3,16 @@ import type { PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
 import { simpleStoryFindingIsMaterial } from '@/lib/personal-wizard/simple-story-source';
 import type { FinishedStoryImpact } from '@/lib/personal-wizard/story-comparison-impact';
-import { ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, engineSiteFail } from './contract';
+import { ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, engineSiteFail } from './contract';
 import type { EngineCheckpoint, EngineRuntime } from './durable-worker';
 import { loadEngineOrderSnapshot } from './personal-jobs';
 import type { EnginePrivateStorage } from './private-storage';
 import type { EngineProviderPorts } from './provider-plans';
 import { qaHeldOperatorCheckpoint, readQaSettledResult } from './qa-storyboard-reviews';
-import { readEngineStorySource, type EngineStoryReadingOutcome } from './story-preparation';
+import { readEngineStoryRepair, readEngineStorySource, type EngineStoryReadingOutcome } from './story-preparation';
+import { ENGINE_REPAIRED_STORY_READINGS, ENGINE_STORY_READINGS, ENGINE_STORY_REPAIR_EDITOR } from './story-content-repair-policy';
 
-const STEPS = ['story_final_review', 'story_comparison'] as const;
+const STEPS = [...Object.values(ENGINE_STORY_READINGS), ...Object.values(ENGINE_REPAIRED_STORY_READINGS)];
 /** A resolved citation: the page and the exact source text the engine's compiler checked (after any citation correction). */
 type Reference = { pageNumber: number; quote: string };
 export type QaStoryReadingFinding = { severity: string; kind: string; criterion: string; explanation: string;
@@ -57,18 +58,24 @@ function settledReceiptReplay(db: PrismaClient, storage: () => EnginePrivateStor
  */
 export async function readQaStoryReadings(db: PrismaClient, storage: () => EnginePrivateStorage,
   orderId: string, actorId: string, origin: string): Promise<QaStoryReading[] | undefined> {
-  const cp = await qaHeldOperatorCheckpoint(db, orderId, actorId, origin, [ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID]);
+  const cp = await qaHeldOperatorCheckpoint(db, orderId, actorId, origin, [ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, ENGINE_STORY_CONTENT_REPAIR_REFUSED]);
   if (!cp) return;
   let outcomes: EngineStoryReadingOutcome[] = [];
   try {
     const loaded = await loadEngineOrderSnapshot(db, orderId);
     if (loaded.inputSha256 !== cp.authority.requestSha256) unavailable();
-    outcomes = (await readEngineStorySource(settledReceiptReplay(db, storage, orderId, cp), loaded.snapshot, NO_PROVIDER)).outcomes;
+    const runtime = settledReceiptReplay(db, storage, orderId, cp);
+    const original = await readEngineStorySource(runtime, loaded.snapshot, NO_PROVIDER);
+    outcomes = original.outcomes;
+    if (cp.calls[ENGINE_STORY_REPAIR_EDITOR]?.resultAssetId) {
+      const repaired = await readEngineStoryRepair(runtime, loaded.snapshot, NO_PROVIDER, original).catch(() => null);
+      if (repaired) outcomes = [...outcomes, ...repaired.outcomes];
+    }
   } catch {
     outcomes = [];
   }
   return STEPS.filter(step => cp.calls[step]).map((step): QaStoryReading => {
-    const outcome = outcomes.find(candidate => `story_${candidate.stage}` === step);
+    const outcome = outcomes.find(candidate => candidate.step === step);
     if (!outcome) return { step, status: 'unavailable' };
     if (outcome.status === 'refused') return { step, status: 'refused', refusal: outcome.refusal, raw: outcome.raw };
     return { step, status: 'admitted', summary: outcome.reading.summary, citationCorrected: outcome.citationCorrected,

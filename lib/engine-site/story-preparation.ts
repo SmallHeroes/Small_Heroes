@@ -1,4 +1,5 @@
 import 'server-only';
+import type { PrismaClient } from '@prisma/client';
 import { zodTextFormat } from 'openai/helpers/zod';
 import { canonicalHash } from '@/lib/canonical-json';
 import { canonicalJson } from '@/lib/personal-wizard/request-acceptance';
@@ -7,7 +8,10 @@ import type { PersonalWizardOptions } from '@/lib/personal-wizard/options';
 import { prepareSimpleStory,writeSimpleStory } from '@/lib/personal-wizard/simple-story-engine';
 import { SIMPLE_CHILD_MOMENTUM_EXPERIENCE } from '@/lib/personal-wizard/simple-story-experience';
 import { SIMPLE_WRITING_ROLES } from '@/lib/personal-wizard/simple-writing-roles';
-import { simpleStoryReadingPackets,simpleStoryFindingIsMaterial } from '@/lib/personal-wizard/simple-story-source';
+import { createRepairedSimpleStorySource, HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION, prepareSimpleStoryRepair,
+  simpleStoryReadingPackets, simpleStoryFindingIsMaterial, SimpleStorySourceError,
+  type CurrentSimpleStoryResult } from '@/lib/personal-wizard/simple-story-source';
+import { STORY_CONTENT_REPAIR_POLICY, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD } from '@/lib/personal-wizard/story-content-repair-policy';
 import { causalSourceReviewPacket,compileCausalSourceReadingWithCorrection,CausalExperimentError } from '@/lib/personal-wizard/story-causal-experiment';
 import { runSimpleStoryboardDiagnostic } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { personalBookProviderPayload,decodePersonalBookProviderOutput,BookProviderError } from '@/lib/personal-wizard/book-openai';
@@ -20,11 +24,14 @@ import { engineErrorChain, trustedIdentifier } from './failure-diagnosis';
 import { engineRefusalRepairAvailable, chainHasRefusalRepair, ENGINE_REFUSAL_REPAIR_STEP } from './storyboard-refusal-repair-policy';
 import { ENGINE_BOUND_REPAIR_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP } from './storyboard-binding-policy';
 import { prepareSolWritingWire } from '@/scripts/personal-sol-writing-transport';
-import { createEngineStoryApiSource,simpleAnthropicDispatch } from './story-api-source';
+import { createEngineStoryApiSource, engineSolStoryEditorRecord, simpleAnthropicDispatch } from './story-api-source';
+import { ENGINE_REPAIRED_STORY_READINGS, ENGINE_STORY_READINGS, ENGINE_STORY_REPAIR_EDITOR, ENGINE_STORY_REPAIR_SLOTS,
+  type EngineStoryReadingStep } from './story-content-repair-policy';
+import { inspectEngineOrderMeter } from './order-meter';
 import { prepareEngineAnthropic,prepareEngineResponse,type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime,EngineProviderResult } from './durable-worker';
 import type { EngineOrderAuthority } from './contract';
-import { engineSiteFail, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED, ENGINE_STORYBOARD_PACKET_LIMIT } from './contract';
+import { engineSiteFail, ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED, ENGINE_STORYBOARD_PACKET_LIMIT } from './contract';
 import { engineRefusalOutsideCalls } from './failure-policy';
 import {compactSchemaDefinitions} from '@/scripts/personal-opus-storyboard-transport';
 import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD} from './local-trial-recovery-policy';
@@ -75,14 +82,15 @@ export function engineStoryboardRequest<T>(build:()=>T):T{
 }
 type CompiledStoryReading=Awaited<ReturnType<typeof compileCausalSourceReadingWithCorrection>>['reading'];
 /** One story reading as the strict compiler decided it under the order's own authority. */
-export type EngineStoryReadingOutcome={stage:'final_review'|'comparison'}&(
+export type EngineStoryReadingOutcome={step:EngineStoryReadingStep}&(
  {status:'admitted';reading:CompiledStoryReading;citationCorrected:boolean}|
  {status:'refused';refusal:string;raw:unknown});
 /** Same four story operations and exact wire construction as the native recipe; no default transport. */
-export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:StorySnapshot,ports:EngineProviderPorts){
+export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:StorySnapshot,ports:EngineProviderPorts,db?:PrismaClient){
  // The story writer's and source compiler's refusal of a saved answer, outside any call, is named (failure-policy), never a transient retry.
  return engineRefusalOutsideCalls(runtime,ENGINE_STORY_PREPARATION_REFUSED,async runtime=>{
- const {source,outcomes}=await readEngineStorySource(runtime,snapshot,ports);
+ const original = await readEngineStorySource(runtime, snapshot, ports);
+ const {source,outcomes} = await readEngineStoryRepair(runtime, snapshot, ports, original, db) ?? original;
  // A settled answer the strict compiler refuses is the same decision on every replay: a quality hold, never an infrastructure retry.
  const readings=outcomes.map(outcome=>outcome.status==='admitted'?outcome.reading:engineSiteFail(ENGINE_STORY_READING_INVALID));
  if(readings.some(reading=>reading.findings.some(simpleStoryFindingIsMaterial)))engineSiteFail(ENGINE_STORY_READING_HELD);
@@ -103,30 +111,102 @@ export async function readEngineStorySource(runtime:EngineRuntime,snapshot:Story
   if(!answer.usage||answer.estimatedMicroUsd===null)engineSiteFail('engine_story_usage_unknown');records[call.stage]=answer;
   return {output:answer.output,usage:answer.usage,estimatedUsd:answer.estimatedMicroUsd/1e6};
  },{model:SIMPLE_WRITING_ROLES.label,reservedUsd:authority.budget.maximumMicroUsd/1e6});
- const source=createEngineStoryApiSource(authority,snapshot.request,snapshot.options,seed,generated,records),outcomes:EngineStoryReadingOutcome[]=[];
- // The comparison contract is the order's own: an absent policy is the exact historical packet and wire.
- const packets=simpleStoryReadingPackets(snapshot.request,source,snapshot.options,authority.storyComparisonPolicy);
- for(const stage of ['final_review','comparison'] as const){
-  const numbered=causalSourceReviewPacket(packets[stage==='final_review'?'final':'comparison']);
+ const source = createEngineStoryApiSource(authority, snapshot.request, snapshot.options, seed, generated, records);
+ return readStoryCandidate(runtime, snapshot, ports, source, ENGINE_STORY_READINGS);
+}
+
+async function readStoryCandidate(runtime: EngineRuntime, snapshot: StorySnapshot, ports: EngineProviderPorts,
+  source: CurrentSimpleStoryResult, steps: typeof ENGINE_STORY_READINGS | typeof ENGINE_REPAIRED_STORY_READINGS) {
+ const authority = runtime.checkpoint.authority, outcomes: EngineStoryReadingOutcome[] = [];
+ // Each reading uses the order's pinned comparison policy and the candidate it will gate.
+ const packets = simpleStoryReadingPackets(snapshot.request, source, snapshot.options, authority.storyComparisonPolicy);
+ for (const stage of ['final_review','comparison'] as const) {
+  const step = steps[stage], packet = packets[stage === 'final_review' ? 'final' : 'comparison'];
+  const numbered = causalSourceReviewPacket(packet);
   const body={model:'gpt-6.1-sol',store:false,service_tier:'default',reasoning:{effort:'medium'},instructions:numbered.instructions,
    input:canonicalJson({packetDigest:numbered.packetDigest,packet:numbered.packet}),max_output_tokens:16_000,text:{format:zodTextFormat(numbered.schema,'engine_story_reading')}};
-  const answer=await runtime.call(prepareEngineResponse(authority,`story_${stage}`,body,x=>x,ports));
+  const answer=await runtime.call(prepareEngineResponse(authority,step,body,x=>x,ports));
   let checked:Awaited<ReturnType<typeof compileCausalSourceReadingWithCorrection>>;
   try{
-   checked=await compileCausalSourceReadingWithCorrection(packets[stage==='final_review'?'final':'comparison'],answer.output,
-    async correction=>(await runtime.call(prepareEngineResponse(authority,`story_${stage}_citation`,{model:'gpt-6.1-sol',store:false,service_tier:'default',reasoning:{effort:'medium'},
+   checked=await compileCausalSourceReadingWithCorrection(packet,answer.output,
+    async correction=>(await runtime.call(prepareEngineResponse(authority,`${step}_citation`,{model:'gpt-6.1-sol',store:false,service_tier:'default',reasoning:{effort:'medium'},
      instructions:correction.instructions,input:correction.input,max_output_tokens:correction.maxOutputTokens,text:{format:zodTextFormat(correction.schema,'engine_story_citation_correction')}},x=>x,ports))).output);
   }catch(error){
    // Only the strict compiler's refusal is a reading outcome; a pause, transport or replay error propagates unchanged.
-   if(error instanceof CausalExperimentError){outcomes.push({stage,status:'refused',refusal:error.code,raw:answer.output});return {source,outcomes};}
+   if(error instanceof CausalExperimentError){outcomes.push({step,status:'refused',refusal:error.code,raw:answer.output});return {source,outcomes};}
    throw error;
   }
-  outcomes.push({stage,status:'admitted',reading:checked.reading,citationCorrected:checked.citationCorrection!==null});
+  outcomes.push({step,status:'admitted',reading:checked.reading,citationCorrected:checked.citationCorrection!==null});
  }
  return {source,outcomes};
 }
+/** The original two admissible readings can buy exactly one content repair. The durable runtime owns all claims and replays. */
+export async function readEngineStoryRepair(runtime: EngineRuntime, snapshot: StorySnapshot, ports: EngineProviderPorts,
+  original: Awaited<ReturnType<typeof readEngineStorySource>>, db?: PrismaClient) {
+  const authority = runtime.checkpoint.authority;
+  if (authority.storyContentRepairPolicy !== STORY_CONTENT_REPAIR_POLICY) return null;
+  const readings = original.outcomes.flatMap(outcome => outcome.status === 'admitted' ? [outcome.reading] : []);
+  if (readings.length !== 2 || !readings.some(reading => reading.findings.some(simpleStoryFindingIsMaterial))) return null;
+
+  const { request, options } = snapshot;
+  let plan;
+  try {
+    const { call } = prepareSimpleStoryRepair(request, original.source, readings, options, STORY_CONTENT_REPAIR_POLICY);
+    plan = prepareEngineResponse(authority, ENGINE_STORY_REPAIR_EDITOR, prepareSolWritingWire(call).payload, value => call.schema.parse(value), ports);
+  } catch (error) {
+    if (!runtime.signal.aborted && (error instanceof SimpleStorySourceError ||
+      error instanceof CausalHostError && error.code === 'wire_limit' ||
+      error instanceof EngineSiteError && error.code === 'engine_responses_input_limit'))
+      throw Object.assign(new EngineSiteError(ENGINE_STORY_CONTENT_REPAIR_REFUSED), { cause: error });
+    throw error;
+  }
+
+  // Check the entire repair before its first dispatch, including one citation correction per new reading.
+  // An invocation that replays the claimed editor already belongs to that same budget and wire.
+  if (!runtime.checkpoint.calls[ENGINE_STORY_REPAIR_EDITOR]) {
+    if (!db) engineSiteFail('engine_story_content_repair_meter_required');
+    const meter = await inspectEngineOrderMeter(db, authority);
+    if (meter.blocked) engineSiteFail('engine_previous_call_unresolved_or_failed');
+    const reserve = ENGINE_STORY_REPAIR_SLOTS.reduce((total, slot) => total + slot.maximumMicroUsd, 0);
+    if (meter.logicalCalls + ENGINE_STORY_REPAIR_SLOTS.length > authority.budget.maximumCalls ||
+      meter.accountedMicroUsd + reserve > authority.budget.maximumMicroUsd)
+      throw Object.assign(new EngineSiteError(ENGINE_STORY_CONTENT_REPAIR_REFUSED),
+        { cause: new EngineSiteError('engine_story_content_repair_budget') });
+  }
+
+  let result;
+  try {
+    result = await runtime.call(plan);
+  } catch (error) {
+    if (!runtime.signal.aborted && runtime.checkpoint.calls[ENGINE_STORY_REPAIR_EDITOR]?.settled && error instanceof EngineSiteError &&
+      ['engine_worker_provider_result_unusable', 'engine_worker_saved_result_unusable'].includes(error.code))
+      throw Object.assign(new EngineSiteError(ENGINE_STORY_CONTENT_REPAIR_REFUSED), { cause: error });
+    throw error;
+  }
+  let repaired;
+  try {
+    repaired = createRepairedSimpleStorySource(request, original.source, readings, engineSolStoryEditorRecord(result),
+      options, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD / 1e6, STORY_CONTENT_REPAIR_POLICY);
+  } catch (error) {
+    if (!runtime.signal.aborted && error instanceof SimpleStorySourceError)
+      throw Object.assign(new EngineSiteError(ENGINE_STORY_CONTENT_REPAIR_REFUSED), { cause: error });
+    throw error;
+  }
+  return readStoryCandidate(runtime, snapshot, ports, repaired.source, ENGINE_REPAIRED_STORY_READINGS);
+}
+
+/** A saved repaired source reaches illustration only on the same authority with its settled fresh readings. */
+export function assertEngineStoryRepairLineage(runtime: EngineRuntime, source: unknown) {
+  if ((source as { simpleSource?: { version?: string } } | null)?.simpleSource?.version !== HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION) return;
+  const { authority, calls } = runtime.checkpoint;
+  if (authority.storyContentRepairPolicy !== STORY_CONTENT_REPAIR_POLICY ||
+    [ENGINE_STORY_REPAIR_EDITOR, ...Object.values(ENGINE_REPAIRED_STORY_READINGS)].some(step => !calls[step]?.settled || !calls[step]?.resultAssetId))
+    engineSiteFail('engine_story_content_repair_lineage');
+}
+
 export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:StorySnapshot,source:Awaited<ReturnType<typeof prepareEngineStorySource>>['source'],
  ports:EngineProviderPorts,prefix:'initial'|'prep'|'initial_repair_1'|'initial_repair_2'|'initial_repair_3'|'initial_repair_4'|'bound_repair',existingChildAppearance?:ExistingChildAppearance,anyRepair?:AnyStoryboardRepair){
+ assertEngineStoryRepairLineage(runtime, source);
  // A compile-refusal repair is the first repair of the stage's first plan, in the first repair slot, under this order's own policy only.
  if(chainHasRefusalRepair(anyRepair)&&!engineRefusalRepairAvailable(runtime.checkpoint.authority)||isRefusalRepair(anyRepair)&&(prefix!=='initial_repair_1'||existingChildAppearance))
   engineSiteFail('engine_refusal_repair_authority');

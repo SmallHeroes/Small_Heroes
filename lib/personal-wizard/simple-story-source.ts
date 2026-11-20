@@ -20,6 +20,8 @@ import { MOMENTUM_REVIEW_INSTRUCTIONS } from './simple-story-momentum-policy';
 import { SIMPLE_WRITING_ROLES } from './simple-writing-roles';
 import { replaySettlement } from '../../scripts/personal-response-settlement';
 import { STORY_COMPARISON_IMPACT_INSTRUCTIONS, STORY_COMPARISON_IMPACT_V1, type StoryComparisonImpactPolicy } from './story-comparison-impact';
+import { STORY_CONTENT_REPAIR_POLICY, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD, citedRepairPages,
+  scopedStoryRepairCall, storyRepairScopeViolation } from './story-content-repair-policy';
 
 export const CURRENT_SIMPLE_SOURCE_VERSION = 'personal-simple-story-source/diagnostic-v1' as const;
 export const REPAIRED_SIMPLE_SOURCE_VERSION = 'personal-simple-story-source/diagnostic-v1-repair' as const;
@@ -29,12 +31,14 @@ export const SOL_REPAIRED_SOURCE_VERSION = 'personal-simple-story-source/sol-v1-
 export const ROLES_SIMPLE_SOURCE_VERSION = 'personal-simple-story-source/roles-v1' as const;
 /** Explicit hosted API provenance. Historical CLI/Responses receipts never pass under this version. */
 export const ANTHROPIC_SIMPLE_SOURCE_VERSION = 'personal-simple-story-source/anthropic-api-roles-v1' as const;
+export const HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION = 'personal-simple-story-source/anthropic-api-roles-v1-repair' as const;
 export type SimpleWritingModel = typeof CAUSAL_MODELS.opus | typeof SOL_WRITING.model | typeof SIMPLE_WRITING_ROLES.label;
 const MODEL = CAUSAL_MODELS.opus; // Existing approved diagnostic authority, not a production default.
 if (SIMPLE_WRITING_ROLES.author !== MODEL || SIMPLE_WRITING_ROLES.editor !== SOL_WRITING.model) throw Error('simple_story_source_roles');
 /** Which model each role must have, by the source's own immutable version, never by the caller's preference. */
 function writingRoute(version: string) {
-  if (version === ROLES_SIMPLE_SOURCE_VERSION || version === ANTHROPIC_SIMPLE_SOURCE_VERSION) return { author: MODEL, editor: SOL_WRITING.model, label: SIMPLE_WRITING_ROLES.label, split: true } as const;
+  if (version === ROLES_SIMPLE_SOURCE_VERSION || version === ANTHROPIC_SIMPLE_SOURCE_VERSION ||
+    version === HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION) return { author: MODEL, editor: SOL_WRITING.model, label: SIMPLE_WRITING_ROLES.label, split: true } as const;
   const model = version === SOL_SIMPLE_SOURCE_VERSION || version === SOL_REPAIRED_SOURCE_VERSION ? SOL_WRITING.model : MODEL;
   return { author: model, editor: model, label: model, split: false } as const;
 }
@@ -64,11 +68,15 @@ const evidenceSchema = (pages: number, experience?: SimpleStoryExperience) => z.
 const originalSimpleStoryResultSchema = personalStoryResultObjectSchema.extend({ simpleSource: z.object({
   version: z.enum([CURRENT_SIMPLE_SOURCE_VERSION, SOL_SIMPLE_SOURCE_VERSION, ROLES_SIMPLE_SOURCE_VERSION, ANTHROPIC_SIMPLE_SOURCE_VERSION]), evidence: z.unknown(), author: receipt, editor: receipt,
 }).strict() }).strict();
+const repairRecord = z.object({ prior: z.unknown(), readings: z.array(z.unknown()).length(2), guidance: z.unknown(),
+  reservedUsd: z.number().finite().positive().max(2) }).strict();
 export const currentSimpleStoryResultSchema = z.union([originalSimpleStoryResultSchema,
-  personalSimpleRepairResultObjectSchema.extend({ simpleSource: z.object({ version: z.enum([REPAIRED_SIMPLE_SOURCE_VERSION, SOL_REPAIRED_SOURCE_VERSION]), evidence: z.unknown(), author: receipt, editor: receipt,
-    repair: z.object({ prior: z.unknown(), readings: z.array(z.unknown()).length(2), guidance: z.unknown(),
-      reservedUsd: z.number().finite().positive().max(2) }).strict() }).strict(),
-  }).strict(),
+  personalSimpleRepairResultObjectSchema.extend({ simpleSource: z.object({ version: z.enum([REPAIRED_SIMPLE_SOURCE_VERSION, SOL_REPAIRED_SOURCE_VERSION]),
+    evidence: z.unknown(), author: receipt, editor: receipt, repair: repairRecord }).strict() }).strict(),
+  personalSimpleRepairResultObjectSchema.extend({ simpleSource: z.object({ version: z.literal(HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION),
+    evidence: z.unknown(), author: receipt, editor: receipt,
+    repair: repairRecord.extend({ policy: z.literal(STORY_CONTENT_REPAIR_POLICY),
+      reservedUsd: z.literal(STORY_CONTENT_REPAIR_RESERVE_MICRO_USD / 1e6) }).strict() }).strict() }).strict(),
 ]);
 export type CurrentSimpleStoryResult = z.infer<typeof currentSimpleStoryResultSchema>;
 const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
@@ -109,8 +117,8 @@ export function simpleStoryReadingPackets(request: unknown, result: CurrentSimpl
 function historicalReadingPackets(request: unknown, result: CurrentSimpleStoryResult, options: PersonalWizardOptions) {
   const prepared = prepareFromEvidence(request, options, result.simpleSource.evidence);
   const evidence = evidenceSchema(prepared.book.pages, prepared.book.storyExperience).parse(result.simpleSource.evidence);
-  const repaired = result.simpleSource.version === REPAIRED_SIMPLE_SOURCE_VERSION || result.simpleSource.version === SOL_REPAIRED_SOURCE_VERSION;
-  const baseline = result.simpleSource.version === REPAIRED_SIMPLE_SOURCE_VERSION || result.simpleSource.version === SOL_REPAIRED_SOURCE_VERSION
+  const repaired = 'repair' in result.simpleSource;
+  const baseline = 'repair' in result.simpleSource
     ? evidenceSchema(prepared.book.pages, prepared.book.storyExperience).parse(originalSimpleStoryResultSchema.parse(result.simpleSource.repair.prior).simpleSource.evidence).edited : evidence.draft;
   const original = compileSimpleStory(prepared, baseline, result.accounting, repaired);
   const document = (r: typeof original) => ({ plan: r.plan, manuscript: r.manuscript,
@@ -129,14 +137,17 @@ function historicalReadingPackets(request: unknown, result: CurrentSimpleStoryRe
 }
 
 /** All material claims or no repair. No scores, summaries, preferences, proposed fixes or silent cap omissions. */
-export function prepareSimpleStoryRepair(request: unknown, priorRaw: unknown, readingsRaw: unknown[], options: PersonalWizardOptions) {
+export function prepareSimpleStoryRepair(request: unknown, priorRaw: unknown, readingsRaw: unknown[], options: PersonalWizardOptions,
+  policy?: typeof STORY_CONTENT_REPAIR_POLICY) {
   try {
-    // The literal old envelope prohibits repair chains before recursive admission can begin.
-    // A role-split source has no repair contract yet: its editor route and lineage were never defined for repair.
-    if ([ROLES_SIMPLE_SOURCE_VERSION, ANTHROPIC_SIMPLE_SOURCE_VERSION].includes(originalSimpleStoryResultSchema.parse(priorRaw).simpleSource.version as typeof ROLES_SIMPLE_SOURCE_VERSION)) return fail('repair_route');
+    // Admit an original source envelope to bound the lineage to one repair.
+    const version = originalSimpleStoryResultSchema.parse(priorRaw).simpleSource.version;
+    const hosted = version === ANTHROPIC_SIMPLE_SOURCE_VERSION;
+    if (version === ROLES_SIMPLE_SOURCE_VERSION || policy !== (hosted ? STORY_CONTENT_REPAIR_POLICY : undefined))
+      return fail('repair_route');
     const prior = admitCurrentSimpleStorySource(request, priorRaw, options);
     if (readingsRaw.length !== 2) return fail('repair_reading_binding');
-    const packets = simpleStoryReadingPackets(request, prior, options);
+    const packets = simpleStoryReadingPackets(request, prior, options, hosted ? STORY_COMPARISON_IMPACT_V1 : undefined);
     const readings = [packets.final, packets.comparison].map((packet, index) => {
       const raw = readingsRaw[index];
       if (!raw || typeof raw !== 'object' || !('sourceEvidence' in raw)) return fail('repair_reading_binding');
@@ -158,8 +169,14 @@ export function prepareSimpleStoryRepair(request: unknown, priorRaw: unknown, re
       targetDigest: digest(priorEvidence.edited), readingDigests: readings.map(causalDigest), findings };
     if (Buffer.byteLength(canonicalJson(guidance), 'utf8') > 12000) return fail('repair_guidance_limit');
     const targetCheck = checkSimpleStory(prepared, priorEvidence.edited), mechanical = editorFindings(prepared, targetCheck);
-    return { prior, priorEvidence, prepared, readings, guidance,
-      call: simpleEditorCall(prepared, priorEvidence.edited, mechanical, guidance) };
+    const call = simpleEditorCall(prepared, priorEvidence.edited, mechanical, guidance);
+    if (hosted) {
+      const editablePages = citedRepairPages(guidance, prepared.book.pages);
+      if (!editablePages) return fail('repair_scope_unavailable');
+      return { prior, priorEvidence, prepared, readings, guidance, editablePages,
+        call: scopedStoryRepairCall(call, editablePages) };
+    }
+    return { prior, priorEvidence, prepared, readings, guidance, call };
   } catch (error) { if (error instanceof SimpleStorySourceError) throw error; return fail('repair_invalid'); }
 }
 
@@ -221,12 +238,14 @@ export function admitCurrentSimpleStorySource(request: unknown, raw: unknown, op
     if (canonicalJson(raw) !== canonicalJson(result)) return fail('noncanonical');
     const { simpleSource, ...common } = result;
     const route = writingRoute(simpleSource.version);
-    const apiSource = simpleSource.version === ANTHROPIC_SIMPLE_SOURCE_VERSION;
+    const hostedRepair = simpleSource.version === HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION;
+    const apiSource = simpleSource.version === ANTHROPIC_SIMPLE_SOURCE_VERSION || hostedRepair;
+    const repairEvidence = 'repair' in simpleSource ? simpleSource.repair : null;
     if ((simpleSource.author.version === 'simple-anthropic-api-receipt-projection/v1') !== apiSource ||
         simpleSource.editor.version === 'simple-anthropic-api-receipt-projection/v1' ||
         apiSource && simpleSource.editor.version !== 'simple-responses-receipt-projection/v1') return fail('receipt_route');
     if (simpleSource.author.model !== route.author || simpleSource.editor.model !== route.editor) return fail('receipt_route');
-    (simpleSource.version === REPAIRED_SIMPLE_SOURCE_VERSION || simpleSource.version === SOL_REPAIRED_SOURCE_VERSION ? personalSimpleRepairResultSchema : personalStoryResultSchema).parse(common);
+    (repairEvidence ? personalSimpleRepairResultSchema : personalStoryResultSchema).parse(common);
     const prepared = prepareFromEvidence(request, options, simpleSource.evidence);
     if (prepared.book.companion.appearance.status !== 'registry_declared') return fail('appearance_unresolved');
     const evidence = evidenceSchema(prepared.book.pages, prepared.book.storyExperience).parse(simpleSource.evidence);
@@ -240,11 +259,15 @@ export function admitCurrentSimpleStorySource(request: unknown, raw: unknown, op
     if (canonicalJson(evidence.draftCheck) !== canonicalJson(draftCheck) || canonicalJson(evidence.finalCheck) !== canonicalJson(finalCheck) ||
         canonicalJson(evidence.findings) !== canonicalJson(findings)) return fail('checks_binding');
     if (finalCheck.hard.length) return fail('mechanical_held');
-    const repair = simpleSource.version === REPAIRED_SIMPLE_SOURCE_VERSION || simpleSource.version === SOL_REPAIRED_SOURCE_VERSION ?
-      prepareSimpleStoryRepair(request, simpleSource.repair.prior, simpleSource.repair.readings, options) : null;
-    if (repair && (canonicalJson((simpleSource.version === REPAIRED_SIMPLE_SOURCE_VERSION || simpleSource.version === SOL_REPAIRED_SOURCE_VERSION) && simpleSource.repair.guidance) !== canonicalJson(repair.guidance) ||
+    const repair = repairEvidence ?
+      prepareSimpleStoryRepair(request, repairEvidence.prior, repairEvidence.readings, options, hostedRepair ? STORY_CONTENT_REPAIR_POLICY : undefined) : null;
+    if (repair && (canonicalJson(repairEvidence!.guidance) !== canonicalJson(repair.guidance) ||
         canonicalJson({ ...evidence, edited: repair.priorEvidence.edited, editorChanges: repair.priorEvidence.editorChanges,
           finalCheck: repair.priorEvidence.finalCheck, calls: repair.priorEvidence.calls }) !== canonicalJson(repair.priorEvidence))) return fail('repair_lineage');
+    if (repair?.editablePages) {
+      const violation = storyRepairScopeViolation(repair.priorEvidence.edited, evidence.edited, repair.editablePages);
+      if (violation) return fail(violation);
+    }
     const authorCall = simpleAuthorCall(prepared), editorCall = repair?.call ?? simpleEditorCall(prepared, evidence.draft, findings);
     const author = simpleSource.author, editor = simpleSource.editor;
     if (evidence.calls.author !== callDigest(authorCall) || evidence.calls.editor !== callDigest(editorCall) ||
@@ -261,8 +284,9 @@ export function admitCurrentSimpleStorySource(request: unknown, raw: unknown, op
     if (result.accounting.model !== route.label || result.accounting.providerCalls !== (repair ? 3 : 2) ||
         (route.split ? result.accounting.estimatedUsd !== null : result.accounting.estimatedUsd !== estimated || estimated > result.accounting.reservedUsd) ||
         canonicalJson(result.accounting.usage) !== canonicalJson(expectedUsage) ||
-        repair && (simpleSource.version === REPAIRED_SIMPLE_SOURCE_VERSION || simpleSource.version === SOL_REPAIRED_SOURCE_VERSION) &&
-          result.accounting.reservedUsd !== repair.prior.accounting.reservedUsd + simpleSource.repair.reservedUsd) return fail('accounting_binding');
+        repair && result.accounting.reservedUsd !== repair.prior.accounting.reservedUsd + (hostedRepair ? 0 : repairEvidence!.reservedUsd) ||
+        hostedRepair && (estimated > result.accounting.reservedUsd || editor.estimatedMicroUsd > STORY_CONTENT_REPAIR_RESERVE_MICRO_USD))
+      return fail('accounting_binding');
     if (repair && repair.guidance.findings.some(f => evidence.editorChanges.filter(s =>
       s.startsWith(`${f.id} changed:`) || s.startsWith(`${f.id} kept:`)).length !== 1)) return fail('repair_disposition');
     const compiled = compileSimpleStory(prepared, evidence.edited, result.accounting, !!repair);
@@ -273,9 +297,9 @@ export function admitCurrentSimpleStorySource(request: unknown, raw: unknown, op
 
 /** One actual fresh editor receipt, preserving original author and prior editor provenance and all writing costs. */
 export function createRepairedSimpleStorySource(request: unknown, prior: unknown, readings: unknown[], rawReceipt: unknown,
-  options: PersonalWizardOptions, reservedUsd: number) {
-  const ready = prepareSimpleStoryRepair(request, prior, readings, options);
-  const sol = ready.prior.simpleSource.version === SOL_SIMPLE_SOURCE_VERSION;
+  options: PersonalWizardOptions, reservedUsd: number, policy?: typeof STORY_CONTENT_REPAIR_POLICY) {
+  const ready = prepareSimpleStoryRepair(request, prior, readings, options, policy);
+  const sol = policy === STORY_CONTENT_REPAIR_POLICY || ready.prior.simpleSource.version === SOL_SIMPLE_SOURCE_VERSION;
   const editor = sol ? projectSimpleSolReceipt(ready.call, rawReceipt) : projectSimpleCliReceipt(ready.call, rawReceipt);
   const output = ready.call.schema.parse(z.object({ output: z.unknown() }).passthrough().parse(rawReceipt).output);
   const { editorChanges, ...rawEdited } = output;
@@ -286,12 +310,13 @@ export function createRepairedSimpleStorySource(request: unknown, prior: unknown
     draftCheck, findings: editorFindings(ready.prepared, draftCheck), edited, editorChanges: editorChanges as string[], finalCheck,
     calls: { author: ready.priorEvidence.calls.author, editor: callDigest(ready.call) } };
   const author = ready.prior.simpleSource.author, priorEditor = ready.prior.simpleSource.editor;
-  const accounting = { ...ready.prior.accounting, providerCalls: 3, reservedUsd: ready.prior.accounting.reservedUsd + reservedUsd,
-    estimatedUsd: (author.estimatedMicroUsd + priorEditor.estimatedMicroUsd + editor.estimatedMicroUsd) / 1e6,
+  const accounting = { ...ready.prior.accounting, providerCalls: 3, reservedUsd: ready.prior.accounting.reservedUsd + (policy ? 0 : reservedUsd),
+    estimatedUsd: policy ? null : (author.estimatedMicroUsd + priorEditor.estimatedMicroUsd + editor.estimatedMicroUsd) / 1e6,
     usage: [author.usage, priorEditor.usage, editor.usage] };
   const result = compileSimpleStory(ready.prepared, edited, accounting, true);
-  const source = admitCurrentSimpleStorySource(request, { ...result, simpleSource: { version: sol ? SOL_REPAIRED_SOURCE_VERSION : REPAIRED_SIMPLE_SOURCE_VERSION,
-    evidence, author, editor, repair: { prior: ready.prior, readings: ready.readings, guidance: ready.guidance, reservedUsd } } }, options);
+  const version = policy ? HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION : sol ? SOL_REPAIRED_SOURCE_VERSION : REPAIRED_SIMPLE_SOURCE_VERSION;
+  const source = admitCurrentSimpleStorySource(request, { ...result, simpleSource: { version, evidence, author, editor,
+    repair: { prior: ready.prior, readings: ready.readings, guidance: ready.guidance, reservedUsd, ...(policy ? { policy } : {}) } } }, options);
   return { source, generated: { result, evidence } };
 }
 

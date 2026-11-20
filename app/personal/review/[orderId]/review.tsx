@@ -5,7 +5,14 @@ import type { QaStoryReading } from '@/lib/engine-site/qa-story-readings';
 const STORYBOARD_HOLD_CODE = 'engine_storyboard_held';
 const STORYBOARD_PREPARATION_REFUSED = 'engine_storyboard_preparation_refused';
 const STORY_HOLD_CODES = ['engine_story_reading_held', 'engine_story_reading_invalid'];
-const readingLabels: Record<QaStoryReading['step'], string> = { story_final_review: 'ביקורת הסיפור הסופי', story_comparison: 'השוואה בין הטיוטה לעריכה' };
+const readingLabels: Record<QaStoryReading['step'], string> = {
+  story_final_review: 'ביקורת הסיפור הסופי', story_comparison: 'השוואה בין הטיוטה לעריכה',
+  story_repair_final_review: 'ביקורת הסיפור אחרי התיקון', story_repair_comparison: 'השוואה לפני ואחרי תיקון התוכן',
+};
+const storyHoldReasons: Record<string, string> = {
+  engine_story_reading_invalid: 'תשובת הביקורת השמורה לא עברה את בדיקת המבנה והסימוכין.',
+  engine_story_content_repair_refused: 'התיקון הממוקד לא עמד בתנאים לעריכת התוכן. הפירוט הטכני מתאר את הסיבה.',
+};
 const severityLabels: Record<string, string> = { blocking: 'חוסם', meaningful: 'משמעותי', polish: 'ליטוש' };
 const kindLabels: Record<string, string> = { issue: 'בעיה', preference: 'העדפה', improvement: 'שיפור', remaining_problem: 'בעיה שנשארה', new_regression: 'נסיגה בעריכה' };
 const finishedLabels: Record<string, string> = { breaks_requirement: 'הסיפור הסופי לא עומד בדרישה', requirement_still_met: 'הסיפור הסופי עדיין עומד בדרישה', not_applicable: 'לא רלוונטי' };
@@ -100,7 +107,7 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
   </main>;
   if(data?.kind==='infrastructure' && STORY_HOLD_CODES.includes(data.code))return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
     <h1>ביקורת הטקסט עצרה את הספר</h1>{notices}<p role="status">{message}</p>
-    <p>{data.code==='engine_story_reading_invalid'?'תשובת הביקורת השמורה לא עברה את בדיקת המבנה והסימוכין.':'אחת מביקורות הטקסט סימנה ממצא חוסם.'} העצירה קרתה לפני לוח האיורים. חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
+    <p>{storyHoldReasons[data.code] ?? 'אחת מביקורות הטקסט סימנה ממצא חוסם.'} העצירה קרתה לפני לוח האיורים. חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
     {data.storyReadings?.length ? data.storyReadings.map(reading =>
       <details key={reading.step} open>
         <summary>{readingLabels[reading.step]}</summary>

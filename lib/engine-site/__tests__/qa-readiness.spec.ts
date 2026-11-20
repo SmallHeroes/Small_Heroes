@@ -10,6 +10,8 @@ import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
 import { engineRefusalRepairAvailable } from '../storyboard-refusal-repair-policy';
+import { STORY_CONTENT_REPAIR_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
+import { ENGINE_STORY_REPAIR_SLOTS } from '../story-content-repair-policy';
 import { authority } from './fixtures';
 import { syntheticEngineActivationEnv, syntheticEngineQaEnv } from './synthetic-order';
 
@@ -245,6 +247,45 @@ describe('isolated Wizard QA read-only readiness', () => {
     runtime.bucket.mockResolvedValue({ data: { public: false } });
     expect(await (await GET()).json()).toMatchObject({ qaScope: true, payment: 'fake', maxOrders: 7, availableOrders: 1,
       spendPolicy: { storyboardRefusalRepairPolicy: STORYBOARD_REFUSAL_REPAIR_VERSION, storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1 } });
+  });
+
+  it('binds the story repair slots to a future QA order inside the current cap', async () => {
+    setQaEnvironment();
+    const parsed = JSON.parse(process.env.ENGINE_SITE_SPEND_POLICY!);
+    const prior = { ...parsed, qaWorkerDispatch: ENGINE_QA_QUEUE_DISPATCH, engineProfile: { ...parsed.engineProfile,
+      hostedLocationsRepairPolicy: ENGINE_HOSTED_LOCATIONS_REPAIR, materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2,
+      storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1, storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1,
+      storyboardRefusalRepairPolicy: STORYBOARD_REFUSAL_REPAIR_VERSION } };
+    const next = { ...prior, engineProfile: { ...prior.engineProfile, storyContentRepairPolicy: STORY_CONTENT_REPAIR_POLICY } };
+    const env = { ...syntheticEngineActivationEnv(), ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake',
+      GENERATION_SECRET: 'SYNTHETIC_GENERATION_KEY', VERCEL_DEPLOYMENT_ID: 'dpl_synthetic',
+      ENGINE_SITE_QA_MAX_ORDERS: '8', ENGINE_SITE_SPEND_POLICY: JSON.stringify(next) };
+    const before = configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(prior) });
+    const after = configuredEngineSpendPolicy(env);
+    const slots = engineOrderSteps(after);
+    expect(engineOrderSteps(before)).toHaveLength(111);
+    expect(slots).toHaveLength(116);
+    expect(slots.filter(step => !ENGINE_STORY_REPAIR_SLOTS.some(repair => repair.id === step.id))).toEqual(engineOrderSteps(before));
+    expect(slots.filter(step => ENGINE_STORY_REPAIR_SLOTS.some(repair => repair.id === step.id))).toEqual(ENGINE_STORY_REPAIR_SLOTS);
+    expect(new Set(slots.map(slot => slot.id)).size).toBe(slots.length);
+    const base = authority();
+    const order = { ...base, ...engineProfileAuthority(after), sourceRevision: after.sourceRevision,
+      policySha256: enginePolicyDigest(after), budget: { ...base.budget, maximumMicroUsd: 12_000_000, maximumCalls: 121, steps: slots } };
+    expect(() => assertEnginePolicyCurrent(engineOrderAuthoritySchema.parse(order), env)).not.toThrow();
+    expect(() => assertEnginePolicyCurrent(order, { ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(prior) })).toThrow('engine_runtime_policy_changed');
+    expect(engineOrderAuthoritySchema.safeParse({ ...order, storyComparisonPolicy: undefined }).success).toBe(false);
+    expect(engineOrderAuthoritySchema.safeParse({ ...order, budget: { ...order.budget, steps: engineOrderSteps(before) } }).success).toBe(false);
+    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...next, maximumCalls: 115 }) }))
+      .toThrow('engine_story_content_repair_scope_required');
+    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...next,
+      engineProfile: { ...next.engineProfile, storyComparisonPolicy: undefined } }) })).toThrow('engine_story_content_repair_scope_required');
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    runtime.query.mockResolvedValue([{ safe: true }]);
+    runtime.slots.mockResolvedValue(7);
+    runtime.parents.mockResolvedValue(1);
+    runtime.bucket.mockResolvedValue({ data: { public: false } });
+    expect(await (await GET()).json()).toMatchObject({ qaScope: true, maxOrders: 8, availableOrders: 1,
+      spendPolicy: { storyContentRepairPolicy: STORY_CONTENT_REPAIR_POLICY, maximumUsd: 12, maximumCalls: 121 } });
   });
 
   it('makes no database or bucket request when a staging deployment points to the wrong project', async () => {
