@@ -9,8 +9,10 @@ const escapeMarkup = (text: string) => text.replace(/&/g, '&amp;').replace(/</g,
 /** Pango shapes Hebrew, niqqud, mixed digits and punctuation using a bundled font. No URL/font fallback. */
 async function textImage(text: string, size: number, width: number, maximumHeight: number) {
   if (!text.trim() || text.length > 5000 || /[\u0000-\u0008]/.test(text)) engineSiteFail('engine_pdf_text_invalid');
-  const { data, info } = await sharp({ text: { text: `<span foreground="#3d2917">${escapeMarkup(text)}</span>`,
-    font: `Heebo ${size}`, fontfile: join(process.cwd(), 'backend/assets/fonts/Heebo-Regular.ttf'), width, align: 'right', rgba: true, dpi: 72 } }).png().toBuffer({ resolveWithObject: true });
+  // Pango mirrors logical alignment for RTL paragraphs. Mark each paragraph RTL, including those starting with Latin text or numbers.
+  const rtlText = text.replace(/\r\n?/g, '\n').replace(/^/gm, '\u200f');
+  const { data, info } = await sharp({ text: { text: `<span foreground="#3d2917">${escapeMarkup(rtlText)}</span>`,
+    font: `Heebo ${size}`, fontfile: join(process.cwd(), 'backend/assets/fonts/Heebo-Regular.ttf'), width, align: 'left', rgba: true, dpi: 72 } }).png().toBuffer({ resolveWithObject: true });
   if (info.height > maximumHeight || info.width > width) engineSiteFail('engine_pdf_text_overflow');
   return { data, width: info.width, height: info.height };
 }
