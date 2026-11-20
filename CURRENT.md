@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-20 — Two offline book exercises and Hebrew PDF alignment
+
+- Code `f56fe57f` corrects PDF text direction in the shared book export. A zero-width RTL paragraph marker is added only to the shaped text image input. The renderer's logical alignment puts Hebrew and mixed-script lines on the right. The canonical manuscript and Reader payload keep their original text. Hosted generation is revision pinned. Existing PDF assets were preserved.
+- The regression measures the actual embedded text mask. The original renderer diverged by 330 pixels across test lines. It passes with the corrected renderer, and the exported page 5 proof shows four line ends within 3 pixels after Poppler rasterization. TypeScript exited 0. Hosted materialization passed 5/5 (test output relocated outside the repo), and the PDF plus local materialization suites passed 3/3.
+- Two fictional provider-denied exercises reached `accept` with a cover, eight portrait body frames, nine decoded test clips and a PDF, after checking a two-page sample. One tolerated a polish observation. The second completed a single scoped story edit after a pending worker pause, re-reviewed it, and kept the repaired text through materialization. A third case with a remaining material issue parked before any media. All three exercises passed at the code revision above. The image and reading decisions are synthetic. The full test run, a new live Wizard order, independent QA and product acceptance remain separate. No external provider calls or deployment occurred.
+- [Open both offline books](C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/engine-book-trials-20261120/delivered/index.html) · [Evidence and limitations](C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/engine-book-trials-20261120/REPORT.md) · [Independent QA brief](C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/engine-book-trials-20261120/CLAUDE-QA-BRIEF.md)
+
 ## 2026-11-20 — Hosted story content repair before illustration planning
 
 - Live reference is protected QA order `cmwoxlurx0002ig08olxh158h` on `b8a5f3aa`. It reached a final-reading hold after four settled calls (195,376 microUSD). Both readings compiled. The final reading cited the missing response that closes the central misunderstanding on pages 7–8. The comparison's three findings continued as notes. The hosted branch had citation recovery and lacked content recovery after a material reading.
