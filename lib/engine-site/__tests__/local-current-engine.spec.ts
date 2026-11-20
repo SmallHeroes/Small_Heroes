@@ -19,7 +19,10 @@ import {CHILD_ANCHOR_POSE_V3,CHILD_ANCHOR_POSE_VERSION} from '@/lib/personal-wiz
 import {STORYBOARD_BOUND_REPAIR_VERSION} from '@/lib/personal-wizard/storyboard-repair';
 import {ENGINE_BOUND_REPAIR_STEP,ENGINE_BOUND_REPAIR_REVIEW_STEP} from '../storyboard-binding-policy';
 import {engineBoundRepairAvailable} from '../storyboard-binding';
-import {localInitialRepairBody,prepareEngineStoryboard} from '../story-preparation';
+import {localInitialRepairBody,prepareEngineStoryboard,engineStoryboardRequest} from '../story-preparation';
+import {ENGINE_STORYBOARD_PACKET_LIMIT} from '../contract';
+import {engineErrorChain} from '../failure-diagnosis';
+import {personalBookOutputLimits} from '@/lib/personal-wizard/book-config';
 
 const roots:string[]=[];
 afterEach(()=>{vi.restoreAllMocks();for(const r of roots.splice(0)){if(path.dirname(r)!==path.resolve(tmpdir())||!path.basename(r).startsWith('sh_local_current_'))throw Error('owned_test_only');rmSync(r,{recursive:true,force:true});}});
@@ -103,6 +106,25 @@ describe('local rehearsal of the current customer engine',()=>{
   // A test authority keeps the historical generation timer.
   const test={...authority(),purpose:'test' as const};now=10_000;const old=responsesPlan(test,null),u=runtime(test as any,{now:()=>now,pause:async()=>{now+=60_000;}});
   await expect(u.r.call(old.plan as any)).rejects.toThrow('local_trial_pending_deadline');expect(now).toBeLessThan(10_000+600_000);
+ });
+ it('a storyboard repair request over a real build fence (provider body, route ceiling) is the named packet hold, before any plan or reservation',()=>{
+  const a=currentV2(),p={fetch:vi.fn() as unknown as typeof globalThis.fetch,openAIKey:()=>'unused',anthropicKey:()=>'unused'};
+  const call=(bytes:number):any=>({stage:'storyboard',instructions:'Synthetic planner instructions.',input:'x'.repeat(bytes),schema:z.object({}).strict(),
+   maxOutputTokens:personalBookOutputLimits(8).storyboardOutputTokens,context:{narrativeSpreads:8,sourceDigest:'a'.repeat(64)}});
+  const repair={parentStoryboardDigest:'a'.repeat(64),draft:{},review:{}};
+  const stop=(build:()=>unknown)=>{try{engineStoryboardRequest(build);}catch(error){return engineErrorChain(error).map(e=>(e as {code?:string}).code);}return 'built';};
+  // The real builder (book-openai) refuses the complete provider body before schema compaction; the stage names that fence.
+  expect(stop(()=>localInitialRepairBody(a,call(130_000),repair,'initial_storyboard_repair_1')))
+   .toEqual([ENGINE_STORYBOARD_PACKET_LIMIT,'engine_storyboard_provider_body_limit','book_provider_input_limit']);
+  expect(stop(()=>localInitialRepairBody(a,call(1_000),repair,'initial_storyboard_repair_1'))).toBe('built');
+  // The route's input ceiling for the repair planner (104 KB of instructions and input), checked before any reservation.
+  const body=(bytes:number)=>({model:'gpt-6.1-sol',service_tier:'default',store:false,reasoning:{effort:'medium'},instructions:'',input:'x'.repeat(bytes),
+   max_output_tokens:12000,text:{format:{type:'json_schema',name:'synthetic',strict:true,schema:{type:'object',properties:{},required:[],additionalProperties:false}}}});
+  expect(stop(()=>prepareEngineResponse(a,'initial_storyboard_repair_1',body(104_001),x=>x,p))).toEqual([ENGINE_STORYBOARD_PACKET_LIMIT,'engine_responses_input_limit']);
+  expect(stop(()=>prepareEngineResponse(a,'initial_storyboard_repair_1',body(104_000),x=>x,p))).toBe('built');
+  // An authority refusal is not a size fence: it stays the engine's own code.
+  expect(stop(()=>localInitialRepairBody({...authority(),purpose:'test'} as any,call(1_000),{...repair,binding:STORYBOARD_BOUND_REPAIR_VERSION},ENGINE_BOUND_REPAIR_STEP)))
+   .toEqual(['engine_initial_repair_authority']);
  });
  it('the current customer engine draws the child anchor under the wardrobe-safe pose contract; historical recipes keep v1',()=>{
   expect(engineChildAnchorPose(current())).toBe(CHILD_ANCHOR_POSE_V3);expect(engineChildAnchorPose(currentV2())).toBe(CHILD_ANCHOR_POSE_V3);

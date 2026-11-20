@@ -1,5 +1,24 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-20 — Codex HOLD F3/F4 on P/R: a diagnosed repair binds to the child; an oversized storyboard request is a named hold
+
+- **F3 [P1], the problem.** A storyboard accepted after a diagnosed repair, the second consecutive failure, carries self-check resolutions that answer that repair's diagnosis.
+  - The child binding recompiles the accepted draft as a new plan, with no diagnosis. The self-check compiler then refuses those resolutions (`storyboard_self_check_resolutions_without_diagnosis`), and the book stops before its bound review.
+  - This applies to the ordinary two-hold recovery and to refusal-then-held alike. A first repair approved on its first try was not affected.
+- **F3, the change: `storyboard-bound-candidate/v1`** (`lib/personal-wizard/storyboard-bound-candidate.ts`).
+  - The bound stage's candidate is the verified accepted draft with only its resolutions emptied.
+  - `admitEngineBindingParent` derives it once, and only from a draft that the admission compile verified under its ordinary repair chain. Resolutions without such a chain stop with `engine_binding_history_unbound`.
+  - The raw draft, review, repair chain and resolutions stay the parent's history, and the origin records them (`boundCandidate`).
+  - The bound compile, the bound review, the bound repair's parent draft and the restore after a pause (`assertEngineRestoredBinding`, shared with `native-recipe`) all use the candidate.
+  - The world comparison treats resolutions as history; every other compiled byte is still compared whole.
+  - A draft without resolutions is its own candidate, the same object and bytes. Every existing binding, origin, world digest and saved board is therefore unchanged.
+- **F4 [P2], the problem.** A storyboard request built from saved results over one of its size fences was classified as an infrastructure fault. The fences are the provider body, the repair wire, the route input ceiling and the planner wire. The worker then retried the identical input before parking it.
+- **F4, the change.** `engineStoryboardRequest` builds each storyboard planner and review request, including the bound review, before `runtime.call`.
+  - A fence refusal becomes `engine_storyboard_packet_limit`, a storyboard quality hold, with the fence named in its cause.
+  - The result reaches the operator once, with no reservation, no infrastructure retry and no resume of the same input.
+  - Every other error, and every fault of the call itself, is unchanged.
+  - No limit, cap, slot or attempt changed.
+
 ## 2026-11-19 — storyboard-compile-refusal-repair/v1: a refused first plan gets the first base repair slot (prospective, QA-scoped)
 
 - **Problem.** When the storyboard compiler refuses the planner's saved first answer before any review, the order stops for the operator (`engine_storyboard_preparation_refused`), even though its base repair slots are unused.

@@ -47,8 +47,8 @@ import { blockedRouteDrawing, initialBlockedRoutesOnPage, locationSpatialDirecti
 import {scaleCoverage} from '@/lib/personal-wizard/companion-scale';
 import { LOCATION_GUIDE_LEGEND, locationSpatialGuide } from '@/lib/personal-wizard/location-spatial-guide';
 import { prepareEngineStorySource,prepareEngineStoryboard,engineStoryboardSupported,assertEngineInitialPreparation,assertEngineSupportedPreparationCache,type AdmittedEngineInitialPreparation } from './story-preparation';
-import { admitEngineBindingParent,prepareEngineBoundStoryboard,engineBindingOrigin,assertEngineBoundWorld,engineBoundRepairAvailable,
-  prepareEngineBoundRepair,engineBoundRepairOrigin } from './storyboard-binding';
+import { admitEngineBindingParent,prepareEngineBoundStoryboard,engineBoundRepairAvailable,
+  prepareEngineBoundRepair,assertEngineRestoredBinding } from './storyboard-binding';
 import type { StoryboardRepair, AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
 import { prepareEngineInitialStoryboards } from './storyboard-initial-stage';
 import { engineRefusalRepairAvailable, chainHasRefusalRepair } from './storyboard-refusal-repair-policy';
@@ -343,20 +343,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     // A compile-refusal repair restores only under the order's own refusal-repair policy (its board recompiles with that exact input).
     if(chainHasRefusalRepair(prepared.initialRepair)&&!engineRefusalRepairAvailable(authority))engineSiteFail('engine_refusal_repair_authority');
     const restored = restoreBoard(snapshot, prepared.source, prepared.draft, prepared.review, appearance,prepared.bindingRepair,runtime.checkpoint.authority), book = restored.book;
-    if(authority.storyboardBindingPolicy){
-      const parent=admitEngineBindingParent(runtime,snapshot,prepared.source,{draft:prepared.initialDraft,diagnostic:{
-        sourceDigest:initial.book.sourceDigest,storyboardDigest:initial.book.storyboardDigest,rawReview:prepared.initialReview}},prepared.initialRepair);
-      if(prepared.bindingRepair!==undefined){
-        // The repaired board's origin: the same accepted parent, its unchanged bound board and the bound review that held it.
-        if(canonicalHash(prepared.bindingParent)!==canonicalHash(engineBoundRepairOrigin(snapshot,prepared.source,parent,appearance,prepared.bindingRepair,authority)))
-          engineSiteFail('engine_binding_cached_origin_changed');
-        if(canonicalHash(book.existingChildAppearance)!==canonicalHash(prepared.appearance))engineSiteFail('engine_bound_repair_child_changed');
-      }else{
-        if(canonicalHash(prepared.bindingParent)!==canonicalHash(engineBindingOrigin(parent,appearance))||
-          canonicalHash(prepared.draft)!==parent.draftSha256)engineSiteFail('engine_binding_cached_origin_changed');
-        assertEngineBoundWorld(parent,book);
-      }
-    }else if(prepared.bindingParent!==undefined)engineSiteFail('engine_binding_policy_required');
+    // The saved binding is re-derived from the saved raw history (storyboard-binding assertEngineRestoredBinding), never trusted.
+    if(authority.storyboardBindingPolicy)assertEngineRestoredBinding(runtime,snapshot,prepared,initial.book,appearance,book);
+    else if(prepared.bindingParent!==undefined)engineSiteFail('engine_binding_policy_required');
     if (book.sourceDigest !== prepared.sourceDigest || book.storyboardDigest !== prepared.storyboardDigest) engineSiteFail('engine_prepared_source_changed');
     const texts = prepared.source.manuscript.pages.map((p: { text: string }) => p.text);
     if (runtime.checkpoint.phase === 'native') {

@@ -29,12 +29,19 @@ export const ENGINE_STORYBOARD_PREPARATION_REFUSED = 'engine_storyboard_preparat
 /** The story writer refused the order's saved author or editor answer (its schema, hard checks or compile); a replay refuses again. */
 export const ENGINE_STORY_PREPARATION_REFUSED = 'engine_story_preparation_refused' as const;
 /**
+ * A storyboard stage's complete provider request, built from the order's saved results before any reservation, is over one of its effective
+ * size fences (the provider body, the repair wire or the route's input ceiling; the cause names which). The same receipts build the same
+ * request on every replay, so it is a hold of that stage, never an infrastructure retry (story-preparation engineStoryboardRequest).
+ */
+export const ENGINE_STORYBOARD_PACKET_LIMIT = 'engine_storyboard_packet_limit' as const;
+/**
  * Quality decisions made from saved provider results. They go to the operator on their first occurrence, never through the
  * infrastructure retry counter, and an operator resume cannot replay them. The value is the operator case domain.
  */
 const ENGINE_QUALITY_HOLDS: Readonly<Record<string, 'storyboard' | 'story'>> = Object.freeze({
   [ENGINE_STORYBOARD_HELD]: 'storyboard', [ENGINE_STORY_READING_HELD]: 'story', [ENGINE_STORY_READING_INVALID]: 'story',
   [ENGINE_STORYBOARD_PREPARATION_REFUSED]: 'storyboard', [ENGINE_STORY_PREPARATION_REFUSED]: 'story',
+  [ENGINE_STORYBOARD_PACKET_LIMIT]: 'storyboard',
 });
 export function engineQualityHoldDomain(code: string | null | undefined) {
   return code && Object.prototype.hasOwnProperty.call(ENGINE_QUALITY_HOLDS, code) ? ENGINE_QUALITY_HOLDS[code] : undefined;

@@ -10,7 +10,8 @@ import { SIMPLE_WRITING_ROLES } from '@/lib/personal-wizard/simple-writing-roles
 import { simpleStoryReadingPackets,simpleStoryFindingIsMaterial } from '@/lib/personal-wizard/simple-story-source';
 import { causalSourceReviewPacket,compileCausalSourceReadingWithCorrection,CausalExperimentError } from '@/lib/personal-wizard/story-causal-experiment';
 import { runSimpleStoryboardDiagnostic } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
-import { personalBookProviderPayload,decodePersonalBookProviderOutput } from '@/lib/personal-wizard/book-openai';
+import { personalBookProviderPayload,decodePersonalBookProviderOutput,BookProviderError } from '@/lib/personal-wizard/book-openai';
+import { CausalHostError } from '@/scripts/personal-causal-trial-journal';
 import { STORYBOARD_REVIEW_CAPACITY } from '@/lib/personal-wizard/storyboard-review-capacity';
 import type { ExistingChildAppearance } from '@/lib/personal-wizard/existing-child-appearance';
 import { STORYBOARD_BOUND_REPAIR_VERSION, isRefusalRepair, isCompileRefusalCode, type StoryboardRepair, type AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
@@ -23,7 +24,7 @@ import { createEngineStoryApiSource,simpleAnthropicDispatch } from './story-api-
 import { prepareEngineAnthropic,prepareEngineResponse,type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime,EngineProviderResult } from './durable-worker';
 import type { EngineOrderAuthority } from './contract';
-import { engineSiteFail, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED } from './contract';
+import { engineSiteFail, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED, ENGINE_STORYBOARD_PACKET_LIMIT } from './contract';
 import { engineRefusalOutsideCalls } from './failure-policy';
 import {compactSchemaDefinitions} from '@/scripts/personal-opus-storyboard-transport';
 import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD} from './local-trial-recovery-policy';
@@ -49,6 +50,28 @@ export function localInitialRepairBody(authority:EngineOrderAuthority,call:Simpl
  }
  const body=personalBookProviderPayload(call,'gpt-6.1-sol');body.text.format.schema=compactSchemaDefinitions(body.text.format.schema);
  if(Buffer.byteLength(JSON.stringify({...body,background:true,store:false}))>LOCAL_INITIAL_REPAIR_WIRE_BYTES)engineSiteFail('engine_initial_repair_wire_limit');return body;
+}
+/** The size fences a storyboard request is built against, each named by an engine code (the provider builder's own codes are not trusted ids). */
+function requestFence(error:unknown){
+ if(error instanceof BookProviderError&&error.code==='book_provider_input_limit')return 'engine_storyboard_provider_body_limit';
+ if(error instanceof CausalHostError&&error.code==='wire_limit')return 'engine_storyboard_planner_wire_limit';
+ if(error instanceof EngineSiteError&&['engine_initial_repair_wire_limit','engine_responses_input_limit'].includes(error.code))return error.code;
+ return undefined;
+}
+/**
+ * Builds a storyboard stage's complete provider request (body and plan) before runtime.call reserves anything. Its input is derived only from
+ * the order's saved results, so a request over a size fence is the same refusal on every replay: it becomes ENGINE_STORYBOARD_PACKET_LIMIT
+ * (a storyboard hold: the operator, once; no infrastructure retry, no reservation), its cause naming the fence. The request is re-derivable
+ * from the saved receipts (receipt replay). Every other error, and everything from the call itself, is unchanged.
+ */
+export function engineStoryboardRequest<T>(build:()=>T):T{
+ try{return build();}
+ catch(error){
+  const fence=requestFence(error);
+  if(!fence)throw error;
+  const named=error instanceof EngineSiteError?error:Object.assign(new EngineSiteError(fence),{cause:error});
+  throw Object.assign(new EngineSiteError(ENGINE_STORYBOARD_PACKET_LIMIT),{cause:named});
+ }
 }
 type CompiledStoryReading=Awaited<ReturnType<typeof compileCausalSourceReadingWithCorrection>>['reading'];
 /** One story reading as the strict compiler decided it under the order's own authority. */
@@ -124,17 +147,21 @@ export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:Sto
   ...enginePreparationContracts(runtime.checkpoint.authority),existingChildAppearance,...(anyRepair?{repair:anyRepair}:{}),reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
   generate:async call=>{
    if(call.stage==='review')planned.reviewed=true;
-   let body;
-   if(call.stage==='storyboard'&&prefix.startsWith('initial_repair_')){
-    body=localInitialRepairBody(runtime.checkpoint.authority,call,anyRepair,prefix.replace('initial_repair_','initial_storyboard_repair_'));
-   }else if(call.stage==='storyboard'&&prefix==='bound_repair')body=localInitialRepairBody(runtime.checkpoint.authority,call,repair,ENGINE_BOUND_REPAIR_STEP);
-   else body=call.stage==='storyboard'?prepareSolWritingWire(call).payload:personalBookProviderPayload(call,'gpt-6.1-sol');
    const repairStep=prefix.replace('initial_repair_','initial_storyboard_repair_');
    const step=prefix==='initial'?(call.stage==='storyboard'?'initial_storyboard':'initial_storyboard_review'):
     prefix==='prep'?(call.stage==='storyboard'?'prep_storyboard_0':'prep_storyboard_0_review'):
     prefix==='bound_repair'?(call.stage==='storyboard'?ENGINE_BOUND_REPAIR_STEP:ENGINE_BOUND_REPAIR_REVIEW_STEP):
      (call.stage==='storyboard'?repairStep:`${repairStep}_review`);
-   const answer=await runtime.call(prepareEngineResponse(runtime.checkpoint.authority,step,body,x=>decodePersonalBookProviderOutput(call,x),ports));
+   // The complete request is built and checked against every size fence before runtime.call reserves anything.
+   const plan=engineStoryboardRequest(()=>{
+    let body;
+    if(call.stage==='storyboard'&&prefix.startsWith('initial_repair_')){
+     body=localInitialRepairBody(runtime.checkpoint.authority,call,anyRepair,repairStep);
+    }else if(call.stage==='storyboard'&&prefix==='bound_repair')body=localInitialRepairBody(runtime.checkpoint.authority,call,repair,ENGINE_BOUND_REPAIR_STEP);
+    else body=call.stage==='storyboard'?prepareSolWritingWire(call).payload:personalBookProviderPayload(call,'gpt-6.1-sol');
+    return prepareEngineResponse(runtime.checkpoint.authority,step,body,x=>decodePersonalBookProviderOutput(call,x),ports);
+   });
+   const answer=await runtime.call(plan);
    if(call.stage==='storyboard'){draft=answer.output;planned.draft=answer.output;planned.sourceDigest=call.context.sourceDigest;}return answer.output;
   }});
  return {diagnostic,draft};

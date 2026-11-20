@@ -53,6 +53,11 @@ vi.mock('../storyboard-binding', async load => ({
     ({ draftSha256: canonicalHash(origin.draft) }),
   engineBindingOrigin: () => ({ synthetic: true }),
   assertEngineBoundWorld: () => {},
+  // The restore's binding check (its own coverage: storyboard-binding.spec); this spec exercises the locations stage after it.
+  assertEngineRestoredBinding: (_r: unknown, _snapshot: unknown, prepared: { draft: unknown; initialDraft: unknown; bindingParent: unknown }) => {
+    if (canonicalHash(prepared.bindingParent) !== canonicalHash({ synthetic: true }) || canonicalHash(prepared.draft) !== canonicalHash(prepared.initialDraft))
+      throw Error('engine_binding_cached_origin_changed');
+  },
 }));
 vi.mock('@/lib/personal-wizard/location-spatial-direction', async load => ({
   ...await load<typeof import('@/lib/personal-wizard/location-spatial-direction')>(),

@@ -5,17 +5,18 @@ import { prepareCurrentPersonalStoryboard, compilePersonalStoryboard, storyboard
 import { reviewSimpleStoryboardDraft } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { existingChildAppearanceData, assertExistingChildAppearance, type ExistingChildAppearance } from '@/lib/personal-wizard/existing-child-appearance';
 import { PREPARATION_CONTRACTS } from '@/lib/personal-wizard/source-preparation-contracts';
+import { storyboardBoundCandidate } from '@/lib/personal-wizard/storyboard-bound-candidate';
 import { STORYBOARD_REVIEW_CAPACITY } from '@/lib/personal-wizard/storyboard-review-capacity';
 import { personalBookProviderPayload, decodePersonalBookProviderOutput } from '@/lib/personal-wizard/book-openai';
-import { STORYBOARD_BOUND_REPAIR_VERSION, assertStoryboardRepair, type StoryboardRepair, type AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
+import { STORYBOARD_BOUND_REPAIR_VERSION, assertStoryboardRepair, isRefusalRepair, type StoryboardRepair, type AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
 import type { EngineRuntime } from './durable-worker';
 import type { EngineProviderPorts } from './provider-plans';
 import { prepareEngineResponse } from './provider-plans';
-import { prepareEngineStoryboard, type StorySnapshot } from './story-preparation';
+import { prepareEngineStoryboard, engineStoryboardRequest, type StorySnapshot } from './story-preparation';
 import { engineSiteFail, ENGINE_STORYBOARD_PREPARATION_REFUSED } from './contract';
 import { engineRefusalOutsideCalls } from './failure-policy';
 import { isCurrentCustomerEngine, usesTypedCustomerCorrections } from './current-engine-policy';
-import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAIR_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP } from './storyboard-binding-policy';
+import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAIR_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP, ENGINE_BOUND_CANDIDATE } from './storyboard-binding-policy';
 import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
 import { enginePreparationContracts } from './storyboard-concurrency-policy';
 import type { EngineOrderAuthority } from './contract';
@@ -36,13 +37,24 @@ function scope(runtime:EngineRuntime){const c=runtime.checkpoint,a=c.authority;r
  ...(a.storyboardRequirementShapePolicy?{storyboardRequirementShapePolicy:a.storyboardRequirementShapePolicy}:{}),
  ...(a.storyboardRefusalRepairPolicy?{storyboardRefusalRepairPolicy:a.storyboardRefusalRepairPolicy}:{})};}
 /** The caller must have obtained source/initial through its live runtime or complete raw receipt replay.
- * This compiler rechecks the actual draft + bound review; a supplied diagnostic alone is never authority. */
+ * This compiler rechecks the actual draft + bound review; a supplied diagnostic alone is never authority.
+ * The bound stage compiles, reviews and returns the parent's bound candidate (storyboard-bound-candidate/v1), derived here from the verified
+ * accepted draft: a diagnosed repair's resolutions are that stage's history, kept with the raw draft, review and repair chain and bound in
+ * the origin. A draft without resolutions is its own candidate (the same object and bytes), so every existing binding is unchanged. */
 export function admitEngineBindingParent(runtime:EngineRuntime,snapshot:StorySnapshot,source:unknown,
  initial:{draft:unknown;diagnostic:{sourceDigest:string;storyboardDigest:string;rawReview:unknown}},repair?:AnyStoryboardRepair){
  const original=input(snapshot,source,repair,undefined,runtime.checkpoint.authority),book=compilePersonalStoryboard(original,initial.draft,flags),review=storyboardReviewDisposition(book,initial.diagnostic.rawReview);
  if(!supported(review.disposition)||book.sourceDigest!==initial.diagnostic.sourceDigest||book.storyboardDigest!==initial.diagnostic.storyboardDigest)engineSiteFail('engine_binding_parent_not_supported');
+ // Resolutions exist only as the answer to a diagnosis that an ordinary repair of this stage carried and the compile above verified them
+ // against. Any other history (no repair, a compile-refusal repair, resolutions the compiled plan does not carry) is unbound: it stops.
+ const derived=storyboardBoundCandidate(initial.draft);
+ if(derived&&(!repair||isRefusalRepair(repair)||(book.selfCheck?.resolutions?.length??0)!==derived.resolutions.length))
+  engineSiteFail('engine_binding_history_unbound');
+ const boundDraft=derived?derived.candidate:initial.draft;
  const parent=freeze({version:ENGINE_STORYBOARD_BINDING,scope:scope(runtime),source,sourceSha256:canonicalHash(source),draft:initial.draft,
-  draftSha256:canonicalHash(initial.draft),review:initial.diagnostic.rawReview,reviewSha256:canonicalHash(initial.diagnostic.rawReview),book});
+  draftSha256:canonicalHash(initial.draft),review:initial.diagnostic.rawReview,reviewSha256:canonicalHash(initial.diagnostic.rawReview),book,
+  boundDraft,boundDraftSha256:canonicalHash(boundDraft),
+  ...(derived?{history:{version:ENGINE_BOUND_CANDIDATE,repairSha256:canonicalHash(repair),resolutionsSha256:canonicalHash(derived.resolutions)}}:{})});
  parents.set(parent,canonicalHash(parent));return parent;
 }
 export type EngineStoryboardBindingParent=ReturnType<typeof admitEngineBindingParent>;
@@ -53,7 +65,10 @@ function assertParent(parent:EngineStoryboardBindingParent,runtime:EngineRuntime
 function world(book:ReturnType<typeof compilePersonalStoryboard>){
  // Only these identity/provenance fields legitimately change. Include every other current/future compiled contract.
  const {sourceDigest:_source,storyboardDigest:_digest,repair:_repair,existingChildAppearance:_child,...acceptedWorld}=book;
- return acceptedWorld;
+ // A diagnosed repair's resolutions are that stage's history (bound in the origin, storyboard-bound-candidate/v1), never world state: the
+ // bound board, a new plan, has none. Every other self-check is compared whole, and a book without resolutions is the same world.
+ const selfCheck=acceptedWorld.selfCheck;
+ return selfCheck?.resolutions?.length?{...acceptedWorld,selfCheck:{...selfCheck,resolutions:[]}}:acceptedWorld;
 }
 export function assertEngineBoundWorld(parent:EngineStoryboardBindingParent,book:ReturnType<typeof compilePersonalStoryboard>){
  if(!parents.has(parent)||parents.get(parent)!==canonicalHash(parent)||canonicalHash(world(parent.book))!==canonicalHash(world(book)))engineSiteFail('engine_binding_world_changed');
@@ -65,7 +80,9 @@ export function engineBindingOrigin(parent:EngineStoryboardBindingParent,existin
   canonicalHash(existing.child.clothing)!==canonicalHash(parent.book.plan.actorAppearance!.child.clothing))engineSiteFail('engine_binding_child_origin_changed');
  return {version:ENGINE_STORYBOARD_BINDING,parentSourceDigest:parent.book.sourceDigest,parentStoryboardDigest:parent.book.storyboardDigest,
   parentDraftSha256:parent.draftSha256,parentReviewSha256:parent.reviewSha256,appearanceSha256:canonicalHash(existingChildAppearanceData(existing)),
-  childImageSha256:existing.candidateSha,worldSha256:canonicalHash(world(parent.book)),plannerInvoked:false as const};
+  childImageSha256:existing.candidateSha,worldSha256:canonicalHash(world(parent.book)),plannerInvoked:false as const,
+  // Only a derived candidate is recorded (its version, its bytes, and the repair chain and resolutions it set aside); otherwise exactly as before.
+  ...(parent.history?{boundCandidate:{...parent.history,draftSha256:parent.boundDraftSha256}}:{})};
 }
 export async function prepareEngineBoundStoryboard(runtime:EngineRuntime,snapshot:StorySnapshot,source:unknown,ports:EngineProviderPorts,
  parent:EngineStoryboardBindingParent,existing:ExistingChildAppearance){
@@ -74,18 +91,21 @@ export async function prepareEngineBoundStoryboard(runtime:EngineRuntime,snapsho
   !authority.budget.steps.some(s=>s.id===ENGINE_BOUND_REVIEW_STEP))engineSiteFail('engine_binding_policy_required');
  // A compile or preflight refusal of the bound draft (outside any call) is named once, with its exact cause.
  return engineRefusalOutsideCalls(runtime,ENGINE_STORYBOARD_PREPARATION_REFUSED,async runtime=>{
- // Compile and compare BEFORE buying a review. The raw accepted draft is never changed or "fixed".
- const bound=compilePersonalStoryboard(input(snapshot,source,undefined,existing,authority),parent.draft,flags);assertEngineBoundWorld(parent,bound);
+ // Compile and compare BEFORE buying a review. The raw accepted draft is never changed or "fixed"; the bound candidate is derived from it
+ // at admission (storyboard-bound-candidate/v1) and is the only draft this stage compiles, reviews and returns.
+ const bound=compilePersonalStoryboard(input(snapshot,source,undefined,existing,authority),parent.boundDraft,flags);assertEngineBoundWorld(parent,bound);
  const diagnostic=await reviewSimpleStoryboardDraft({request:snapshot.request,writerResult:source,options:snapshot.options,signal:runtime.signal,
   ...enginePreparationContracts(authority),existingChildAppearance:existing,reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
   generate:async call=>{
    check();if(call.stage!=='review'||call.context.sourceDigest!==bound.sourceDigest||call.context.storyboardDigest!==bound.storyboardDigest)engineSiteFail('engine_binding_review_changed');
-   const answer=await runtime.call(prepareEngineResponse(authority,ENGINE_BOUND_REVIEW_STEP,personalBookProviderPayload(call,'gpt-6.1-sol'),x=>decodePersonalBookProviderOutput(call,x),ports));
+   const plan=engineStoryboardRequest(()=>prepareEngineResponse(authority,ENGINE_BOUND_REVIEW_STEP,personalBookProviderPayload(call,'gpt-6.1-sol'),x=>decodePersonalBookProviderOutput(call,x),ports));
+   const answer=await runtime.call(plan);
    check();return answer.output;
-  }},parent.draft);
+  }},parent.boundDraft);
  check();assertEngineBoundWorld(parent,diagnostic.storyboard);
- if(diagnostic.draftOrigin?.canonicalSha256!==parent.draftSha256||canonicalHash(parent.draft)!==parent.draftSha256)engineSiteFail('engine_binding_draft_changed');
- return {diagnostic,draft:parent.draft,bindingParent:origin};
+ if(diagnostic.draftOrigin?.canonicalSha256!==parent.boundDraftSha256||canonicalHash(parent.boundDraft)!==parent.boundDraftSha256||
+  canonicalHash(parent.draft)!==parent.draftSha256)engineSiteFail('engine_binding_draft_changed');
+ return {diagnostic,draft:parent.boundDraft,bindingParent:origin};
  });
 }
 
@@ -95,17 +115,17 @@ export function engineBoundRepairAvailable(authority:EngineOrderAuthority){
   [ENGINE_BOUND_REVIEW_STEP,ENGINE_BOUND_REPAIR_STEP,ENGINE_BOUND_REPAIR_REVIEW_STEP].every(id=>authority.budget.steps.some(s=>s.id===id));
 }
 /**
- * The exact bound-repair input: the bound board (the admitted parent draft recompiled UNCHANGED with this appearance, recompiled here and
- * compared with the parent's world) and the raw bound review that held it. Nothing is supplied as authority: the storyboard engine recompiles
- * that board again from this input and refuses a review that does not hold it.
+ * The exact bound-repair input: the bound board (the admitted parent's bound candidate recompiled UNCHANGED with this appearance, recompiled
+ * here and compared with the parent's world) and the raw bound review that held it. Nothing is supplied as authority: the storyboard engine
+ * recompiles that board again from this input and refuses a review that does not hold it.
  */
 export function engineBoundRepairInput(snapshot:StorySnapshot,source:unknown,parent:EngineStoryboardBindingParent,existing:ExistingChildAppearance,
  rawReview:unknown,authority:EngineOrderAuthority):StoryboardRepair{
  if(!parents.has(parent)||parents.get(parent)!==canonicalHash(parent)||canonicalHash(source)!==parent.sourceSha256)engineSiteFail('engine_binding_parent_changed');
  engineBindingOrigin(parent,existing);
- const bound=compilePersonalStoryboard(input(snapshot,source,undefined,existing,authority),parent.draft,flags);assertEngineBoundWorld(parent,bound);
+ const bound=compilePersonalStoryboard(input(snapshot,source,undefined,existing,authority),parent.boundDraft,flags);assertEngineBoundWorld(parent,bound);
  if(supported(storyboardReviewDisposition(bound,rawReview).disposition))engineSiteFail('engine_bound_repair_not_held');
- const repair={parentStoryboardDigest:bound.storyboardDigest,draft:structuredClone(parent.draft),review:structuredClone(rawReview),
+ const repair={parentStoryboardDigest:bound.storyboardDigest,draft:structuredClone(parent.boundDraft),review:structuredClone(rawReview),
   parentCompile:{...flags},binding:STORYBOARD_BOUND_REPAIR_VERSION};
  assertStoryboardRepair(repair);return repair;
 }
@@ -116,6 +136,29 @@ export function engineBoundRepairOrigin(snapshot:StorySnapshot,source:unknown,pa
  if(canonicalHash(repair)!==canonicalHash(expected))engineSiteFail('engine_bound_repair_parent_changed');
  return {...engineBindingOrigin(parent,existing),plannerInvoked:true as const,
   boundRepair:{version:STORYBOARD_BOUND_REPAIR_VERSION,boundStoryboardDigest:repair.parentStoryboardDigest,boundReviewSha256:canonicalHash(repair.review)}};
+}
+/**
+ * The restore of a saved bound board (native-recipe, after a worker pause): the parent is admitted again from the saved raw history (initial
+ * draft, review and repair chain), and the saved origin, draft and board must be exactly what that parent derives, with the unchanged bound
+ * board (its candidate) or its one bound repair. Nothing saved is trusted as authority. Returns the re-admitted parent.
+ */
+export function assertEngineRestoredBinding(runtime:EngineRuntime,snapshot:StorySnapshot,prepared:{source:unknown;initialDraft:unknown;initialReview:unknown;
+ initialRepair?:AnyStoryboardRepair;bindingParent?:unknown;bindingRepair?:StoryboardRepair;draft:unknown;appearance:unknown},
+ initial:{sourceDigest:string;storyboardDigest:string},appearance:ExistingChildAppearance,book:ReturnType<typeof compilePersonalStoryboard>){
+ const authority=runtime.checkpoint.authority;
+ const parent=admitEngineBindingParent(runtime,snapshot,prepared.source,{draft:prepared.initialDraft,diagnostic:{
+  sourceDigest:initial.sourceDigest,storyboardDigest:initial.storyboardDigest,rawReview:prepared.initialReview}},prepared.initialRepair);
+ if(prepared.bindingRepair!==undefined){
+  // The repaired board's origin: the same accepted parent, its unchanged bound board and the bound review that held it.
+  if(canonicalHash(prepared.bindingParent)!==canonicalHash(engineBoundRepairOrigin(snapshot,prepared.source,parent,appearance,prepared.bindingRepair,authority)))
+   engineSiteFail('engine_binding_cached_origin_changed');
+  if(canonicalHash(book.existingChildAppearance)!==canonicalHash(prepared.appearance))engineSiteFail('engine_bound_repair_child_changed');
+ }else{
+  if(canonicalHash(prepared.bindingParent)!==canonicalHash(engineBindingOrigin(parent,appearance))||
+   canonicalHash(prepared.draft)!==parent.boundDraftSha256)engineSiteFail('engine_binding_cached_origin_changed');
+  assertEngineBoundWorld(parent,book);
+ }
+ return parent;
 }
 /**
  * One focused repair of a held bound board (storyboard-bound-repair/v1), then a NEW review of the repaired board. The child stays pinned:

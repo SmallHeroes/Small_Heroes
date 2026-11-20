@@ -9,8 +9,10 @@ import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
 import { syntheticEngineOrderInput, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
 import type { EngineRuntime } from '../durable-worker';
-import { ENGINE_STORYBOARD_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, EngineSiteError, engineSiteFail } from '../contract';
+import { ENGINE_STORYBOARD_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORYBOARD_PACKET_LIMIT, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, EngineSiteError, engineSiteFail } from '../contract';
 import { SimpleStoryboardDiagnosticError } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
+import { BookProviderError } from '@/lib/personal-wizard/book-openai';
+import { engineStoryboardRequest } from '../story-preparation';
 import { engineRefusalOutsideCalls } from '../failure-policy';
 import { decideEngineInfrastructure, readEngineInfrastructureReview } from '../infrastructure-review';
 import { readQaStoryboardReviews } from '../qa-storyboard-reviews';
@@ -435,6 +437,28 @@ describe('a stop keeps its original exception beside its stop code', () => {
       lastError: ENGINE_STORYBOARD_PREPARATION_REFUSED });
     expect(await readEngineInfrastructureReview(s.db, 'synthetic_order')).toMatchObject({ code: ENGINE_STORYBOARD_PREPARATION_REFUSED,
       canResume: false, resumeBlockedReason: ENGINE_STORYBOARD_PREPARATION_REFUSED, diagnosis: saved.failure });
+    expect(await s.invoke(recipe)).toMatchObject({ kind: 'busy' });
+    expect(s.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('a storyboard request over a size fence parks at the operator once, named, with no reservation of its step and no rerun', async () => {
+    const s = await setup();
+    // The storyboard driver's own shape: the request is built in its callback (before runtime.call) and the driver wraps the callback's error.
+    const recipe = async (r: EngineRuntime) => engineRefusalOutsideCalls(r, ENGINE_STORYBOARD_PREPARATION_REFUSED, async stage => {
+      await stage.call(s.plan());
+      try { await stage.call(engineStoryboardRequest(() => { throw new BookProviderError('book_provider_input_limit'); })); }
+      catch (error) { throw new SimpleStoryboardDiagnosticError('storyboard_callback_failed', error); }
+    });
+    expect(await s.invoke(recipe)).toMatchObject({ kind: 'held', code: ENGINE_STORYBOARD_PACKET_LIMIT, terminalWritten: false, operatorParked: true });
+    const saved = await state(s);
+    expect(saved).toMatchObject({ phase: 'operator', failure: { chain: [{ name: 'Error', code: 'storyboard_callback_failed' },
+      { name: 'EngineSiteError', code: ENGINE_STORYBOARD_PACKET_LIMIT }, { name: 'EngineSiteError', code: 'engine_storyboard_provider_body_limit' }, { name: 'Error' }] } });
+    // No infrastructure retry counter, no reservation beyond the one settled call, and an operator resume cannot replay the same request.
+    expect(saved.recovery).toBeUndefined();
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 1, pendingCalls: 0 });
+    expect(await order(s)).toMatchObject({ status: 'needs_human_qa', lastError: ENGINE_STORYBOARD_PACKET_LIMIT });
+    expect(await readEngineInfrastructureReview(s.db, 'synthetic_order')).toMatchObject({ code: ENGINE_STORYBOARD_PACKET_LIMIT, canResume: false,
+      resumeBlockedReason: ENGINE_STORYBOARD_PACKET_LIMIT });
     expect(await s.invoke(recipe)).toMatchObject({ kind: 'busy' });
     expect(s.execute).toHaveBeenCalledTimes(1);
   });
