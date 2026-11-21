@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-21 — Operator hold routing uses the server quality domain
+
+- Claude Code independently passed P3-1 on `a8511b04..5982ff87`. It verified eight falsification cases, the 22 focused checks and root TypeScript. Its P3-2 finding reproduced two older cases where a real quality stop was presented as infrastructure. [Independent re-gate](C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/claude-qa-5982ff87-20261121/CLAUDE-QA-DISPOSITION-5982ff87.md)
+- Code `a3e9a695` adds the saved stop's `qualityHoldDomain` to the protected operator response. The screen follows that classification. It shows a specific explanation for a refused writer or editor answer and for an oversized storyboard request. A future server-classified code gets the matching story or storyboard view with a general explanation. Both views retain the available review evidence, diagnosis and documented stop/refund action.
+- The existing server resume policy still decides when a temporary infrastructure hold can continue. Saved quality decisions keep their existing no-resume behavior. The protected read and action scopes, hold binding and budget are intact.
+- Offline baseline reproduced five intended failures in twelve cases. After the fix, 61/61 passed across six focused files. The twelve regression and operator API cases also passed after fixing a test-only optional field type, and root TypeScript then exited 0. This milestone was local at zero cost. Further re-gate, Preview and the hosted Linux PDF proof are pending. [P3-2 re-gate brief](C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/operator-hold-classification-20261121/CLAUDE-P3-2-REGATE.md)
+
 ## 2026-11-21 — Operator view for refused story repair
 
 - Claude Code gave technical PASS to `b8a5f3aa..a8511b04`. TypeScript and 400 focused tests passed, along with 11 adversarial cases and before/after Windows PDF rendering. Hosted Linux PDF rendering remains to be checked in the protected Wizard run. The report identified one UI finding, P3-1. [Independent QA](C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/claude-qa-a8511b04-20261120/CLAUDE-QA-DISPOSITION-a8511b04.md)
