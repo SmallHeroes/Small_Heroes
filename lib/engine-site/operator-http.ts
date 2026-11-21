@@ -8,7 +8,7 @@ import { engineFulfillmentEnabled, decideEngineBook, type EngineFulfillmentPorts
 import { readEngineLaunchPolicy, changeEngineLaunchPolicy } from './launch-policy';
 import { readEngineOperatorHistory } from './operator-review-store';
 import { operatorDecisionDigest, policyDigest } from './delivery-gate';
-import { identifierSchema, digestSchema, ENGINE_STORYBOARD_HELD, engineQualityHoldDomain } from './contract';
+import { identifierSchema, digestSchema, ENGINE_STORYBOARD_HELD } from './contract';
 import { readQaStoryboardReviews } from './qa-storyboard-reviews';
 import { readQaStoryReadings } from './qa-story-readings';
 import { readEngineInfrastructureReview,decideEngineInfrastructure,infrastructureActionSchema } from './infrastructure-review';
@@ -55,7 +55,7 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
       const storyboardReviews = infrastructure.code === ENGINE_STORYBOARD_HELD
         ? await readQaStoryboardReviews(ports.db, ports.storage, orderId, actorId, req.nextUrl.origin).catch(() => undefined)
         : undefined;
-      const storyReadings = engineQualityHoldDomain(infrastructure.code) === 'story'
+      const storyReadings = infrastructure.qualityHoldDomain === 'story'
         ? await readQaStoryReadings(ports.db, ports.storage, orderId, actorId, req.nextUrl.origin).catch(() => undefined)
         : undefined;
       return NextResponse.json({ ...infrastructure, paymentCases, storyboardReviews, storyReadings }, { headers });

@@ -3,6 +3,8 @@ import * as React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PersonalBookReview } from '@/app/personal/review/[orderId]/review';
 import type { QaStoryReading } from '../qa-story-readings';
+import type { QaStoryboardReview } from '../qa-storyboard-reviews';
+import type { EngineFailureDiagnosis } from '../failure-diagnosis';
 
 vi.mock('react', async importOriginal => {
   const react = await importOriginal<typeof import('react')>();
@@ -26,20 +28,27 @@ const storyReadings: QaStoryReading[] = [
   { step: 'story_comparison', status: 'admitted', summary: 'נשמרה ביקורת ההשוואה.', citationCorrected: false, findings: [] },
 ];
 
-function renderHold(data: { code: string; storyReadings?: QaStoryReading[]; diagnosis?: typeof diagnosis }) {
+function renderHold(data: {
+  code: string;
+  qualityHoldDomain: 'story' | 'storyboard' | null;
+  canResume?: boolean;
+  storyReadings?: QaStoryReading[];
+  storyboardReviews?: QaStoryboardReview[];
+  diagnosis?: Pick<EngineFailureDiagnosis, 'chain' | 'at'>;
+}) {
   vi.stubGlobal('React', React);
   vi.mocked(React.useState).mockReturnValueOnce([{
     kind: 'infrastructure', holdSha256: 'a'.repeat(64),
     holdReason: 'synthetic_hold', caseId: 'synthetic_case', canResume: false, actions: [], ...data,
-  }, vi.fn()]);
+  }, vi.fn()]).mockReturnValueOnce(['בדיקה סינתטית', vi.fn()]);
   return renderToStaticMarkup(React.createElement(PersonalBookReview, { orderId: 'synthetic_order' }));
 }
 
 afterEach(() => vi.unstubAllGlobals());
 
-describe('operator story hold view', () => {
+describe('operator quality hold view', () => {
   it('shows the saved readings and diagnosed cause when scoped content repair is refused', () => {
-    const html = renderHold({ code: 'engine_story_content_repair_refused', storyReadings, diagnosis });
+    const html = renderHold({ code: 'engine_story_content_repair_refused', qualityHoldDomain: 'story', storyReadings, diagnosis });
     expect(html).toContain('ביקורת הטקסט עצרה את הספר');
     expect(html).toContain('התיקון הממוקד לא עמד בתנאים לעריכת התוכן.');
     expect(html).toContain('נשמרה ביקורת הסיפור.');
@@ -51,15 +60,60 @@ describe('operator story hold view', () => {
   });
 
   it('shows the story hold even when saved reviews are unavailable', () => {
-    const html = renderHold({ code: 'engine_story_content_repair_refused', diagnosis });
+    const html = renderHold({ code: 'engine_story_content_repair_refused', qualityHoldDomain: 'story', diagnosis });
     expect(html).toContain('ביקורת הטקסט עצרה את הספר');
     expect(html).toContain('ביקורות הטקסט השמורות אינן זמינות כרגע.');
     expect(html).toContain('engine_worker_provider_result_unusable');
   });
 
   it('leaves infrastructure holds in the ordinary operator view', () => {
-    const html = renderHold({ code: 'engine_worker_checkpoint_changed' });
+    const html = renderHold({ code: 'engine_worker_checkpoint_changed', qualityHoldDomain: null, canResume: true });
     expect(html).toContain('הזמנה שממתינה לטיפול בתקלת תשתית');
-    expect(html).toContain('המשך במסלול הרגיל');
+    expect(html).toContain('<button>המשך במסלול הרגיל</button>');
+  });
+
+  it('shows a refused writer response in the story view with the engine diagnosis', () => {
+    const html = renderHold({
+      code: 'engine_story_preparation_refused', qualityHoldDomain: 'story',
+      diagnosis: { chain: [{ name: 'EngineSiteError', code: 'engine_story_preparation_refused' }] },
+    });
+    expect(html).toContain('כתיבת הסיפור נעצרה');
+    expect(html).toContain('תשובת הכותב או העורך לא עברה את בדיקות המנוע.');
+    expect(html).toContain('פירוט טכני של העצירה');
+    expect(html).not.toContain('אחת מביקורות הטקסט סימנה ממצא חוסם');
+    expect(html).not.toContain('המשך במסלול הרגיל');
+  });
+
+  it('reports an oversized storyboard request without claiming a reviewer rejected it', () => {
+    const html = renderHold({
+      code: 'engine_storyboard_packet_limit', qualityHoldDomain: 'storyboard',
+      diagnosis: { chain: [{ name: 'EngineSiteError', code: 'engine_storyboard_provider_body_limit' }] },
+    });
+    expect(html).toContain('בקשת לוח האיורים גדולה מדי');
+    expect(html).toContain('בקשת התכנון או הביקורת חרגה ממגבלת הגודל.');
+    expect(html).toContain('engine_storyboard_provider_body_limit');
+    expect(html).not.toContain('הביקורת על לוח האיורים עצרה את ההזמנה');
+    expect(html).not.toContain('המשך במסלול הרגיל');
+  });
+
+  it('keeps storyboarding review evidence in the storyboard view', () => {
+    const html = renderHold({
+      code: 'engine_storyboard_held', qualityHoldDomain: 'storyboard',
+      storyboardReviews: [{ step: 'initial_storyboard_review', findings: [] }],
+    });
+    expect(html).toContain('לוח האיורים דורש תיקון');
+    expect(html).toContain('הביקורת על לוח האיורים עצרה את ההזמנה.');
+    expect(html).toContain('בביקורת הזאת לא נרשמו סתירות או אי־ודאות.');
+    expect(html).not.toContain('המשך במסלול הרגיל');
+  });
+
+  it.each([
+    { qualityHoldDomain: 'story' as const, heading: 'הסיפור דורש בדיקה' },
+    { qualityHoldDomain: 'storyboard' as const, heading: 'לוח האיורים דורש בדיקה' },
+  ])('selects a quality hold view for a new code in $qualityHoldDomain', ({ qualityHoldDomain, heading }) => {
+    const html = renderHold({ code: 'engine_new_quality_reason', qualityHoldDomain });
+    expect(html).toContain(heading);
+    expect(html).toContain('עצירה והעברה להחזר');
+    expect(html).not.toContain('המשך במסלול הרגיל');
   });
 });

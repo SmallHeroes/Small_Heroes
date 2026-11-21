@@ -2,16 +2,36 @@
 import { useEffect, useState } from 'react';
 import type { QaStoryboardIssue, QaStoryboardReview } from '@/lib/engine-site/qa-storyboard-reviews';
 import type { QaStoryReading } from '@/lib/engine-site/qa-story-readings';
-const STORYBOARD_HOLD_CODE = 'engine_storyboard_held';
-const STORYBOARD_PREPARATION_REFUSED = 'engine_storyboard_preparation_refused';
-const STORY_HOLD_CODES = ['engine_story_reading_held', 'engine_story_reading_invalid', 'engine_story_content_repair_refused'];
+const storyReviewTitle = 'ביקורת הטקסט עצרה את הספר';
+const qualityHoldCopy: Partial<Record<string, { title: string; reason: string; reviewsExpected?: true }>> = {
+  engine_story_preparation_refused: {
+    title: 'כתיבת הסיפור נעצרה',
+    reason: 'תשובת הכותב או העורך לא עברה את בדיקות המנוע.',
+  },
+  engine_story_reading_held: {
+    title: storyReviewTitle, reason: 'אחת מביקורות הטקסט סימנה ממצא חוסם.', reviewsExpected: true,
+  },
+  engine_story_reading_invalid: {
+    title: storyReviewTitle, reason: 'תשובת הביקורת השמורה לא עברה את בדיקת המבנה והסימוכין.', reviewsExpected: true,
+  },
+  engine_story_content_repair_refused: {
+    title: storyReviewTitle, reason: 'התיקון הממוקד לא עמד בתנאים לעריכת התוכן. הפירוט הטכני מתאר את הסיבה.', reviewsExpected: true,
+  },
+  engine_storyboard_held: {
+    title: 'לוח האיורים דורש תיקון', reason: 'הביקורת על לוח האיורים עצרה את ההזמנה.', reviewsExpected: true,
+  },
+  engine_storyboard_preparation_refused: {
+    title: 'לוח האיורים נעצר בשלב ההכנה',
+    reason: 'תכנון לוח האיורים או הכנת הביקורת לא עברו את בדיקות המנוע.',
+  },
+  engine_storyboard_packet_limit: {
+    title: 'בקשת לוח האיורים גדולה מדי',
+    reason: 'בקשת התכנון או הביקורת חרגה ממגבלת הגודל.',
+  },
+};
 const readingLabels: Record<QaStoryReading['step'], string> = {
   story_final_review: 'ביקורת הסיפור הסופי', story_comparison: 'השוואה בין הטיוטה לעריכה',
   story_repair_final_review: 'ביקורת הסיפור אחרי התיקון', story_repair_comparison: 'השוואה לפני ואחרי תיקון התוכן',
-};
-const storyHoldReasons: Record<string, string> = {
-  engine_story_reading_invalid: 'תשובת הביקורת השמורה לא עברה את בדיקת המבנה והסימוכין.',
-  engine_story_content_repair_refused: 'התיקון הממוקד לא עמד בתנאים לעריכת התוכן. הפירוט הטכני מתאר את הסיבה.',
 };
 const severityLabels: Record<string, string> = { blocking: 'חוסם', meaningful: 'משמעותי', polish: 'ליטוש' };
 const kindLabels: Record<string, string> = { issue: 'בעיה', preference: 'העדפה', improvement: 'שיפור', remaining_problem: 'בעיה שנשארה', new_regression: 'נסיגה בעריכה' };
@@ -38,7 +58,8 @@ function StopDiagnosisDetails({diagnosis}:{diagnosis?:StopDiagnosis|null}){
     <bdi>{link.name}{link.code?` · ${link.code}`:''}</bdi></li>)}</ol>
     {diagnosis.at&&<p dir="ltr"><small><bdi>{diagnosis.at}</bdi></small></p>}</details>;
 }
-type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];holdSha256:string;canResume:boolean;resumeBlockedReason?:string|null;holdReason:string;code:string;caseId:string|null;
+type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];holdSha256:string;canResume:boolean;resumeBlockedReason?:string|null;holdReason:string;code:string|null;caseId:string|null;
+  qualityHoldDomain:'story'|'storyboard'|null;
   diagnosis?:StopDiagnosis|null;
   storyboardReviews?: QaStoryboardReview[]; storyReadings?: QaStoryReading[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
@@ -80,9 +101,10 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     <label>סיבה מתועדת לסגירת ההתראה <input value={reason} onChange={event=>setReason(event.target.value)}/></label>{notices}<p role="status">{message}</p><a href="/personal/review">חזרה לתור המפעיל</a>
   </main>;
 
-  if(data?.kind==='infrastructure' && data.code===STORYBOARD_HOLD_CODE)return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
-    <h1>לוח האיורים דורש תיקון</h1>{notices}<p role="status">{message}</p>
-    <p>הביקורת על לוח האיורים עצרה את ההזמנה. חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
+  const holdCopy = data?.kind==='infrastructure' && data.code ? qualityHoldCopy[data.code] : undefined;
+  if(data?.kind==='infrastructure' && data.qualityHoldDomain==='storyboard')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
+    <h1>{holdCopy?.title ?? 'לוח האיורים דורש בדיקה'}</h1>{notices}<p role="status">{message}</p>
+    <p>{holdCopy?.reason ?? 'המנוע עצר בשלב לוח האיורים.'} חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
     {data.storyboardReviews?.length ? data.storyboardReviews.map(({step, findings}, index, reviews) =>
       <details key={step} open={index===reviews.length-1}>
         <summary>{'ביקורת ' + (index+1) + ' מתוך ' + reviews.length}</summary>
@@ -100,14 +122,15 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
               </small>
             </li>)}</ul> : <div>לא נשמר סיווג לממצא הזה.</div>}
           </li>)}</ul> : <p>בביקורת הזאת לא נרשמו סתירות או אי־ודאות.</p>}
-      </details>) : <p>ממצאי הביקורות השמורות אינם זמינים כרגע.</p>}
+      </details>) : holdCopy?.reviewsExpected && <p>ממצאי הביקורות השמורות אינם זמינים כרגע.</p>}
+    <StopDiagnosisDetails diagnosis={data.diagnosis}/>
     <label>סיבת הפעולה <textarea value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} rows={3}/></label>
     <p><button disabled={busy||!reason.trim()} onClick={()=>void act('fail')}>עצירה והעברה להחזר</button></p>
     <h2>פעולות מתועדות</h2><ol>{data.actions.map((r,n)=><li key={n}>{r.result.value.action} · {r.result.value.decidedAt} · {r.result.value.reason}</li>)}</ol>
   </main>;
-  if(data?.kind==='infrastructure' && STORY_HOLD_CODES.includes(data.code))return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
-    <h1>ביקורת הטקסט עצרה את הספר</h1>{notices}<p role="status">{message}</p>
-    <p>{storyHoldReasons[data.code] ?? 'אחת מביקורות הטקסט סימנה ממצא חוסם.'} העצירה קרתה לפני לוח האיורים. חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
+  if(data?.kind==='infrastructure' && data.qualityHoldDomain==='story')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
+    <h1>{holdCopy?.title ?? 'הסיפור דורש בדיקה'}</h1>{notices}<p role="status">{message}</p>
+    <p>{holdCopy?.reason ?? 'המנוע עצר בשלב הכנת הסיפור.'} העצירה קרתה לפני לוח האיורים. חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
     {data.storyReadings?.length ? data.storyReadings.map(reading =>
       <details key={reading.step} open>
         <summary>{readingLabels[reading.step]}</summary>
@@ -127,18 +150,18 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
               <span key={n}>{n ? ' · ' : ''}{side} עמוד {ref.pageNumber} „<bdi>{ref.quote}</bdi>“</span>)}</small>
           </li>)}</ul> : <p>בביקורת הזאת לא נרשמו ממצאים.</p>}
         </>}
-      </details>) : <p>ביקורות הטקסט השמורות אינן זמינות כרגע.</p>}
+      </details>) : holdCopy?.reviewsExpected && <p>ביקורות הטקסט השמורות אינן זמינות כרגע.</p>}
     <StopDiagnosisDetails diagnosis={data.diagnosis}/>
     <label>סיבת הפעולה <textarea value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} rows={3}/></label>
     <p><button disabled={busy||!reason.trim()} onClick={()=>void act('fail')}>עצירה והעברה להחזר</button></p>
     <h2>פעולות מתועדות</h2><ol>{data.actions.map((r,n)=><li key={n}>{r.result.value.action} · {r.result.value.decidedAt} · {r.result.value.reason}</li>)}</ol>
   </main>;
   if(data?.kind==='infrastructure')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
-    <h1>{data.code===STORYBOARD_PREPARATION_REFUSED?'לוח האיורים נעצר לפני הביקורת':'הזמנה שממתינה לטיפול בתקלת תשתית'}</h1>{notices}<p role="status">{message}</p>
+    <h1>הזמנה שממתינה לטיפול בתקלת תשתית</h1>{notices}<p role="status">{message}</p>
     <p>הספר נשמר ללא מסירה. סיבת העצירה: <bdi>{data.code}</bdi></p>
     <p>{data.canResume?'אפשר להמשיך לאחר שהתשתית חזרה לפעול.':data.resumeBlockedReason==='engine_operator_absolute_deadline'?
       'עבר גבול 24 השעות מתחילת העבודה. אי אפשר לחדש את ההרצה; ניתן לבחור עצירה במסלול המתועד.':
-      data.resumeBlockedReason===data.code?'זו החלטה שנגזרת מהתוצאות השמורות: חזרה עליהן תחזיר את אותה עצירה, ולכן אין המשך במסלול הרגיל.':
+      data.code && data.resumeBlockedReason===data.code?'זו החלטה שנגזרת מהתוצאות השמורות: חזרה עליהן תחזיר את אותה עצירה, ולכן אין המשך במסלול הרגיל.':
       'המשך חסום: יש קריאה שלא הוסדרה, סמכות שאינה תואמת או פעולה שאינה בטוחה לחידוש.'}</p>
     <StopDiagnosisDetails diagnosis={data.diagnosis}/>
     <label>סיבת הפעולה <textarea value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} rows={3}/></label>
