@@ -1,5 +1,11 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-21 — Operator view for refused story repair
+
+- Claude Code gave technical PASS to `b8a5f3aa..a8511b04`. TypeScript and 400 focused tests passed, along with 11 adversarial cases and before/after Windows PDF rendering. Hosted Linux PDF rendering remains to be checked in the protected Wizard run. The report identified one UI finding, P3-1. [Independent QA](C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/claude-qa-a8511b04-20261120/CLAUDE-QA-DISPOSITION-a8511b04.md)
+- Code `6ec9851a` routes `engine_story_content_repair_refused` to the existing story hold view. The operator sees the saved reviews when supplied, the scoped repair explanation, the saved technical diagnosis and the stop/refund action. Treating this hold as a story view keeps the server-side quality decision and retry fence intact.
+- The new component-render probe reproduced both wrong-heading cases before the fix. After it, the review-available, review-unavailable and infrastructure controls and the related worker/operator suites passed (22/22 across four files). TypeScript exited 0. The follow-up is local and ready for Claude Code's focused re-gate. [Re-gate brief](C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/operator-story-refusal-fix-20261121/CLAUDE-REGATE.md)
+
 ## 2026-11-20 — Two offline book exercises and Hebrew PDF alignment
 
 - Code `f56fe57f` corrects PDF text direction in the shared book export. A zero-width RTL paragraph marker is added only to the shaped text image input. The renderer's logical alignment puts Hebrew and mixed-script lines on the right. The canonical manuscript and Reader payload keep their original text. Hosted generation is revision pinned. Existing PDF assets were preserved.
