@@ -4,7 +4,7 @@ import type { QaStoryboardIssue, QaStoryboardReview } from '@/lib/engine-site/qa
 import type { QaStoryReading } from '@/lib/engine-site/qa-story-readings';
 const STORYBOARD_HOLD_CODE = 'engine_storyboard_held';
 const STORYBOARD_PREPARATION_REFUSED = 'engine_storyboard_preparation_refused';
-const STORY_HOLD_CODES = ['engine_story_reading_held', 'engine_story_reading_invalid'];
+const STORY_HOLD_CODES = ['engine_story_reading_held', 'engine_story_reading_invalid', 'engine_story_content_repair_refused'];
 const readingLabels: Record<QaStoryReading['step'], string> = {
   story_final_review: 'ביקורת הסיפור הסופי', story_comparison: 'השוואה בין הטיוטה לעריכה',
   story_repair_final_review: 'ביקורת הסיפור אחרי התיקון', story_repair_comparison: 'השוואה לפני ואחרי תיקון התוכן',
@@ -128,6 +128,7 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
           </li>)}</ul> : <p>בביקורת הזאת לא נרשמו ממצאים.</p>}
         </>}
       </details>) : <p>ביקורות הטקסט השמורות אינן זמינות כרגע.</p>}
+    <StopDiagnosisDetails diagnosis={data.diagnosis}/>
     <label>סיבת הפעולה <textarea value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} rows={3}/></label>
     <p><button disabled={busy||!reason.trim()} onClick={()=>void act('fail')}>עצירה והעברה להחזר</button></p>
     <h2>פעולות מתועדות</h2><ol>{data.actions.map((r,n)=><li key={n}>{r.result.value.action} · {r.result.value.decidedAt} · {r.result.value.reason}</li>)}</ol>
