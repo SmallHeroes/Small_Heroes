@@ -10,6 +10,7 @@ import { assetBytesSha256 } from './private-assets';
 import { planAnthropicAuthor, anthropicAuthorCost } from './anthropic-author';
 import type { CausalDispatch } from '@/lib/personal-wizard/story-causal-experiment-runner';
 import type { PreparedEngineCall, EngineProviderResult } from './durable-worker';
+import { isStoryComparisonStep, STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { standardEngineResponseSchema } from './response-schema';
 import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP } from './storyboard-binding-policy';
 import {responseQueueTiming} from './responses-queue-policy';
@@ -168,9 +169,12 @@ export function prepareEngineAnthropic(a: EngineOrderAuthority, dispatch: Causal
 
 /** Responses background id is a checkpoint of THIS claim, never authority for another POST. */
 export function prepareEngineResponse(a: EngineOrderAuthority, step: string, bodyInput: Record<string, any>,
-  decode: (value: unknown) => unknown, ports: EngineProviderPorts): PreparedEngineCall {
+  decode: (value: unknown) => unknown, ports: EngineProviderPorts, options?: { repeatComparison: true }): PreparedEngineCall {
   const originalBody=structuredClone(bodyInput);
   const authority = engineOrderAuthoritySchema.parse(a), schemaPolicy = authority.responseSchemaPolicy;
+  const repeatComparison = options?.repeatComparison === true;
+  if (repeatComparison && (authority.storyComparisonOutputRetryPolicy !== STORY_COMPARISON_OUTPUT_RETRY_POLICY ||
+      !isStoryComparisonStep(step))) engineSiteFail('engine_story_comparison_retry_plan_invalid');
   const allowed = new Set(['model', 'store', 'service_tier', 'reasoning', 'instructions', 'input', 'max_output_tokens', 'text', 'metadata']);
   if (Object.keys(bodyInput).some(k => !allowed.has(k)) || !['gpt-6.1-sol', 'gpt-6-astra'].includes(bodyInput.model) ||
       bodyInput.service_tier !== 'default' || bodyInput.reasoning?.effort !== 'medium' ||
@@ -205,7 +209,8 @@ export function prepareEngineResponse(a: EngineOrderAuthority, step: string, bod
     ...(authority.hostedResponsesWaitPolicy ? { hostedResponsesWaitPolicy: authority.hostedResponsesWaitPolicy } : {}),
     ...(schemaPolicy ? { responseSchemaPolicy: schemaPolicy } : {}), authoritySha256: authorityDigest(authority), step, body,
     endpoint: 'https://api.openai.com/v1/responses', maxRetries: 0 };
-  const call = slotCall(authority, step, wire);
+  // The meter keys the second claim separately. The provider wire, including its original step, must hash identically.
+  const call = slotCall(authority, repeatComparison ? STORY_COMPARISON_RETRY_SLOT.id : step, wire);
   const assertWire = () => { if (canonicalHash(wire) !== call.wireSha256) engineSiteFail('engine_provider_plan_changed'); };
   const decodeOutput = (raw: any) => {
     try { return decode(JSON.parse(responseText(raw))); }
@@ -246,20 +251,26 @@ export function prepareEngineResponse(a: EngineOrderAuthority, step: string, bod
         return { kind: 'pending', id: raw.id, raw };
       const cost = raw.model === body.model && raw.service_tier === 'default'
         ? auditionUsageCost(raw.usage, body.model === 'gpt-6.1-sol' ? 'sol' : 'astra') : null;
+      const boundResponse = response.ok && typeof raw.id === 'string' && /^resp_[A-Za-z0-9_-]+$/.test(raw.id) &&
+        (!pendingId || raw.id === pendingId);
+      const responsesOutputLimit = boundResponse && raw.status === 'incomplete' && raw.error === null &&
+        raw.incomplete_details?.reason === 'max_output_tokens' && cost !== null &&
+        raw.max_output_tokens === body.max_output_tokens && raw.usage?.output_tokens === body.max_output_tokens;
       let output: unknown = null, usable = false;
       try {
-        if (response.ok && raw.status === 'completed' && /^resp_[A-Za-z0-9_-]+$/.test(raw.id) && (!pendingId || raw.id === pendingId) &&
+        if (boundResponse && raw.status === 'completed' &&
             cost !== null && raw.usage.output_tokens <= body.max_output_tokens) {
           output = decodeOutput(raw); usable = true;
         }
       } catch { /* Raw failed answer and known cost survive. */ }
       return { kind: 'completed', result: { output, raw, estimatedMicroUsd: cost, usable, model: raw.model,
+        ...(responsesOutputLimit ? { responsesOutputLimit: true as const } : {}),
         ...(raw.usage ? { usage: { inputTokens: raw.usage.input_tokens, outputTokens: raw.usage.output_tokens } } : {}) } };
     },
   };
   const execute=plan.execute,admit=plan.admitSaved,revalidate=plan.revalidate;
   const snapshot=()=>{if(plan.execute!==execute||plan.admitSaved!==admit||plan.revalidate!==revalidate)return 'changed';return canonicalHash({call:plan.call,wire:plan.wire,requiredMs:plan.requiredMs,completionDeadlineMs:plan.completionDeadlineMs,responseQueueTiming:plan.responseQueueTiming??null});};
-  responsePlans.set(plan,{snapshot,sha:snapshot(),rebind:next=>prepareEngineResponse(authority,step,originalBody,decode,next)});return plan;
+  responsePlans.set(plan,{snapshot,sha:snapshot(),rebind:next=>prepareEngineResponse(authority,step,originalBody,decode,next,repeatComparison ? { repeatComparison: true } : undefined)});return plan;
 }
 
 /** Reference and native-page rendering share the order's single explicit quality. Exact reference bytes are frozen and revalidated. */

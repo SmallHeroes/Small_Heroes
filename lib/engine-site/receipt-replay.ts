@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
 import { authorityDigest } from './contract';
-import type { EngineCheckpoint, EngineProviderResult, EngineRecipe, EngineRuntime } from './durable-worker';
+import { engineUnusableResult, type EngineCheckpoint, type EngineProviderResult, type EngineRecipe, type EngineRuntime } from './durable-worker';
+import { isStoryComparisonStep } from './story-comparison-retry-policy';
 import { engineErrorCode } from './failure-policy';
 import { engineFailureDiagnosis, type EngineFailureDiagnosis } from './failure-diagnosis';
 import { createEngineNativeRecipe } from './native-recipe';
@@ -97,8 +98,14 @@ export function replayRuntime(checkpoint: EngineCheckpoint, evidence: Pick<Repla
       const bytes = await evidence.readObject(receipt);
       if (bytes.length !== receipt.bytes || sha256(bytes) !== receipt.bytesSha256) refuse(`receipt_bytes:${step}`);
       const saved = JSON.parse(bytes.toString('utf8')) as { wireSha256: string; completed: boolean; result: EngineProviderResult };
-      if (canonicalHash(saved) !== receipt.receiptSha256 || saved.wireSha256 !== receipt.wireSha256 || saved.completed !== true ||
+      if (canonicalHash(saved) !== receipt.receiptSha256 || saved.wireSha256 !== receipt.wireSha256 || typeof saved.completed !== 'boolean' ||
           saved.result?.estimatedMicroUsd === null) refuse(`receipt_record:${step}`);
+      if (!saved.completed) {
+        if (!checkpoint.authority.storyComparisonOutputRetryPolicy || !isStoryComparisonStep(step) ||
+            saved.result?.usable !== false || saved.result.responsesOutputLimit !== true) refuse(`receipt_record:${step}`);
+        replayedSteps.push(step);
+        throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result);
+      }
       await plan.admitSaved?.(saved.result);
       replayedSteps.push(step);
       return saved.result;

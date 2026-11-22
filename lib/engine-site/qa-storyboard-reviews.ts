@@ -1,4 +1,5 @@
 import 'server-only';
+import { isStoryComparisonStep } from './story-comparison-retry-policy';
 import type { PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
@@ -75,11 +76,13 @@ export async function readQaSettledOutput(db: PrismaClient, storage: () => Engin
 
 /** The complete saved provider result of one settled step under the same bindings as readQaSettledOutput; otherwise null. */
 export async function readQaSettledResult(db: PrismaClient, storage: () => EnginePrivateStorage, orderId: string,
-  cp: ReturnType<typeof parseEngineCheckpoint>, step: string): Promise<EngineProviderResult | null> {
+  cp: ReturnType<typeof parseEngineCheckpoint>, step: string, includeComparisonOutputLimit = false): Promise<EngineProviderResult | null> {
   const call = cp.calls[step];
   try {
     const settled = await readEngineCallResult(db, cp.authority, step);
-    if (!call?.settled || !settled?.completed || !settled.privateResultAssetId ||
+    const comparisonOutputLimit = includeComparisonOutputLimit && cp.authority.storyComparisonOutputRetryPolicy &&
+      isStoryComparisonStep(step) && settled?.comparisonOutputLimit === true;
+    if (!call?.settled || !settled || (!settled.completed && !comparisonOutputLimit) || !settled.privateResultAssetId ||
         settled.privateResultAssetId !== call.resultAssetId || settled.wireSha256 !== call.wireSha256 ||
         settled.step !== step || settled.authoritySha256 !== authorityDigest(cp.authority) ||
         settled.estimatedMicroUsd === null) return null;
@@ -88,7 +91,8 @@ export async function readQaSettledResult(db: PrismaClient, storage: () => Engin
         asset.draftId !== cp.draftId || asset.contentType !== 'application/json') return null;
     const saved = JSON.parse((await readEnginePrivateBytes(storage(), asset)).toString('utf8'));
     if (canonicalHash(saved) !== settled.receiptSha256 || saved.wireSha256 !== call.wireSha256 ||
-        saved.completed !== true || saved.result?.estimatedMicroUsd !== settled.estimatedMicroUsd) return null;
+        saved.completed !== settled.completed || saved.result?.estimatedMicroUsd !== settled.estimatedMicroUsd ||
+        (!saved.completed && (saved.result?.usable !== false || saved.result.responsesOutputLimit !== true))) return null;
     return saved.result as EngineProviderResult;
   } catch {
     return null;

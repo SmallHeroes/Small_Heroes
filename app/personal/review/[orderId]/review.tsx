@@ -17,6 +17,9 @@ const qualityHoldCopy: Partial<Record<string, { title: string; reason: string; r
   engine_story_content_repair_refused: {
     title: storyReviewTitle, reason: 'התיקון הממוקד לא עמד בתנאים לעריכת התוכן. הפירוט הטכני מתאר את הסיבה.', reviewsExpected: true,
   },
+  engine_story_comparison_retry_held: {
+    title: 'ביקורת ההשוואה נעצרה', reason: 'תשובת ההשוואה נקטעה. הפירוט הטכני מציג אם הניסיון הנוסף נכשל, כבר נוצל או חרג מהתקציב הזמין.',
+  },
   engine_storyboard_held: {
     title: 'לוח האיורים דורש תיקון', reason: 'הביקורת על לוח האיורים עצרה את ההזמנה.', reviewsExpected: true,
   },

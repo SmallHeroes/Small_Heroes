@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
-import { authorityDigest, engineOrderAuthoritySchema, engineQualityHoldDomain, engineSiteFail, type EngineOrderAuthority } from './contract';
+import { authorityDigest, engineOrderAuthoritySchema, engineQualityHoldDomain, engineSiteFail, EngineSiteError, type EngineOrderAuthority } from './contract';
 import { inspectEngineOrderMeter, readEngineCallResult, reserveEngineCall, settleEngineCall, type EngineCall } from './order-meter';
 import { loadEnginePrivateAsset, persistEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
@@ -12,6 +12,7 @@ import { ENGINE_HOSTED_RESPONSES_WAIT_MS } from './current-engine-policy';
 import { hostedLocationsHoldSchema } from './hosted-locations-policy';
 import { engineFailureDiagnosis, engineFailureDiagnosisSchema } from './failure-diagnosis';
 import { createLogger } from '@/lib/logger';
+import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep } from './story-comparison-retry-policy';
 
 const logger = createLogger({ subsystem: 'engine-site-worker' });
 
@@ -42,7 +43,17 @@ const checkpointSchema = z.object({
 }).strict();
 export type EngineCheckpoint = z.infer<typeof checkpointSchema>;
 export type EngineProviderResult = { output: unknown; raw: unknown; estimatedMicroUsd: number | null;
-  usage?: { inputTokens: number; outputTokens: number }; model?: string; usable?: boolean };
+  usage?: { inputTokens: number; outputTokens: number }; model?: string; usable?: boolean; responsesOutputLimit?: true };
+export function engineUnusableResult(code: 'engine_worker_provider_result_unusable' | 'engine_worker_saved_result_unusable',
+  result: EngineProviderResult) {
+  const error = new EngineSiteError(code);
+  return result.responsesOutputLimit ? Object.assign(error, { cause: new EngineSiteError(ENGINE_RESPONSES_OUTPUT_LIMIT) }) : error;
+}
+
+function comparisonFailure(authority: EngineOrderAuthority, step: string, completed: boolean, result: EngineProviderResult) {
+  return !completed && authority.storyComparisonOutputRetryPolicy && isStoryComparisonStep(step) &&
+    result.responsesOutputLimit === true && result.estimatedMicroUsd !== null ? { comparisonOutputLimit: true as const } : {};
+}
 export type PreparedEngineCall = { call: EngineCall; wire: unknown; requiredMs: number;
   admitSaved?: (result: EngineProviderResult) => void | Promise<void>;
   completionDeadlineMs?: number;
@@ -194,10 +205,11 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         const saved = await readJson(prior.resultAssetId);
         if (saved.wireSha256 !== wireSha256 || typeof saved.completed !== 'boolean') engineSiteFail('engine_worker_saved_result_invalid');
         await settleEngineCall(db, { authority, step, wireSha256, completed: saved.completed,
-          estimatedMicroUsd: saved.result.estimatedMicroUsd, receiptSha256: valueHash(saved), privateResultAssetId: prior.resultAssetId });
+          estimatedMicroUsd: saved.result.estimatedMicroUsd, receiptSha256: valueHash(saved), privateResultAssetId: prior.resultAssetId,
+          ...comparisonFailure(authority, step, saved.completed, saved.result) });
         if (!prior.settled) { prior.settled = true; progress(); await persist(); }
         if (saved.result.estimatedMicroUsd === null) engineSiteFail('engine_worker_provider_cost_unknown');
-        if (!saved.completed) engineSiteFail('engine_worker_saved_result_unusable');
+        if (!saved.completed) throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result);
         await plan.admitSaved?.(saved.result);
         return saved.result as EngineProviderResult;
       }
@@ -257,12 +269,13 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         engineSiteFail('engine_worker_private_result_persistence_failed');
       }
       await settleEngineCall(db, { authority, step, wireSha256, completed,
-        estimatedMicroUsd: answer.result.estimatedMicroUsd, receiptSha256: valueHash(saved), privateResultAssetId });
+        estimatedMicroUsd: answer.result.estimatedMicroUsd, receiptSha256: valueHash(saved), privateResultAssetId,
+        ...comparisonFailure(authority, step, completed, answer.result) });
       await fence();
       checkpoint.calls[step].resultAssetId = privateResultAssetId;
       checkpoint.calls[step].settled = true; progress(); await persist();
       if (answer.result.estimatedMicroUsd === null) engineSiteFail('engine_worker_provider_cost_unknown');
-      if (!completed) engineSiteFail('engine_worker_provider_result_unusable');
+      if (!completed) throw engineUnusableResult('engine_worker_provider_result_unusable', answer.result);
       const meter = await inspectEngineOrderMeter(db, authority);
       if (meter.blocked) engineSiteFail('engine_worker_meter_blocked');
       return answer.result;
@@ -292,7 +305,8 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
     let terminalWritten = false, operatorParked = false, operatorDecided = false, failureCount = 0, holdWritten = false;
     await engineLeaseWrite(db, orderId, workerId, async tx => {
       // An ambiguous paid call cannot be retried. Retain its reserve and park for an operator.
-      const unknownCall = Object.values(checkpoint.calls).some(c => !c.settled && !c.pendingId) || code === 'engine_worker_pending_deadline';
+      const unknownCall = Object.values(checkpoint.calls).some(c => !c.settled && !c.pendingId) ||
+        code === 'engine_worker_pending_deadline' || code === 'engine_worker_provider_cost_unknown';
       const failures = (checkpoint.recovery?.failures ?? 0) + 1;
       const operator = !terminal && (qualityDomain !== undefined || unknownCall || failures >= ENGINE_INFRA_MAX_FAILURES);
       operatorDecided = operator; failureCount = failures;

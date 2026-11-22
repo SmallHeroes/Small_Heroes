@@ -56,6 +56,9 @@ export async function GET() {
       ...(policy.engineProfile?.storyContentRepairPolicy ? {
         storyContentRepairPolicy: policy.engineProfile.storyContentRepairPolicy,
       } : {}),
+      ...(policy.engineProfile?.storyComparisonOutputRetryPolicy ? {
+        storyComparisonOutputRetryPolicy: policy.engineProfile.storyComparisonOutputRetryPolicy,
+      } : {}),
       ...(policy.engineProfile?.storyboardRequirementShapePolicy ? {
         storyboardRequirementShapePolicy: policy.engineProfile.storyboardRequirementShapePolicy,
       } : {}),

@@ -4,7 +4,7 @@ import { canonicalHash } from '@/lib/canonical-json';
 import { simpleStoryFindingIsMaterial } from '@/lib/personal-wizard/simple-story-source';
 import type { FinishedStoryImpact } from '@/lib/personal-wizard/story-comparison-impact';
 import { ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, engineSiteFail } from './contract';
-import type { EngineCheckpoint, EngineRuntime } from './durable-worker';
+import { engineUnusableResult, type EngineCheckpoint, type EngineRuntime } from './durable-worker';
 import { loadEngineOrderSnapshot } from './personal-jobs';
 import type { EnginePrivateStorage } from './private-storage';
 import type { EngineProviderPorts } from './provider-plans';
@@ -40,8 +40,9 @@ function settledReceiptReplay(db: PrismaClient, storage: () => EnginePrivateStor
       plan.revalidate?.();
       const step = plan.call.step, saved = checkpoint.calls[step];
       if (!saved || saved.wireSha256 !== plan.call.wireSha256 || canonicalHash(plan.wire) !== plan.call.wireSha256) unavailable();
-      const result = await readQaSettledResult(db, storage, orderId, checkpoint, step);
+      const result = await readQaSettledResult(db, storage, orderId, checkpoint, step, true);
       if (!result) return unavailable();
+      if (result.usable === false) throw engineUnusableResult('engine_worker_saved_result_unusable', result);
       await plan.admitSaved?.(result);
       return result;
     },

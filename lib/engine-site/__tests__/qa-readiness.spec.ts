@@ -12,6 +12,7 @@ import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storybo
 import { engineRefusalRepairAvailable } from '../storyboard-refusal-repair-policy';
 import { STORY_CONTENT_REPAIR_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
 import { ENGINE_STORY_REPAIR_SLOTS } from '../story-content-repair-policy';
+import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from '../story-comparison-retry-policy';
 import { authority } from './fixtures';
 import { syntheticEngineActivationEnv, syntheticEngineQaEnv } from './synthetic-order';
 
@@ -286,6 +287,25 @@ describe('isolated Wizard QA read-only readiness', () => {
     runtime.bucket.mockResolvedValue({ data: { public: false } });
     expect(await (await GET()).json()).toMatchObject({ qaScope: true, maxOrders: 8, availableOrders: 1,
       spendPolicy: { storyContentRepairPolicy: STORY_CONTENT_REPAIR_POLICY, maximumUsd: 12, maximumCalls: 121 } });
+
+    const withRetry = { ...next, engineProfile: { ...next.engineProfile, storyComparisonOutputRetryPolicy: STORY_COMPARISON_OUTPUT_RETRY_POLICY } };
+    const retryEnv = { ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(withRetry) };
+    const retryPolicy = configuredEngineSpendPolicy(retryEnv);
+    const retrySlots = engineOrderSteps(retryPolicy);
+    expect(retrySlots).toHaveLength(117);
+    expect(retrySlots.filter(slot => slot.id === STORY_COMPARISON_RETRY_SLOT.id)).toEqual([STORY_COMPARISON_RETRY_SLOT]);
+    expect(retrySlots.filter(slot => slot.id !== STORY_COMPARISON_RETRY_SLOT.id)).toEqual(slots);
+    const retryOrder = { ...order, ...engineProfileAuthority(retryPolicy), policySha256: enginePolicyDigest(retryPolicy),
+      budget: { ...order.budget, steps: retrySlots } };
+    expect(() => assertEnginePolicyCurrent(engineOrderAuthoritySchema.parse(retryOrder), retryEnv)).not.toThrow();
+    expect(() => assertEnginePolicyCurrent(order, retryEnv)).toThrow('engine_runtime_policy_changed');
+    expect(engineOrderAuthoritySchema.safeParse({ ...retryOrder, budget: order.budget }).success).toBe(false);
+    expect(engineOrderAuthoritySchema.safeParse({ ...retryOrder, storyComparisonOutputRetryPolicy: undefined }).success).toBe(false);
+    expect(() => configuredEngineSpendPolicy({ ...retryEnv, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...withRetry, maximumCalls: 116 }) }))
+      .toThrow('engine_story_comparison_retry_scope_required');
+    vi.stubEnv('ENGINE_SITE_SPEND_POLICY', retryEnv.ENGINE_SITE_SPEND_POLICY);
+    expect(await (await GET()).json()).toMatchObject({ qaScope: true, maxOrders: 8, availableOrders: 1,
+      spendPolicy: { storyComparisonOutputRetryPolicy: STORY_COMPARISON_OUTPUT_RETRY_POLICY, maximumUsd: 12, maximumCalls: 121 } });
   });
 
   it('makes no database or bucket request when a staging deployment points to the wrong project', async () => {

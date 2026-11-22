@@ -350,12 +350,19 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
     },
   );
 
-  it('UNKNOWN transport stops with no automatic paid retry', async () => {
-    const s = await setup(); s.execute.mockRejectedValueOnce(Error('synthetic_timeout'));
-    expect(await s.invoke(async r => { await r.call(s.plan()); })).toMatchObject({ kind: 'held' });
-    expect(await s.invoke(async r => { await r.call(s.plan()); })).toMatchObject({ kind: 'busy' });
+  it.each(['transport', 'cost'] as const)('UNKNOWN %s goes directly to the operator without a paid retry', async kind => {
+    const s = await setup();
+    if (kind === 'transport') s.execute.mockRejectedValueOnce(Error('synthetic_timeout'));
+    else s.execute.mockResolvedValueOnce({ kind: 'completed', result: { output: null, raw: {}, estimatedMicroUsd: null, usable: false } });
+    const recipe = async (r: EngineRuntime) => { await r.call(s.plan()); };
+    expect(await s.invoke(recipe)).toMatchObject({ kind: 'held', operatorParked: true, terminalWritten: false,
+      code: kind === 'transport' ? 'engine_worker_provider_outcome_unknown' : 'engine_worker_provider_cost_unknown' });
+    expect(await s.invoke(recipe)).toMatchObject({ kind: 'busy' });
     expect(s.execute).toHaveBeenCalledTimes(1);
-    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 1, pendingCalls: 1, blocked: true });
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({
+      logicalCalls: 1, pendingCalls: kind === 'transport' ? 1 : 0, unknownCalls: kind === 'cost' ? 1 : 0,
+      accountedMicroUsd: s.plan().call.maximumMicroUsd, blocked: true,
+    });
   });
   it('stops before a new call when its full reserve would exceed the approved order cap', async () => {
     const s = await setup({ ...policy, maximumMicroUsd: 2_100_000 });

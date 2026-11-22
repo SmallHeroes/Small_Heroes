@@ -3,7 +3,7 @@ import { PGlite, type Transaction } from '@electric-sql/pglite';
 import type { PrismaClient } from '@prisma/client';
 import { AtomicOperationOutcomeUnknownError } from '@/lib/generation-pipeline/atomic-operation';
 import {
-  inspectEngineOrderMeter, registerEngineOrderAuthority, reserveEngineCall, settleEngineCall,
+  inspectEngineOrderMeter, registerEngineOrderAuthority, reserveEngineCall, settleEngineCall, type EngineCall,
 } from '../order-meter';
 import { authority, hash } from './fixtures';
 import { bookDigest } from '../contract';
@@ -12,6 +12,10 @@ import { readEngineOperatorHistory, recordEngineOperatorDecision } from '../oper
 import { gate, manifest, NOW } from './fixtures';
 import { z } from 'zod';
 import { dispatchAnthropicAuthor } from '../anthropic-author';
+import { ENGINE_CURRENT_CUSTOMER_V9 } from '../current-engine-policy';
+import { engineProfileAuthority } from '../platform-policy';
+import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
+import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from '../story-comparison-retry-policy';
 
 /** Actual production SQL and receipt helper, isolated in-memory PG. NOT two-session/pooler concurrency proof. */
 let pg: PGlite;
@@ -65,6 +69,55 @@ const call = (step = 'page_0_0', maximumMicroUsd = step === 'page_0_0_qa' ? 70 :
 const settle = (estimatedMicroUsd: number | null = 30, completed = true, step = 'page_0_0') =>
   settleEngineCall(db, { authority: authority(), step, estimatedMicroUsd, completed, wireSha256: hash(), receiptSha256: hash('b') });
 const meter = () => inspectEngineOrderMeter(db, authority());
+
+async function comparisonAuthority(maximumMicroUsd = 1_200_000) {
+  const profile = engineProfileAuthority({
+    version: 'engine-site-spend-policy/v1', sourceRevision: 'a'.repeat(40), maximumMicroUsd, maximumCalls: 3,
+    approvalReference: 'SYNTHETIC_TEST_ONLY', approvedBy: 'synthetic_test', approvedAt: '2026-11-04T00:00:00.000Z',
+    paidProviderActivation: 'owner_approved_live_personal_orders', qaWorkerDispatch: 'vercel-qa-queue/v1',
+    engineProfile: { version: ENGINE_CURRENT_CUSTOMER_V9, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1,
+      storyComparisonOutputRetryPolicy: STORY_COMPARISON_OUTPUT_RETRY_POLICY,
+      imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'medium' } },
+  });
+  const original = { step: 'story_comparison', wireSha256: hash('c'), maximumMicroUsd: 600_000 };
+  const retry = { step: STORY_COMPARISON_RETRY_SLOT.id, wireSha256: original.wireSha256, maximumMicroUsd: STORY_COMPARISON_RETRY_SLOT.maximumMicroUsd };
+  const other = call();
+  const base = authority();
+  const auth = { ...base, ...profile, budget: { ...base.budget, maximumMicroUsd, maximumCalls: 3,
+    steps: [original, retry, other].map(step => ({ id: step.step, maximumMicroUsd: step.maximumMicroUsd })) } };
+  await registerEngineOrderAuthority(db, auth);
+  await reserveEngineCall(db, { authority: auth, call: original });
+  const record = { authority: auth, ...original, receiptSha256: hash('b'),
+    privateResultAssetId: '00000000-0000-4000-8000-000000000012', completed: false };
+  return { auth, retry, other, record };
+}
+
+describe('comparison retry receipt fence', () => {
+  it('authorizes only the same wire once and resolves the first failure only after the retry settles successfully', async () => {
+    const { auth, retry, other, record } = await comparisonAuthority();
+    const claim = (call: EngineCall = retry) => reserveEngineCall(db, { authority: auth, call });
+    await expect(claim()).rejects.toThrow('engine_story_comparison_retry_unbound');
+    await settleEngineCall(db, { ...record, estimatedMicroUsd: 101, comparisonOutputLimit: true });
+    await expect(claim({ ...retry, wireSha256: hash('d') })).rejects.toThrow('engine_story_comparison_retry_unbound');
+    await expect(claim(other)).rejects.toThrow('engine_previous_call_unresolved_or_failed');
+    expect((await claim()).dispatchGranted).toBe(true);
+    expect((await claim()).dispatchGranted).toBe(false);
+    await expect(claim(other)).rejects.toThrow('engine_previous_call_unresolved_or_failed');
+    await settleEngineCall(db, { authority: auth, ...retry, receiptSha256: hash('f'), completed: true, estimatedMicroUsd: 202,
+      privateResultAssetId: '00000000-0000-4000-8000-000000000034' });
+    expect(await inspectEngineOrderMeter(db, auth)).toMatchObject({
+      failedCalls: 1, pendingCalls: 0, logicalCalls: 2, accountedMicroUsd: 303, blocked: false,
+    });
+    expect((await claim(other)).dispatchGranted).toBe(true);
+  });
+
+  it('counts the failed comparison cost before deciding whether to reserve the retry', async () => {
+    const { auth, retry, record } = await comparisonAuthority(600_100);
+    await settleEngineCall(db, { ...record, estimatedMicroUsd: 101, comparisonOutputLimit: true });
+    await expect(reserveEngineCall(db, { authority: auth, call: retry })).rejects.toThrow('engine_budget_exhausted');
+    expect(await inspectEngineOrderMeter(db, auth)).toMatchObject({ logicalCalls: 1, accountedMicroUsd: 101, blocked: true });
+  });
+});
 
 describe('order-scoped native engine meter through the existing receipt fence', () => {
   it('keeps the nine native review re-asks order-wide across durable page checkpoints', async () => {

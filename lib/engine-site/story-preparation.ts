@@ -31,7 +31,8 @@ import { inspectEngineOrderMeter } from './order-meter';
 import { prepareEngineAnthropic,prepareEngineResponse,type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime,EngineProviderResult } from './durable-worker';
 import type { EngineOrderAuthority } from './contract';
-import { engineSiteFail, ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED, ENGINE_STORYBOARD_PACKET_LIMIT } from './contract';
+import { engineSiteFail, ENGINE_STORY_COMPARISON_RETRY_HELD, ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED, ENGINE_STORYBOARD_PACKET_LIMIT } from './contract';
+import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { engineRefusalOutsideCalls } from './failure-policy';
 import {compactSchemaDefinitions} from '@/scripts/personal-opus-storyboard-transport';
 import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD} from './local-trial-recovery-policy';
@@ -115,6 +116,38 @@ export async function readEngineStorySource(runtime:EngineRuntime,snapshot:Story
  return readStoryCandidate(runtime, snapshot, ports, source, ENGINE_STORY_READINGS);
 }
 
+async function callStoryReading(runtime: EngineRuntime, step: EngineStoryReadingStep,
+  body: Parameters<typeof prepareEngineResponse>[2], ports: EngineProviderPorts) {
+  const { authority, calls } = runtime.checkpoint;
+  const original = prepareEngineResponse(authority, step, body, value => value, ports);
+  try {
+    return await runtime.call(original);
+  } catch (error) {
+    if (!authority.storyComparisonOutputRetryPolicy || !isStoryComparisonStep(step) || runtime.signal.aborted ||
+        !(error instanceof EngineSiteError) ||
+        !['engine_worker_provider_result_unusable', 'engine_worker_saved_result_unusable'].includes(error.code) ||
+        trustedIdentifier((error as Error & { cause?: unknown }).cause) !== ENGINE_RESPONSES_OUTPUT_LIMIT) throw error;
+
+    const retry = prepareEngineResponse(authority, step, body, value => value, ports, { repeatComparison: true });
+    const prior = calls[STORY_COMPARISON_RETRY_SLOT.id];
+    // This one slot belongs to the first comparison it retried, even when a content edit requires another comparison later.
+    if (prior && prior.wireSha256 !== retry.call.wireSha256)
+      throw Object.assign(new EngineSiteError(ENGINE_STORY_COMPARISON_RETRY_HELD), {
+        cause: new EngineSiteError('engine_story_comparison_retry_already_used'),
+      });
+    try {
+      return await runtime.call(retry);
+    } catch (retryError) {
+      if (!runtime.signal.aborted && retryError instanceof EngineSiteError && [
+        'engine_budget_exhausted', 'engine_previous_call_unresolved_or_failed', 'engine_worker_provider_result_unusable',
+        'engine_worker_saved_result_unusable',
+      ].includes(retryError.code))
+        throw Object.assign(new EngineSiteError(ENGINE_STORY_COMPARISON_RETRY_HELD), { cause: retryError });
+      throw retryError;
+    }
+  }
+}
+
 async function readStoryCandidate(runtime: EngineRuntime, snapshot: StorySnapshot, ports: EngineProviderPorts,
   source: CurrentSimpleStoryResult, steps: typeof ENGINE_STORY_READINGS | typeof ENGINE_REPAIRED_STORY_READINGS) {
  const authority = runtime.checkpoint.authority, outcomes: EngineStoryReadingOutcome[] = [];
@@ -125,7 +158,7 @@ async function readStoryCandidate(runtime: EngineRuntime, snapshot: StorySnapsho
   const numbered = causalSourceReviewPacket(packet);
   const body={model:'gpt-6.1-sol',store:false,service_tier:'default',reasoning:{effort:'medium'},instructions:numbered.instructions,
    input:canonicalJson({packetDigest:numbered.packetDigest,packet:numbered.packet}),max_output_tokens:16_000,text:{format:zodTextFormat(numbered.schema,'engine_story_reading')}};
-  const answer=await runtime.call(prepareEngineResponse(authority,step,body,x=>x,ports));
+  const answer=await callStoryReading(runtime,step,body,ports);
   let checked:Awaited<ReturnType<typeof compileCausalSourceReadingWithCorrection>>;
   try{
    checked=await compileCausalSourceReadingWithCorrection(packet,answer.output,

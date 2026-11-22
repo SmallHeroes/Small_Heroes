@@ -12,6 +12,7 @@ import {
   identifierSchema, microUsdSchema, type EngineOrderAuthority,
 } from './contract';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted } from './qa-order-policy';
+import { isStoryComparisonStep, STORY_COMPARISON_RETRY_SLOT, STORY_COMPARISON_STEPS } from './story-comparison-retry-policy';
 
 const KINDS = {
   authority: 'engine_site_authority_v1', claim: 'engine_site_call_claim_v1', result: 'engine_site_call_result_v1',
@@ -35,6 +36,7 @@ const resultSchema = z.object({
   step: identifierSchema, wireSha256: digestSchema, authoritySha256: digestSchema,
   completed: z.boolean(), estimatedMicroUsd: microUsdSchema.nullable(), receiptSha256: digestSchema,
   privateResultAssetId: z.string().uuid().optional(),
+  comparisonOutputLimit: z.literal(true).optional(),
 }).strict();
 export type EngineCallResult = z.infer<typeof resultSchema>;
 const unwrap = <T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> => z.object({ value: schema }).strict().parse(input).value;
@@ -111,7 +113,7 @@ const add = (left: number, right: number) => {
   return sum;
 };
 
-async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey?: string) {
+async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey?: string, nextComparisonRetry?: EngineCall) {
   await requireAuthority(tx, authority);
   const rows = await tx.atomicOperationReceipt.findMany({
     where: { orderId: authority.orderId, kind: { in: [KINDS.claim, KINDS.result] } },
@@ -140,6 +142,17 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   if ([...results.values()].some(result => claims.get(result.step)?.wireSha256 !== result.wireSha256)) {
     engineSiteFail('engine_result_without_claim');
   }
+  const retry = claims.get(STORY_COMPARISON_RETRY_SLOT.id) ?? nextComparisonRetry;
+  const retryResult = results.get(STORY_COMPARISON_RETRY_SLOT.id);
+  let comparisonRecovered = false;
+  if (retry) {
+    const parents = STORY_COMPARISON_STEPS.filter(step => claims.get(step)?.wireSha256 === retry.wireSha256);
+    const original = parents.length === 1 ? results.get(parents[0]) : undefined;
+    if (!authority.storyComparisonOutputRetryPolicy || !original?.comparisonOutputLimit || original.completed ||
+        original.estimatedMicroUsd === null || !original.privateResultAssetId)
+      engineSiteFail('engine_story_comparison_retry_unbound');
+    comparisonRecovered = retryResult?.completed === true && retryResult.estimatedMicroUsd !== null && !!retryResult.privateResultAssetId;
+  }
   let accountedMicroUsd = 0, knownEstimateMicroUsd = 0, pendingCalls = 0, unknownCalls = 0, failedCalls = 0, overReservedCalls = 0;
   for (const claim of claims.values()) {
     const result = results.get(claim.step);
@@ -153,7 +166,9 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
     }
     if (!result.completed) failedCalls++;
   }
-  const blocked = pendingCalls > 0 || unknownCalls > 0 || failedCalls > 0 || overReservedCalls > 0 ||
+  // A known failed receipt stays in the meter. Its exact retry is the only permitted next claim until it has a usable successor.
+  const coveredComparisonFailures = comparisonRecovered || nextComparisonRetry ? 1 : 0;
+  const blocked = pendingCalls > 0 || unknownCalls > 0 || failedCalls > coveredComparisonFailures || overReservedCalls > 0 ||
     accountedMicroUsd > authority.budget.maximumMicroUsd || claims.size > authority.budget.maximumCalls;
   return { accountedMicroUsd, knownEstimateMicroUsd, pendingCalls, unknownCalls, failedCalls, overReservedCalls,
     nativeReviewReasks: [...claims.keys()].filter(step => /^page_[0-8]_[0-2]_qa2$/.test(step)).length,
@@ -186,7 +201,7 @@ export async function reserveEngineCall(db: PrismaClient, input: {
     payloadHash: hashOperationPayload({ authoritySha256: digest, ...call }),
     beforeReceipt: async tx => { await assertDispatchable(tx, await lockOrder(tx, authority.orderId)); await requireAuthority(tx, authority); },
     run: async tx => {
-      const state = await snapshot(tx, authority, key);
+      const state = await snapshot(tx, authority, key, call.step === STORY_COMPARISON_RETRY_SLOT.id ? call : undefined);
       if (state.blocked) engineSiteFail('engine_previous_call_unresolved_or_failed');
       if (/^page_[0-8]_[0-2]_qa2$/.test(call.step) && state.nativeReviewReasks >= NATIVE_BOOK_REVIEW_REASKS)
         engineSiteFail('engine_native_review_reask_limit');
@@ -208,12 +223,17 @@ export async function settleEngineCall(db: PrismaClient, input: {
   authority: EngineOrderAuthority;
   step: string; wireSha256: string; receiptSha256: string; completed: boolean; estimatedMicroUsd: number | null;
   privateResultAssetId?: string;
+  comparisonOutputLimit?: true;
 }, deps?: AtomicOperationDeps) {
   const authority = engineOrderAuthoritySchema.parse(input.authority);
   const result = resultSchema.parse({ step: input.step, wireSha256: input.wireSha256,
     authoritySha256: authorityDigest(authority), receiptSha256: input.receiptSha256,
     completed: input.completed, estimatedMicroUsd: input.estimatedMicroUsd,
+    ...(input.comparisonOutputLimit ? { comparisonOutputLimit: input.comparisonOutputLimit } : {}),
     ...(input.privateResultAssetId ? { privateResultAssetId: input.privateResultAssetId } : {}) });
+  if (result.comparisonOutputLimit && (!authority.storyComparisonOutputRetryPolicy || !isStoryComparisonStep(result.step) ||
+      result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId))
+    engineSiteFail('engine_story_comparison_retry_evidence_invalid');
   return runAtomicOperation(db, {
     operationKey: callKey(authority.orderId, result.step, 'result'), orderId: authority.orderId, kind: KINDS.result,
     payloadHash: hashOperationPayload(result),

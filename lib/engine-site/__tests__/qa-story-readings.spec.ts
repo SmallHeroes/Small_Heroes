@@ -6,10 +6,12 @@ import { parseEngineCheckpoint, runEngineDurableInvocation, type EngineRuntime }
 import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
 import { syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
-import { ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID } from '../contract';
+import { ENGINE_STORY_COMPARISON_RETRY_HELD, ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID } from '../contract';
 import { readQaStoryReadings } from '../qa-story-readings';
 import { assertEngineStoryRepairLineage, prepareEngineStorySource } from '../story-preparation';
 import { ENGINE_REPAIRED_STORY_READINGS, ENGINE_STORY_REPAIR_EDITOR } from '../story-content-repair-policy';
+import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from '../story-comparison-retry-policy';
+import { inspectEngineOrderMeter, readEngineCallResult } from '../order-meter';
 import { STORY_CONTENT_REPAIR_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
 import { HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION } from '@/lib/personal-wizard/simple-story-source';
 import { prepareCurrentPersonalStoryboard } from '@/lib/personal-wizard/storyboard';
@@ -30,6 +32,8 @@ const legacy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sour
 const optIn: EngineSpendPolicy = { ...legacy, engineProfile: { ...legacy.engineProfile!, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1 } };
 const repairEnabled: EngineSpendPolicy = { ...optIn, qaWorkerDispatch: 'vercel-qa-queue/v1',
   engineProfile: { ...optIn.engineProfile!, storyContentRepairPolicy: STORY_CONTENT_REPAIR_POLICY } };
+const retryEnabled: EngineSpendPolicy = { ...repairEnabled,
+  engineProfile: { ...repairEnabled.engineProfile!, storyComparisonOutputRetryPolicy: STORY_COMPARISON_OUTPUT_RETRY_POLICY } };
 const FACT = 'f_synthetic0001', BATCH = 'https://api.anthropic.com/v1/messages/batches', RESPONSES = 'https://api.openai.com/v1/responses';
 const orderId = 'synthetic_order';
 const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
@@ -66,8 +70,9 @@ const row = (packet: Packet, extra: Record<string, unknown>) => {
 type Reviewer = (packet: Packet) => Record<string, unknown>[];
 const FINAL_SUMMARY = 'Synthetic final-only reading with no findings.', COMPARISON_SUMMARY = 'Synthetic comparison reading for the operator view.';
 
+type ComparisonOutcome = 'complete' | 'max_output_tokens' | 'content_filter' | 'unknown_cost';
 type RepairScenario = { finalFinding?: 'meaningful' | 'polish'; repair?: 'scoped' | 'unchanged' | 'out_of_scope';
-  stayHeld?: boolean; pauseForEditor?: boolean };
+  stayHeld?: boolean; pauseForEditor?: boolean; comparisons?: ComparisonOutcome[] };
 const FIX = 'דיני הנהנה כשתמר החזירה לה את הציור.';
 function finalFinding(packet: Packet, severity: 'meaningful' | 'polish') {
   return { severity, kind: 'issue', criterion: 'Show the brief response that resolves the central misunderstanding.',
@@ -95,6 +100,8 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
   let responses = 0, comparisonAnswer: unknown = null, repairPosts = 0, repairPolls = 0;
   let pendingRepair: unknown;
   const snapshots: { packet: Packet; packetDigest: string }[] = [];
+  const comparisonBodies: string[] = [];
+  const pendingComparisons = new Map<string, unknown>();
   const fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input), json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'request-id': 'req_synthetic' } });
     if (url === BATCH && init?.method === 'POST') return json({ id: 'msgbatch_synthetic', processing_status: 'in_progress' });
@@ -105,6 +112,11 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
     if (scenario?.pauseForEditor && url === `${RESPONSES}/resp_synthetic_content_repair` && init?.method === 'GET') {
       repairPolls++;
       return json(pendingRepair);
+    }
+    if (pendingComparisons.has(url) && init?.method === 'GET') {
+      const pending = pendingComparisons.get(url);
+      pendingComparisons.delete(url);
+      return json(pending);
     }
     if (url !== RESPONSES || init?.method !== 'POST') throw Error(`synthetic_unexpected_${url}`);
     const body = JSON.parse(String(init.body)), name = body.text.format.name;
@@ -117,6 +129,18 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
         ? [finalFinding(packet, scenario.finalFinding)] : [];
       output = packet.manuscript ? { packetDigest, summary: FINAL_SUMMARY, findings }
         : comparisonAnswer = { packetDigest, summary: COMPARISON_SUMMARY, findings: comparisonRows(packet) };
+      if (!packet.manuscript && scenario?.comparisons) {
+        const outcome = scenario.comparisons[comparisonBodies.length] ?? 'complete';
+        comparisonBodies.push(String(init.body));
+        const id = `resp_synthetic_${responses++}`;
+        const common = { id, model: 'gpt-6.1-sol', service_tier: 'default', max_output_tokens: body.max_output_tokens, error: null };
+        pendingComparisons.set(`${RESPONSES}/${id}`, outcome === 'complete'
+          ? { ...common, status: 'completed', usage: { input_tokens: 100, output_tokens: 100 }, output_text: JSON.stringify(output) }
+          : { ...common, status: 'incomplete', incomplete_details: { reason: outcome === 'content_filter' ? outcome : 'max_output_tokens' },
+            ...(outcome === 'unknown_cost' ? {} : { usage: { input_tokens: 100, output_tokens: body.max_output_tokens } }),
+            output_text: '{"findings":[' + ' '.repeat(12_000) });
+        return json({ id, status: 'queued' });
+      }
     } else if (name === 'engine_story_citation_correction') {
       if (!correct) throw Error('synthetic_correction_unexpected');
       output = correct(JSON.parse(body.input));
@@ -152,18 +176,81 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
     await runtime.advance('native');
   };
   let result: Awaited<ReturnType<typeof runEngineDurableInvocation>> | undefined;
-  for (let hop = 0; hop < 12 && result?.kind !== 'held' && !admitted; hop++)
+  for (let hop = 0; hop < 16 && result?.kind !== 'held' && !admitted; hop++)
     result = await runEngineDurableInvocation(s.db, orderId, { storage, executor: 'chunk', recipe, assertAdmission: async () => {} });
   const storageSpy = vi.fn(() => storage);
   const read = (actor = s.parent.id, origin = syntheticQaOrigin) => readQaStoryReadings(s.db, storageSpy, orderId, actor, origin);
   const rowsNow = async () => ({ order: await s.db.order.findUnique({ where: { id: orderId } }),
     job: await s.db.generationJob.findUnique({ where: { orderId } }) });
-  return { ...s, result, admitted, fetch, read, storage, storageSpy, objects, rowsNow, snapshots, repairPosts, repairPolls,
+  return { ...s, result, admitted, fetch, read, storage, storageSpy, objects, rowsNow, snapshots, repairPosts, repairPolls, comparisonBodies,
     comparisonAnswer: () => comparisonAnswer,
     checkpoint: async () => parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId } }))!.pipelineCache) };
 }
 const admittedFinal = { step: 'story_final_review', status: 'admitted', summary: FINAL_SUMMARY, citationCorrected: false, findings: [] };
 const quote = (u: Unit) => ({ pageNumber: 5, quote: u.text });
+
+describe('one metered retry of a truncated hosted comparison', () => {
+  it('replays the original failure and the retry independently across background polls', async () => {
+    const run = await heldOrder(retryEnabled, () => [], undefined, { comparisons: ['max_output_tokens', 'complete'] });
+    const checkpoint = await run.checkpoint();
+    const retry = STORY_COMPARISON_RETRY_SLOT.id;
+    expect(run.result).toMatchObject({ kind: 'progress', phase: 'native' });
+    expect(run.comparisonBodies).toEqual([run.comparisonBodies[0], run.comparisonBodies[0]]);
+    expect(checkpoint.calls[retry]).toMatchObject({ wireSha256: checkpoint.calls.story_comparison.wireSha256, polls: 1, settled: true });
+    expect(checkpoint.calls.story_comparison).toMatchObject({ polls: 1, settled: true });
+    expect(checkpoint.calls[retry].resultAssetId).not.toBe(checkpoint.calls.story_comparison.resultAssetId);
+    expect(await readEngineCallResult(run.db, checkpoint.authority, 'story_comparison')).toMatchObject({
+      completed: false, comparisonOutputLimit: true, estimatedMicroUsd: 160_200,
+    });
+    expect(await readEngineCallResult(run.db, checkpoint.authority, retry)).toMatchObject({ completed: true, estimatedMicroUsd: 1200 });
+    expect(await inspectEngineOrderMeter(run.db, checkpoint.authority)).toMatchObject({
+      logicalCalls: 5, failedCalls: 1, pendingCalls: 0, unknownCalls: 0, blocked: false,
+    });
+    expect(run.repairPosts).toBe(0);
+  }, 20_000);
+
+  it('uses the retry on a repaired manuscript and retains the normal story hold and operator replay', async () => {
+    const run = await heldOrder(retryEnabled, () => [], undefined, {
+      comparisons: ['complete', 'max_output_tokens', 'complete'], finalFinding: 'meaningful', repair: 'scoped', stayHeld: true,
+    });
+    expect(run.result).toMatchObject({ kind: 'held', code: ENGINE_STORY_READING_HELD });
+    expect(run.repairPosts).toBe(1);
+    expect(run.comparisonBodies).toHaveLength(3);
+    expect(run.comparisonBodies[2]).toBe(run.comparisonBodies[1]);
+    expect(run.comparisonBodies[1]).not.toBe(run.comparisonBodies[0]);
+    const calls = (await run.checkpoint()).calls;
+    expect(calls[STORY_COMPARISON_RETRY_SLOT.id].wireSha256).toBe(calls.story_repair_comparison.wireSha256);
+    expect(await run.read()).toContainEqual(expect.objectContaining({ step: 'story_repair_comparison', status: 'admitted' }));
+  }, 20_000);
+
+  it('parks after the retry is cut short without dispatching a third comparison', async () => {
+    const run = await heldOrder(retryEnabled, () => [], undefined, { comparisons: ['max_output_tokens', 'max_output_tokens'] });
+    expect(run.result).toMatchObject({ kind: 'held', code: ENGINE_STORY_COMPARISON_RETRY_HELD, operatorParked: true, terminalWritten: false });
+    expect(run.comparisonBodies).toHaveLength(2);
+    expect((await run.rowsNow()).job).toMatchObject({ currentStage: 'engine_site_operator', retryable: false });
+    expect(await inspectEngineOrderMeter(run.db, (await run.checkpoint()).authority)).toMatchObject({ logicalCalls: 5, failedCalls: 2, blocked: true });
+  });
+
+  it('does not reuse the slot for a different comparison after the first retry recovered', async () => {
+    const run = await heldOrder(retryEnabled, () => [], undefined, {
+      comparisons: ['max_output_tokens', 'complete', 'max_output_tokens'], finalFinding: 'meaningful', repair: 'scoped',
+    });
+    expect(run.comparisonBodies).toHaveLength(3);
+    expect(run.result).toMatchObject({ kind: 'held', code: ENGINE_STORY_COMPARISON_RETRY_HELD,
+      diagnosis: { chain: expect.arrayContaining([expect.objectContaining({ code: 'engine_story_comparison_retry_already_used' })]) } });
+  }, 20_000);
+
+  it.each([
+    [retryEnabled, 'content_filter', 'engine_worker_provider_result_unusable'],
+    [retryEnabled, 'unknown_cost', 'engine_worker_provider_cost_unknown'],
+    [repairEnabled, 'max_output_tokens', 'engine_worker_provider_result_unusable'],
+  ] as const)('leaves non-eligible results and legacy authorities outside retry', async (policy, outcome, code) => {
+    const run = await heldOrder(policy, () => [], undefined, { comparisons: [outcome] });
+    expect(run.result).toMatchObject({ kind: 'held', code });
+    expect(run.comparisonBodies).toHaveLength(1);
+    expect((await run.checkpoint()).calls[STORY_COMPARISON_RETRY_SLOT.id]).toBeUndefined();
+  });
+});
 
 describe('hosted story content recovery through the durable worker', () => {
   it('keeps the pre-policy stop for an admitted content finding', async () => {

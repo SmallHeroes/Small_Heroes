@@ -15,6 +15,7 @@ import { SOURCE_CONCURRENCY_VERSION } from '@/lib/personal-wizard/storyboard-sou
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { STORY_CONTENT_REPAIR_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
 import { ENGINE_STORY_REPAIR_SLOTS } from './story-content-repair-policy';
+import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
 
 export const ENGINE_SITE_PROTOCOL = 'engine-site/v1' as const;
@@ -25,6 +26,7 @@ export const ENGINE_STORY_READING_HELD = 'engine_story_reading_held' as const;
 export const ENGINE_STORY_READING_INVALID = 'engine_story_reading_invalid' as const;
 /** A deterministic refusal while preparing or admitting the scoped content repair. */
 export const ENGINE_STORY_CONTENT_REPAIR_REFUSED = 'engine_story_content_repair_refused' as const;
+export const ENGINE_STORY_COMPARISON_RETRY_HELD = 'engine_story_comparison_retry_held' as const;
 /**
  * The shared storyboard driver or compiler refused the order's saved planner answer or the engine's planned review input before any
  * review call (failure-policy recognizes it; the stop diagnosis keeps the exact refusal). Replaying the receipts reaches it again.
@@ -45,7 +47,7 @@ export const ENGINE_STORYBOARD_PACKET_LIMIT = 'engine_storyboard_packet_limit' a
 const ENGINE_QUALITY_HOLDS: Readonly<Record<string, 'storyboard' | 'story'>> = Object.freeze({
   [ENGINE_STORYBOARD_HELD]: 'storyboard', [ENGINE_STORY_READING_HELD]: 'story', [ENGINE_STORY_READING_INVALID]: 'story',
   [ENGINE_STORYBOARD_PREPARATION_REFUSED]: 'storyboard', [ENGINE_STORY_PREPARATION_REFUSED]: 'story',
-  [ENGINE_STORY_CONTENT_REPAIR_REFUSED]: 'story',
+  [ENGINE_STORY_CONTENT_REPAIR_REFUSED]: 'story', [ENGINE_STORY_COMPARISON_RETRY_HELD]: 'story',
   [ENGINE_STORYBOARD_PACKET_LIMIT]: 'storyboard',
 });
 export function engineQualityHoldDomain(code: string | null | undefined) {
@@ -88,6 +90,7 @@ export const engineOrderAuthoritySchema = z.object({
   storyComparisonPolicy: z.literal(STORY_COMPARISON_IMPACT_V1).optional(),
   /** Prospective QA orders reserve one editor and fresh evidence under the same order meter. */
   storyContentRepairPolicy: z.literal(STORY_CONTENT_REPAIR_POLICY).optional(),
+  storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: the historical flat planner requirement wire. */
   storyboardRequirementShapePolicy: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: a refused planner answer stops for the operator. */
@@ -129,6 +132,12 @@ export const engineOrderAuthoritySchema = z.object({
       value.budget.maximumCalls < value.budget.steps.length || ENGINE_STORY_REPAIR_SLOTS.some(step =>
         !value.budget.steps.some(slot => slot.id === step.id && slot.maximumMicroUsd === step.maximumMicroUsd))))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyContentRepairPolicy'], message: 'story_content_repair_bundle_incomplete' });
+  const comparisonRetrySlot = value.budget.steps.find(slot => slot.id === STORY_COMPARISON_RETRY_SLOT.id);
+  if (value.storyComparisonOutputRetryPolicy
+    ? !current || value.storyComparisonPolicy !== STORY_COMPARISON_IMPACT_V1 || value.budget.maximumCalls < value.budget.steps.length ||
+      comparisonRetrySlot?.maximumMicroUsd !== STORY_COMPARISON_RETRY_SLOT.maximumMicroUsd
+    : comparisonRetrySlot !== undefined)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyComparisonOutputRetryPolicy'], message: 'story_comparison_retry_bundle_incomplete' });
   if (value.storyboardRequirementShapePolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRequirementShapePolicy'], message: 'requirement_shape_current_engine_only' });
   if (value.storyboardRefusalRepairPolicy !== undefined && !current)
