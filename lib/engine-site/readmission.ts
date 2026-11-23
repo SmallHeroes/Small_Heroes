@@ -108,7 +108,7 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
             (!book.saved?.sheet_locations || !prior.saved?.sheet_locations ||
               canonicalHash(book.saved.sheet_locations) !== canonicalHash(prior.saved.sheet_locations)))
           engineSiteFail('engine_readmission_locations_sheet_changed');
-        if (checkpoint.authority.hostedEntitiesRepairPolicy &&
+        if (checkpoint.authority.hostedSheetRepairPolicy &&
             (!book.saved?.sheet_entities || !prior.saved?.sheet_entities ||
               canonicalHash(book.saved.sheet_entities) !== canonicalHash(prior.saved.sheet_entities)))
           engineSiteFail('engine_readmission_entities_sheet_changed');

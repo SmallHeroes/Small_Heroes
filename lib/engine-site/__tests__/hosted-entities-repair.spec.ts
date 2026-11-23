@@ -15,7 +15,7 @@ import { engineDeterministicFailure } from '../failure-policy';
 import { ENGINE_SITE_LAUNCH_OFFER } from '../offer-definition';
 import { assetBytesSha256 } from '../private-assets';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR } from '../hosted-locations-policy';
-import { ENGINE_HOSTED_ENTITIES_REPAIR, HOSTED_ENTITIES_EDIT, HOSTED_ENTITIES_HELD, HOSTED_ENTITIES_REPAIR_PARENT,
+import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_EDIT, HOSTED_ENTITIES_HELD, HOSTED_ENTITIES_REPAIR_PARENT,
   HOSTED_ENTITIES_REVIEW, HOSTED_ENTITIES_REPAIR_STEPS } from '../hosted-entities-policy';
 import { hostedEntitiesCorrection } from '../hosted-entities-repair';
 import { hostedSheetHoldReason } from '../hosted-sheet-repair';
@@ -87,7 +87,7 @@ const basePolicy = engineSpendPolicySchema.parse({
     imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'medium' } },
 });
 const newPolicy = engineSpendPolicySchema.parse({ ...basePolicy, engineProfile: {
-  ...basePolicy.engineProfile, hostedEntitiesRepairPolicy: ENGINE_HOSTED_ENTITIES_REPAIR,
+  ...basePolicy.engineProfile, hostedSheetRepairPolicy: ENGINE_HOSTED_SHEET_REPAIR,
 } });
 
 async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
@@ -189,7 +189,7 @@ describe('hosted entities sheet correction in the actual native recipe', () => {
       expect(entities.attempts.map(a => a.status)).toEqual(['held', 'qa_supported']);
       expect(entities.chosen.candidate.imageSha).toBe(assetBytesSha256(f.correction));
       expect(entities.chosen.review).toMatchObject({ candidateSha: assetBytesSha256(f.correction), contextSha: entities.contextSha });
-      expect(f.records.get(HOSTED_ENTITIES_REPAIR_PARENT)).toMatchObject({ version: ENGINE_HOSTED_ENTITIES_REPAIR,
+      expect(f.records.get(HOSTED_ENTITIES_REPAIR_PARENT)).toMatchObject({ version: ENGINE_HOSTED_SHEET_REPAIR,
         rejectedSha: assetBytesSha256(f.entities), childSha: assetBytesSha256(f.child), companionSha: assetBytesSha256(f.companion),
         requirements: ['sheet_scope'], contextSha: entities.contextSha });
       // The locations sheet is drawn from the approved (edited) entities sheet, never the rejected first attempt.
@@ -267,7 +267,7 @@ describe('hosted entities sheet correction in the actual native recipe', () => {
     expect(engineOrderSteps(newPolicy).filter(s => !engineOrderSteps(basePolicy).some(p => p.id === s.id))).toEqual(HOSTED_ENTITIES_REPAIR_STEPS);
     expect(engineOrderSteps(newPolicy).length).toBeLessThanOrEqual(newPolicy.maximumCalls);
     const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), newPolicy);
-    expect(a.hostedEntitiesRepairPolicy).toBe(ENGINE_HOSTED_ENTITIES_REPAIR);
+    expect(a.hostedSheetRepairPolicy).toBe(ENGINE_HOSTED_SHEET_REPAIR);
     expect(engineOrderAuthoritySchema.safeParse({ ...a,
       budget: { ...a.budget, steps: a.budget.steps.filter(step => step.id !== HOSTED_ENTITIES_REVIEW) } }).success).toBe(false);
     const env = { ...activate, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake', GENERATION_SECRET: 'synthetic-only',

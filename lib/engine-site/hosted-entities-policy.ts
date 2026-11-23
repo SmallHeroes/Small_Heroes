@@ -1,10 +1,13 @@
 import { hostedLocationsHoldSchema } from './hosted-locations-policy';
 
 /**
- * Prospective, explicitly selected by the hosted QA spend policy at order creation. The props and supporting-cast sheet gets one
- * focused edit of its saved first attempt and one fresh review of the exact edited image. Absent: the historical single attempt.
+ * Prospective, explicitly selected by the hosted QA spend policy at order creation (hosted-sheet-repair/v2).
+ * - The props and supporting-cast sheet gets one focused edit of its saved first attempt and one fresh review of the exact edited
+ *   image (its own two slots below). Absent: the historical single attempt.
+ * - With hosted-locations-repair/v1 also selected, the locations sheet's one edit additionally covers unresolved (uncertain) bound
+ *   findings, not only material ones. Its slots are unchanged.
  */
-export const ENGINE_HOSTED_ENTITIES_REPAIR = 'hosted-entities-repair/v1' as const;
+export const ENGINE_HOSTED_SHEET_REPAIR = 'hosted-sheet-repair/v2' as const;
 export const HOSTED_ENTITIES_EDIT = 'sheet_entities_1' as const;
 export const HOSTED_ENTITIES_REVIEW = 'sheet_entities_1_qa' as const;
 export const HOSTED_ENTITIES_REPAIR_PARENT = 'hosted_entities_repair_parent' as const;

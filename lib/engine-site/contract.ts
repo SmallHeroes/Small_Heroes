@@ -9,7 +9,7 @@ import { ENGINE_STORYBOARD_BINDING } from './storyboard-binding-policy';
 import { locationSheetPolicySchema, LOCATION_SHEET_PROJECTION_V2 } from '@/lib/personal-wizard/location-sheet-projection';
 import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, ENGINE_HOSTED_RESPONSES_WAIT_POLICY, usesBoundPageRetry, usesCorrectedLocationSpatialDirection } from './current-engine-policy';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_REPAIR_STEPS } from './hosted-locations-policy';
-import { ENGINE_HOSTED_ENTITIES_REPAIR, HOSTED_ENTITIES_REPAIR_STEPS } from './hosted-entities-policy';
+import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_REPAIR_STEPS } from './hosted-entities-policy';
 import { engineImageModelPolicySchema } from './image-model-policy';
 import {localAttemptExtensionPolicySchema} from './local-attempt-extension-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
@@ -90,7 +90,7 @@ export const engineOrderAuthoritySchema = z.object({
   hostedResponsesWaitPolicy: z.literal(ENGINE_HOSTED_RESPONSES_WAIT_POLICY).optional(),
   hostedLocationsRepairPolicy: z.literal(ENGINE_HOSTED_LOCATIONS_REPAIR).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: one props/supporting-cast sheet attempt. */
-  hostedEntitiesRepairPolicy: z.literal(ENGINE_HOSTED_ENTITIES_REPAIR).optional(),
+  hostedSheetRepairPolicy: z.literal(ENGINE_HOSTED_SHEET_REPAIR).optional(),
   materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: the historical comparison wire and rule. */
   storyComparisonPolicy: z.literal(STORY_COMPARISON_IMPACT_V1).optional(),
@@ -161,10 +161,10 @@ export const engineOrderAuthoritySchema = z.object({
       HOSTED_LOCATIONS_REPAIR_STEPS.some(step => !value.budget.steps.some(slot =>
         slot.id === step.id && slot.maximumMicroUsd === step.maximumMicroUsd))))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['hostedLocationsRepairPolicy'], message: 'hosted_locations_repair_bundle_incomplete' });
-  if (value.hostedEntitiesRepairPolicy && (!current || value.budget.maximumCalls < value.budget.steps.length ||
+  if (value.hostedSheetRepairPolicy && (!current || value.budget.maximumCalls < value.budget.steps.length ||
       HOSTED_ENTITIES_REPAIR_STEPS.some(step => !value.budget.steps.some(slot =>
         slot.id === step.id && slot.maximumMicroUsd === step.maximumMicroUsd))))
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['hostedEntitiesRepairPolicy'], message: 'hosted_entities_repair_bundle_incomplete' });
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['hostedSheetRepairPolicy'], message: 'hosted_sheet_repair_bundle_incomplete' });
   if(value.responsesQueuePolicy!==undefined&&(value.purpose!=='test'||value.responseSchemaPolicy===undefined))ctx.addIssue({code:z.ZodIssueCode.custom,path:['responsesQueuePolicy'],message:'queue_policy_current_test_only'});
   if(value.storyboardConcurrencyPolicy!==undefined&&((value.purpose!=='test'&&!current)||value.responseSchemaPolicy===undefined))ctx.addIssue({code:z.ZodIssueCode.custom,path:['storyboardConcurrencyPolicy'],message:'concurrency_policy_current_test_only'});
   if(value.storyboardAttemptExtension && (value.purpose!=='test'||!value.imageModelPolicy||!value.responseSchemaPolicy||!value.storyboardBindingPolicy||!value.locationSheetPolicy)) {

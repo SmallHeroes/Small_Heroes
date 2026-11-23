@@ -10,7 +10,7 @@ import type { EnginePrivateStorage } from './private-storage';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted } from './qa-order-policy';
 import { parseEngineCheckpoint } from './durable-worker';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_HELD } from './hosted-locations-policy';
-import { ENGINE_HOSTED_ENTITIES_REPAIR, HOSTED_ENTITIES_HELD } from './hosted-entities-policy';
+import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_HELD } from './hosted-entities-policy';
 const headers = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
 export type EngineReaderPorts = { db: PrismaClient; storage: () => EnginePrivateStorage; enabled?: boolean;
   parent: (req: NextRequest) => Promise<{ id: string } | null>; operatorIds?: readonly string[];
@@ -82,7 +82,7 @@ export async function handleEngineBookStatus(req: NextRequest, orderId: string, 
             checkpoint.authority.hostedLocationsRepairPolicy === ENGINE_HOSTED_LOCATIONS_REPAIR)
           locationsSheetHold = checkpoint.locationsSheetHold;
         if (bound && order.lastError === HOSTED_ENTITIES_HELD &&
-            checkpoint.authority.hostedEntitiesRepairPolicy === ENGINE_HOSTED_ENTITIES_REPAIR)
+            checkpoint.authority.hostedSheetRepairPolicy === ENGINE_HOSTED_SHEET_REPAIR)
           entitiesSheetHold = checkpoint.entitiesSheetHold;
       } catch { /* The order remains visible if diagnostics cannot be loaded. */ }
     }

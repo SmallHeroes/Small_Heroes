@@ -20,8 +20,8 @@ export type HostedSheetRepairSpec = {
   held: string;
   steps: readonly { id: string; maximumMicroUsd: number }[];
   holdField: 'locationsSheetHold' | 'entitiesSheetHold';
-  /** Reasons that receive the one edit. Safety, an invalid review and a budget shortfall always hold. */
-  repairable: readonly HostedSheetHold['reason'][];
+  /** Reasons that receive the one edit under this order's authority. Safety, an invalid review and a budget shortfall always hold. */
+  repairable: (authority: EngineOrderAuthority) => readonly HostedSheetHold['reason'][];
 };
 
 export function holdHostedSheet(spec: HostedSheetRepairSpec, runtime: EngineRuntime, attempt: 0 | 1, reason: HostedSheetHold['reason'],
@@ -60,7 +60,7 @@ export async function repairHostedSheet(spec: HostedSheetRepairSpec, args: {
 
   const findings = first.assessment?.findings.filter(f => f.impact !== 'detail') ?? [];
   const reason = hostedSheetHoldReason(first.assessment, findings);
-  if (first.status !== 'held' || !first.review || !first.candidate || !spec.repairable.includes(reason))
+  if (first.status !== 'held' || !first.review || !first.candidate || !spec.repairable(authority).includes(reason))
     holdHostedSheet(spec, runtime, 0, reason, findings);
   // A paid edit is useful only with room for its review. Subsequent invocations replay the same
   // claim and result, so they must not count the already-spent edit reserve again.

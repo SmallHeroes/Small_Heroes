@@ -2,20 +2,20 @@ import 'server-only';
 import { canonicalJson } from '@/lib/personal-wizard/request-acceptance';
 import type { AuditionFinding, PageDeferral } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import type { EngineRuntime } from './durable-worker';
-import { ENGINE_HOSTED_ENTITIES_REPAIR, HOSTED_ENTITIES_EDIT, HOSTED_ENTITIES_HELD, HOSTED_ENTITIES_REPAIR_PARENT,
+import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_EDIT, HOSTED_ENTITIES_HELD, HOSTED_ENTITIES_REPAIR_PARENT,
   HOSTED_ENTITIES_REPAIR_STEPS, HOSTED_ENTITIES_REVIEW } from './hosted-entities-policy';
 import { holdHostedSheet, type HostedSheetHold, type HostedSheetRepairSpec } from './hosted-sheet-repair';
 
 /**
- * hosted-entities-repair/v1: a material or unresolved (uncertain) bound finding on the first props and supporting-cast sheet receives one
+ * hosted-sheet-repair/v2: a material or unresolved (uncertain) bound finding on the first props and supporting-cast sheet receives one
  * focused edit of that exact saved image, then one fresh review of the exact edited image. Safety, an invalid review and a missing
  * reserve hold without an edit.
  */
 export const HOSTED_ENTITIES_SPEC: HostedSheetRepairSpec = {
-  role: 'entities', version: ENGINE_HOSTED_ENTITIES_REPAIR,
-  enabled: authority => authority.hostedEntitiesRepairPolicy === ENGINE_HOSTED_ENTITIES_REPAIR,
+  role: 'entities', version: ENGINE_HOSTED_SHEET_REPAIR,
+  enabled: authority => authority.hostedSheetRepairPolicy === ENGINE_HOSTED_SHEET_REPAIR,
   edit: HOSTED_ENTITIES_EDIT, review: HOSTED_ENTITIES_REVIEW, parent: HOSTED_ENTITIES_REPAIR_PARENT, held: HOSTED_ENTITIES_HELD,
-  steps: HOSTED_ENTITIES_REPAIR_STEPS, holdField: 'entitiesSheetHold', repairable: ['material', 'uncertain'],
+  steps: HOSTED_ENTITIES_REPAIR_STEPS, holdField: 'entitiesSheetHold', repairable: () => ['material', 'uncertain'],
 };
 
 export function holdHostedEntities(runtime: EngineRuntime, attempt: 0 | 1, reason: HostedSheetHold['reason'],

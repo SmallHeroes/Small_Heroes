@@ -15,6 +15,7 @@ import { ENGINE_SITE_LAUNCH_OFFER } from '../offer-definition';
 import { assetBytesSha256 } from '../private-assets';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_HELD, HOSTED_LOCATIONS_REPAIR_PARENT,
   HOSTED_LOCATIONS_REVIEW, HOSTED_LOCATIONS_REPAIR_STEPS } from '../hosted-locations-policy';
+import { ENGINE_HOSTED_SHEET_REPAIR } from '../hosted-entities-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { hash } from './fixtures';
 
@@ -84,9 +85,10 @@ const newPolicy = engineSpendPolicySchema.parse({ ...oldPolicy, engineProfile: {
 } });
 
 async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
-  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; materialV2?: boolean } = {}) {
+  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; materialV2?: boolean; sheetV2?: boolean } = {}) {
   const policy = options.materialV2 ? { ...newPolicy, engineProfile: { ...newPolicy.engineProfile!,
-    materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 } } : options.legacy ? oldPolicy : newPolicy;
+    materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 } } : options.sheetV2 ? { ...newPolicy, engineProfile: { ...newPolicy.engineProfile!,
+    hostedSheetRepairPolicy: ENGINE_HOSTED_SHEET_REPAIR } } : options.legacy ? oldPolicy : newPolicy;
   const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
   const [entities, locations, correction, child, companion] = await Promise.all(['green', 'red', 'yellow', 'blue', 'purple'].map(background =>
     sharp({ create: { width: 1024, height: 1024, channels: 3, background } }).png().toBuffer()));
@@ -201,6 +203,22 @@ describe('hosted sheet correction in the actual native recipe', () => {
       expect(stages.pages).not.toHaveBeenCalled();
       expect(f.checkpoint.locationsSheetHold).toMatchObject({ attempt: 0, reason });
     });
+
+  it('with hosted-sheet-repair/v2 an unresolved (uncertain) bound finding gets the same one edit and fresh review', async () => {
+    const f = await fixture('uncertain', 'pass', { sheetV2: true });
+    await expect(f.run()).rejects.toBe(handoffBoundary);
+    expect(steps(f.fresh)).toEqual([...initial, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW]);
+    expect((f.fresh[4].wire as { body: { prompt: string } }).body.prompt).toContain('design:yard');
+    expect(lastLocations().attempts.map(a => a.status)).toEqual(['held', 'qa_supported']);
+    expect(f.records.get(HOSTED_LOCATIONS_REPAIR_PARENT)).toMatchObject({ requirements: ['design:yard'] });
+  });
+
+  it.each([['unbound', 'invalid_review'], ['safety', 'safety']] as const)('with v2, %s still holds without an edit', async (review, reason) => {
+    const f = await fixture(review, 'pass', { sheetV2: true });
+    await expect(f.run()).rejects.toThrow(HOSTED_LOCATIONS_HELD);
+    expect(steps(f.fresh)).toEqual(initial);
+    expect(f.checkpoint.locationsSheetHold).toMatchObject({ attempt: 0, reason });
+  });
 
   it.each([{ logicalCalls: 120, accountedMicroUsd: 2_000_000 }, { logicalCalls: 16, accountedMicroUsd: 10_600_001 }])(
     'requires enough capacity for both calls before editing (%o)', async meter => {
