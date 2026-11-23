@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GET } from '@/app/api/engine-site/v1/qa/readiness/route';
+import { SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
 import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineOrderSteps, enginePolicyDigest, engineProfileAuthority,
   ENGINE_QA_QUEUE_DISPATCH } from '../platform-policy';
@@ -248,6 +249,39 @@ describe('isolated Wizard QA read-only readiness', () => {
     runtime.bucket.mockResolvedValue({ data: { public: false } });
     expect(await (await GET()).json()).toMatchObject({ qaScope: true, payment: 'fake', maxOrders: 7, availableOrders: 1,
       spendPolicy: { storyboardRefusalRepairPolicy: STORYBOARD_REFUSAL_REPAIR_VERSION, storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1 } });
+  });
+
+  it('pins saved illustration recovery to protected Preview and adds no new budget slots', async () => {
+    setQaEnvironment();
+    const parsed = JSON.parse(process.env.ENGINE_SITE_SPEND_POLICY!);
+    const prior = { ...parsed, qaWorkerDispatch: ENGINE_QA_QUEUE_DISPATCH };
+    const next = { ...prior, engineProfile: { ...prior.engineProfile, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY } };
+    const scoped = { ...syntheticEngineActivationEnv(), ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake',
+      GENERATION_SECRET: 'SYNTHETIC_GENERATION_KEY', VERCEL_DEPLOYMENT_ID: 'dpl_synthetic',
+      ENGINE_SITE_QA_MAX_ORDERS: '9', ENGINE_SITE_SPEND_POLICY: JSON.stringify(next) };
+    const after = configuredEngineSpendPolicy(scoped);
+    const before = configuredEngineSpendPolicy({ ...scoped, ENGINE_SITE_SPEND_POLICY: JSON.stringify(prior) });
+    const slots = engineOrderSteps(after);
+    expect(slots).toEqual(engineOrderSteps(before));
+    expect(enginePolicyDigest(after)).not.toBe(enginePolicyDigest(before));
+    expect(engineProfileAuthority(before)).not.toHaveProperty('savedPageRecoveryPolicy');
+    const base = authority(), bound = engineOrderAuthoritySchema.parse({ ...base, ...engineProfileAuthority(after),
+      sourceRevision: after.sourceRevision, policySha256: enginePolicyDigest(after),
+      budget: { ...base.budget, maximumMicroUsd: 12_000_000, maximumCalls: 121, steps: slots } });
+    expect(bound.savedPageRecoveryPolicy).toBe(SAVED_PAGE_RECOVERY);
+    expect(() => assertEnginePolicyCurrent(bound, scoped)).not.toThrow();
+    expect(() => assertEnginePolicyCurrent({ ...bound, savedPageRecoveryPolicy: undefined }, scoped)).toThrow('engine_runtime_policy_changed');
+    expect(engineOrderAuthoritySchema.safeParse({ ...base, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY }).success).toBe(false);
+    expect(() => configuredEngineSpendPolicy({ ...scoped, VERCEL_ENV: 'production' })).toThrow('engine_qa_order_scope_required');
+    expect(() => configuredEngineSpendPolicy({ ...scoped, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...next, qaWorkerDispatch: undefined }) }))
+      .toThrow('engine_saved_page_recovery_scope_required');
+    for (const [key, value] of Object.entries(scoped)) vi.stubEnv(key, value);
+    runtime.query.mockResolvedValue([{ safe: true }]);
+    runtime.slots.mockResolvedValue(8);
+    runtime.parents.mockResolvedValue(1);
+    runtime.bucket.mockResolvedValue({ data: { public: false } });
+    expect(await (await GET()).json()).toMatchObject({ qaScope: true, availableOrders: 1,
+      spendPolicy: { savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, maximumUsd: 12, maximumCalls: 121 } });
   });
 
   it('binds the story repair slots to a future QA order inside the current cap', async () => {

@@ -3,12 +3,18 @@ import { randomUUID } from 'crypto';
 import { canonicalHash } from '@/lib/canonical-json';
 import { QUALITY_CATEGORIES } from '@/lib/local-preview-quality';
 import { assessAuditionReview } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import { SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
+import { ENGINE_CURRENT_CUSTOMER_V9 } from '../current-engine-policy';
+import { ENGINE_RESPONSES_OUTPUT_LIMIT, STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from '../story-comparison-retry-policy';
 import { narrationVoice, prepareNarrationWire, narrationCostMicroUsd } from '@/scripts/personal-book-narration';
 import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
 import { planPageChildResemblanceVisionRequest, evaluatePageChildResemblanceVision } from '@/lib/generation-pipeline/page-child-resemblance-vision';
 // Only producer reconstruction is replaced. The real admission function below loads actual private bytes,
 // claims/settlements, parses raw reviews, replays identity and admits all nine narration wires.
-vi.mock('@/lib/engine-site/native-recipe', () => ({ createEngineNativeRecipe: () => async (r: any) => {
+const producer = vi.hoisted(() => ({ observe: undefined as ((r: import('../durable-worker').EngineRuntime) => Promise<void>) | undefined }));
+vi.mock('@/lib/engine-site/native-recipe', () => ({ createEngineNativeRecipe: () => async (r: import('../durable-worker').EngineRuntime) => {
+  await producer.observe?.(r);
   await r.save('native_book', await r.load('native_book'));
 } }));
 import { admitEngineBookEvidence, replayEngineRecordedBook } from '../readmission';
@@ -21,23 +27,36 @@ import { persistEnginePrivateAsset, assetBytesSha256 } from '../private-assets';
 import { reserveEngineCall, settleEngineCall } from '../order-meter';
 import { prepareEngineNarration } from '../narration';
 const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
-afterEach(async () => { for (const s of stores.splice(0)) await s.pg.close(); });
-async function fixture(blocked: boolean | 'citation', whitespace: boolean) {
-  const s = await engineTestDb(); stores.push(s); await startEnginePersonalJob(s.db, 'synthetic_order', JSON.parse(syntheticEngineActivationEnv().ENGINE_SITE_SPEND_POLICY!));
+afterEach(async () => { producer.observe = undefined; for (const s of stores.splice(0)) await s.pg.close(); });
+async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutoff?: 'comparison' | 'page') {
+  const policy = JSON.parse(syntheticEngineActivationEnv().ENGINE_SITE_SPEND_POLICY!);
+  if (cutoff) policy.engineProfile = { version: ENGINE_CURRENT_CUSTOMER_V9, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
+    imageModelPolicy: { version: ENGINE_IMAGE26_POLICY, model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
+    storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1, storyComparisonOutputRetryPolicy: STORY_COMPARISON_OUTPUT_RETRY_POLICY };
+  const s = await engineTestDb(); stores.push(s); await startEnginePersonalJob(s.db, 'synthetic_order', policy);
   const cp = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
   const objects = new Map<string, Buffer>(), storage = { put: async (k: string,b: Buffer) => { objects.set(k,b); }, read: async (k: string) => objects.get(k)!, sign: async () => '' };
   const jsonRecords = new Map<string, any>(), resultRecords = new Map<string, EngineProviderResult>();
   const save = async (value: unknown) => { const id = (await persistEnginePrivateAsset(s.db, storage, { ownerId: cp.ownerId, draftId: cp.draftId,
     orderId: 'synthetic_order', kind: 'receipt', contentType: 'application/json' }, Buffer.from(JSON.stringify(value)))).assetId;
     jsonRecords.set(id,structuredClone(value));return id; };
-  const record = async (step: string, result: EngineProviderResult, wire: unknown = { step }) => {
+  const record = async (step: string, result: EngineProviderResult, wire: unknown = { step }, stopped?: typeof cutoff) => {
     resultRecords.set(step,structuredClone(result));
     const wireSha256 = canonicalHash(wire), call = { step, wireSha256, maximumMicroUsd: cp.authority.budget.steps.find(s => s.id === step)!.maximumMicroUsd };
     await reserveEngineCall(s.db, { authority: cp.authority, call });
-    const saved = { wireSha256, completed: true, result }, id = await save(saved);
-    await settleEngineCall(s.db, { authority: cp.authority, step, wireSha256, receiptSha256: canonicalHash(saved), completed: true, estimatedMicroUsd: result.estimatedMicroUsd, privateResultAssetId: id });
+    const saved = { wireSha256, completed: result.usable !== false, result }, id = await save(saved);
+    await settleEngineCall(s.db, { authority: cp.authority, step, wireSha256, receiptSha256: canonicalHash(saved), completed: saved.completed,
+      estimatedMicroUsd: result.estimatedMicroUsd, privateResultAssetId: id,
+      ...(stopped === 'page' ? { pageReviewOutputLimit: true as const } : stopped === 'comparison' ? { comparisonOutputLimit: true as const } : {}) });
     cp.calls[step] = { wireSha256, requestAssetId: await save({ authoritySha256: canonicalHash(cp.authority), call, wire }), resultAssetId: id, settled: true, polls: 0, deadlineAt: Date.now() + 60_000 };
   };
+  const truncated = { usable: false, output: null, responsesOutputLimit: true as const,
+    raw: { status: 'incomplete' }, estimatedMicroUsd: 101 };
+  if (cutoff === 'comparison') {
+    const step = 'story_comparison', wire = { step };
+    await record(step, truncated, wire, 'comparison');
+    await record(STORY_COMPARISON_RETRY_SLOT.id, { usable: true, output: { supported: true }, raw: {}, estimatedMicroUsd: 102 }, wire);
+  }
   const png = Buffer.from('synthetic exact image bytes'), imageSha = assetBytesSha256(png), b64 = png.toString('base64'), childUrl = `data:image/png;base64,${b64}`;
   const text = 'סיפור סינתטי בלבד.', texts = Array(9).fill(text), pages: any[] = [], bookPages: any[] = [];
   const voice = narrationVoice(s.prepared.snapshot.request.bookOptions.voiceId!, s.prepared.snapshot.options.voices.map(v => v.id));
@@ -58,8 +77,20 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean) {
       const attempt = { candidate: { imageName: `${step}.png`, imageSha }, review, assessment,
         ...(excluded ? {} : { identity: measured }) }; attempts.push(attempt);
       const usage = { input_tokens: 100, output_tokens: 100 };
-      await record(step, { usable: true, model: 'gpt-image-2', output: { b64, imageSha }, raw: { data: [{ b64_json: b64 }], usage }, estimatedMicroUsd: auditionUsageCost(usage, 'image') });
-      await record(`${step}_qa`, { usable: true, output: rawReview, raw: { model: 'gpt-6.1-sol', service_tier: 'default', status: 'completed', output_text: JSON.stringify(rawReview), usage }, estimatedMicroUsd: auditionUsageCost(usage, 'sol') }, { version: 'engine-site-responses/v1', body: { input: [{ content: [{ type: 'input_text', text: JSON.stringify({ candidateSha: imageSha, contextSha: canonicalHash(n), context: {requirementIds:[],checks:{uniqueLandmarks:[]}} }) }] }] } });
+      await record(step, { usable: true, model: cp.authority.imageModelPolicy?.model ?? 'gpt-image-2', output: { b64, imageSha }, raw: { data: [{ b64_json: b64 }], usage }, estimatedMicroUsd: auditionUsageCost(usage, 'image') });
+      const qaStep = `${step}_qa`;
+      const qaWire = { version: 'engine-site-responses/v1', body: { input: [{ content: [{ type: 'input_text',
+        text: JSON.stringify({ candidateSha: imageSha, contextSha: canonicalHash(n), context: { requirementIds: [], checks: { uniqueLandmarks: [] } } }),
+      }] }] } };
+      const repaired = cutoff === 'page' && n === 2;
+      if (repaired) {
+        await record(qaStep, truncated, qaWire, 'page');
+        Object.assign(attempt, { reviewReask: { firstError: 'audition_pixel_output_limit' } });
+        cp.outputs.native_page_2 = await save({ pageNumber: 2, attempts });
+      }
+      await record(repaired ? qaStep + '2' : qaStep,
+        { usable: true, output: rawReview, raw: { model: 'gpt-6.1-sol', service_tier: 'default', status: 'completed',
+          output_text: JSON.stringify(rawReview), usage }, estimatedMicroUsd: auditionUsageCost(usage, 'sol') }, qaWire);
       if (!excluded) {
         const wire = { version: 'engine-site-identity/v1', step: `${step}_identity`, authoritySha256: canonicalHash(cp.authority), body: planPageChildResemblanceVisionRequest(childUrl, childUrl, 'gpt-4o'), maxRetries: 0 };
         await record(`${step}_identity`, { usable: true, raw: identityRaw, output: measured, estimatedMicroUsd: auditionUsageCost(usage, 'identity') }, wire);
@@ -96,6 +127,27 @@ describe('Q5/Q11 actual raw-evidence admission (producer/compiler boundary isola
     s.resultRecords.get('page_0_0')!.model=model==='gpt-image-2.6-sunburst'?'gpt-image-2.6-flare':'gpt-image-2.6-sunburst';
     await expect(replayEngineRecordedBook(context,evidence)).rejects.toThrow('engine_readmission_image_changed');
   },120_000);
+  it.each(['comparison', 'page'] as const)('readmits a successful exact-wire successor while replaying the original %s cutoff as a failure', async cutoff => {
+    const s = await fixture(false, false, cutoff);
+    const original = cutoff === 'comparison' ? 'story_comparison' : 'page_2_0_qa';
+    const repaired = cutoff === 'comparison' ? STORY_COMPARISON_RETRY_SLOT.id : 'page_2_0_qa2';
+    const execute = vi.fn(() => { throw Error('provider_forbidden'); });
+    const admitSaved = vi.fn();
+    const plan = (step: string) => {
+      const { wire, call } = s.jsonRecords.get(s.cp.calls[step].requestAssetId);
+      return { wire, call, execute, admitSaved, requiredMs: 20_000 };
+    };
+    producer.observe = async runtime => {
+      if (cutoff === 'page') expect(await runtime.load('native_page_2')).toBeNull();
+      await expect(runtime.call(plan(original))).rejects.toMatchObject({ code: 'engine_worker_saved_result_unusable',
+        cause: { code: ENGINE_RESPONSES_OUTPUT_LIMIT } });
+      await runtime.call(plan(repaired));
+    };
+    await expect(admitEngineBookEvidence(s.db, s.storage, s.context)).resolves.toHaveLength(9);
+    expect(admitSaved).toHaveBeenCalledTimes(1);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it('R2 P3 derives the identity exception from verified raw review rather than a saved safety flag',async()=>{
     const s=await fixture(false,false),asset=await import('../private-assets').then(m=>m.loadEnginePrivateAsset(s.db,s.cp.outputs.native_book));
     const native=JSON.parse((await s.storage.read(asset.key)).toString('utf8'));native.pages[0].attempts[0].assessment.safetyBlocked=true;

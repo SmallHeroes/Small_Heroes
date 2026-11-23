@@ -1,4 +1,5 @@
 import 'server-only';
+import { SAVED_PAGE_HOLD_OUTPUT, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { readFileSync } from 'fs';
 import { createHash } from 'crypto';
 import sharp from 'sharp';
@@ -34,7 +35,8 @@ import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
 import { READER_PORTRAIT_FRAMING_VERSION } from '@/lib/storybook-scene-framing';
 import { canonicalHash } from '@/lib/canonical-json';
 import { ENGINE_SITE_LAUNCH_OFFER } from './offer-definition';
-import { ENGINE_STORYBOARD_HELD, engineSiteFail } from './contract';
+import { ENGINE_SAVED_PAGE_HELD, ENGINE_STORYBOARD_HELD, engineSiteFail } from './contract';
+import { createNativeReviewCaller } from './native-page-review';
 import { loadEnginePrivateAsset, readEnginePrivateBytes, assetBytesSha256, type EnginePrivateAsset } from './private-assets';
 import { prepareEngineImage, prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime, EngineProviderResult, EngineRecipe } from './durable-worker';
@@ -192,14 +194,16 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         } });
       return result.output as Awaited<ReturnType<typeof evaluatePageChildResemblanceVision>>;
     };
+    const callNativeReview = createNativeReviewCaller(runtime, ports);
     const judged = async (step: string, candidate: AuditionImage, context: unknown, contextSha: string, refs: AuditionImage[],
-      previous: AuditionImage | null, kind: 'sheet' | 'page') => {
+      previous: AuditionImage | null, kind: 'sheet' | 'page', focus?: readonly string[]) => {
       const body = await auditionJudgePayload({ candidate, candidateBytes: bytesOf(candidate), context, contextSha,
         refs: refs.map(bytesOf), predecessor: previous ? bytesOf(previous) : null, kind,
         ...(pictureBook ? { pictureBookReview: pictureBook } : {}),
+        ...(kind === 'page' && authority.savedPageRecoveryPolicy ? { savedPageRecovery: authority.savedPageRecoveryPolicy, focus } : {}),
         ...(kind === 'page' && recovery?.useReviewCapacity(step) ? { reviewCapacity: AUDITION_REVIEW_CAPACITY_VERSION } : {}),
         ...(kind === 'page' && (boundPageRetry || recovery?.useReviewCapacity(step)) ? { concisePageEvidence: true as const } : {}) });
-      return (await runtime.call(prepareEngineResponse(authority, step, body, x => x, ports))).output;
+      return callNativeReview(step, body, kind);
     };
     if(args.locationsRepairPreparation&&args.locationsV2RepairPreparation)engineSiteFail('local_locations_v2_preparation_changed');
     let prepared: any = await runtime.load('prepared_source');
@@ -466,6 +470,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(usesTypedCustomerCorrections(authority) ? { typedCorrections: TYPED_PAGE_CORRECTION_VERSION } : {}),
         ...(pictureBook ? { pictureBookReview: pictureBook } : {}),
         ...(boundPageRetry ? { pageRetryPolicy: BOUND_PAGE_RETRY_POLICY } : {}),
+        ...(authority.savedPageRecoveryPolicy ? { savedPageRecovery: authority.savedPageRecoveryPolicy } : {}),
         ...(spentReviewReasks===undefined?{}:{spentReviewReasks}),
         ...(replayAttempts?{replayAttempts}:{}),
         ...(recovery?{exhaustedFrameEdit:recovery.edit,usedCurrentCorrection:recovery.usedCurrentCorrection}:{}),
@@ -480,6 +485,8 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
           const sparse=pictureBook===PICTURE_BOOK_SPARSE_LANDMARK_REVIEW ? staged+'\n'+PICTURE_BOOK_SPATIAL_STAGING : staged;
           return render(step,recovery?.localReaderCompletion&&recovery.prospective(step)?sparse+'\n'+PICTURE_BOOK_READABLE_INSTANT:sparse,refs,mode,roles);
         }, judge: judged, identity, save: (name, value) => {
+          if (name === SAVED_PAGE_HOLD_OUTPUT && authority.savedPageRecoveryPolicy)
+            return runtime.save(name, savedPageHoldSchema.parse(value)).then(() => engineSiteFail(ENGINE_SAVED_PAGE_HELD));
           saved[name] = value;
           if (boundPageRetry && /^page_retry_[0-8]$/.test(name)) return runtime.save(name, value);
           if (/^page_[0-8]$/.test(name)) {

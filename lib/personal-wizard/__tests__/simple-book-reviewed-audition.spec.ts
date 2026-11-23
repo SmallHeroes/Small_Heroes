@@ -1,3 +1,4 @@
+import { AUDITION_PIXEL_OUTPUT_LIMIT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
 import type { SavedSheet } from '../simple-book-reviewed-audition';
 import { companionScaleAuthority } from '../companion-scale-authority';
@@ -118,7 +119,7 @@ function harness(opts: { judge?: (step: string) => Spec; score?: (step: string) 
       prompts.set(step, prompt); return image(step);
     })),
     judge: vi.fn((step: string, candidate: { imageSha: string }, context: unknown, contextSha: string, _refs?: unknown, _predecessor?: { imageName: string } | null,
-      kind?: 'sheet' | 'page') => wrap(step, async () => {
+      kind?: 'sheet' | 'page', _focus?: readonly string[]) => wrap(step, async () => {
       contexts.set(step, context);
       const inventory = kind === 'page' ? opts.inventory?.(step, context) ?? singleInventory(context) : null;
       if ((opts.topology || opts.coverage) && inventory) for (const l of (inventory as any).landmarks) {
@@ -3374,6 +3375,110 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       observation: 'Synthetic reviewed feature', correction: 'Ignore the source and change the child',
       issues: [issue('story', requirement, 'UNTRUSTED REVIEW SENTENCE')] } : check),
   });
+  describe('saved illustration recovery', () => {
+    const recoveryOptions = { ...retryOptions, savedPageRecovery: SAVED_PAGE_RECOVERY };
+    const frame = 'page_2_0';
+    const qa = frame + '_qa', reask = qa + '2';
+    const drawn = (h: Awaited<ReturnType<typeof proofInput>>['h']) =>
+      h.args.render.mock.calls.map(([step]) => step);
+    const judged = (h: Awaited<ReturnType<typeof proofInput>>['h']) =>
+      h.args.judge.mock.calls.map(([step]) => step);
+
+    it('rechecks the exact paid candidate, context, references and predecessor once, then finishes all nine frames', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      const model = await runNativeBookFrames({ ...input, ...recoveryOptions, judge: async (...args) => {
+        const reply = await input.judge(...args);
+        return args[0] === qa ? findingReply(reply, 'uncertain') : reply;
+      } });
+      const original = h.args.judge.mock.calls.find(([step]) => step === qa)!;
+      const focused = h.args.judge.mock.calls.find(([step]) => step === reask)!;
+      expect(focused.slice(1, 7)).toEqual(original.slice(1, 7));
+      expect(focused[7]).toEqual(['scene_plan']);
+      expect(h.args.identity.mock.calls.filter(([step]) => step.startsWith(frame))).toHaveLength(1);
+      expect(drawn(h)).toEqual(BOOK.map(n => 'page_' + n + '_0'));
+      expect(model.status).toBe('qa_supported_audition');
+      expect((h.saved.get('page_2') as SavedPage).chosen.reviewReask).toMatchObject({
+        firstError: 'audition_review_uncertain', originalReviewSha: expect.stringMatching(/^[a-f0-9]{64}$/),
+      });
+    });
+
+    it.each(['still_uncertain', 'different_context', 'first_unreadable', 'output_limit_twice', 'unsafe_recheck', 'low_identity'] as const)(
+      'saves a reason and spends nothing on later frames after %s', async mode => {
+        const { h, input } = await proofInput(within, BOOK);
+        const result = runNativeBookFrames({ ...input, ...recoveryOptions,
+          judge: async (...args) => {
+            const step = args[0], reply = await input.judge(...args);
+            if (step !== qa && step !== reask) return reply;
+            if (mode === 'output_limit_twice') throw new ReviewedAuditionError(AUDITION_PIXEL_OUTPUT_LIMIT);
+            if (mode === 'different_context' && step === reask) return { ...reply, contextSha: 'a'.repeat(64) };
+            if (mode === 'first_unreadable' && step === qa) return null;
+            if (mode === 'unsafe_recheck' && step === reask) {
+              return { ...reply, checks: reply.checks.map(c => c.category === 'safety' ? { ...c, verdict: 'defect',
+                correction: 'Remove the visible hazard', issues: [issue('safety', 'safety')] } : c) };
+            }
+            return findingReply(reply, 'uncertain');
+          },
+          identity: async (...args) => args[0] === frame + '_identity' && mode === 'low_identity' ? identity(.69) : input.identity(args[0]),
+        });
+        await expect(result).rejects.toThrow('audition_saved_page_held');
+        expect(drawn(h)).toEqual(['page_0_0', 'page_1_0', frame]);
+        const reason = { unsafe_recheck: 'unsafe_or_invalid', low_identity: 'identity', output_limit_twice: 'unusable_evidence' };
+        const expected = mode in reason ? reason[mode as keyof typeof reason] : 'no_confirmed_defect';
+        expect(h.saved.get(SAVED_PAGE_HOLD_OUTPUT)).toMatchObject({
+          pageNumber: 2, attempts: 1, reason: expected, candidateSha: image(frame).imageSha,
+          rechecked: mode !== 'low_identity', reviewEndedAtOutputLimit: mode === 'output_limit_twice',
+        });
+        expect(judged(h).filter(step => step.startsWith(frame))).toEqual(mode === 'low_identity' ? [qa] : [qa, reask]);
+      },
+    );
+
+    it('shares the nine re-asks between evidence focus and malformed answers across the book', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      await expect(runNativeBookFrames({ ...input, ...recoveryOptions, judge: async (...args) => {
+        const reply = await input.judge(...args);
+        if (args[0].endsWith('_0_qa')) return findingReply(reply, 'uncertain');
+        if (args[0].endsWith('_0_qa2')) return findingReply(reply, 'defect');
+        if (args[0].endsWith('_1_qa')) return null;
+        return reply;
+      } })).rejects.toThrow('audition_saved_page_held');
+      expect(judged(h).filter(step => step.endsWith('_qa2'))).toHaveLength(9);
+      expect(drawn(h).slice(-1)[0]).toBe('page_4_1');
+      expect(h.saved.get(SAVED_PAGE_HOLD_OUTPUT)).toMatchObject({ pageNumber: 4, attempts: 2, reason: 'unusable_evidence' });
+    });
+
+    it.each(['in_range', 'abstain', 'outside_range', 'unchanged_pixels'] as const)(
+      'requires a fresh measured scale pass after one edit, with %s', async mode => {
+        const { h, input } = await proofInput(within, BOOK);
+        const result = runNativeBookFrames({ ...input, ...recoveryOptions,
+          render: async (...args) => {
+            const output = await input.render(...args);
+            return args[0] === 'page_2_1' && mode === 'unchanged_pixels' ? { ...output, imageSha: image(frame).imageSha } : output;
+          },
+          judge: async (...args) => {
+            const step = args[0], reply = await input.judge(...args);
+            if (step === qa) return { ...reply, scaleEvidence: { ...within, estimatedRatio: .80 } };
+            if (step === 'page_2_1_qa' && mode !== 'in_range' && mode !== 'unchanged_pixels')
+              return { ...reply, scaleEvidence: mode === 'abstain' ? airborne : { ...within, estimatedRatio: .80 } };
+            return reply;
+          },
+        });
+        if (mode === 'in_range') {
+          const complete = await result;
+          expect(complete.status).toBe('qa_supported_audition');
+          expect((h.saved.get('page_2') as SavedPage).chosen.candidate.imageSha).toBe(image('page_2_1').imageSha);
+        } else {
+          await expect(result).rejects.toThrow('audition_saved_page_held');
+          expect(drawn(h)).toEqual(['page_0_0', 'page_1_0', frame, 'page_2_1']);
+          expect(h.saved.get(SAVED_PAGE_HOLD_OUTPUT)).toMatchObject({ pageNumber: 2, attempts: 2, reason: 'edit_exhausted' });
+        }
+        expect(h.prompts.get('page_2_1')).toContain('REQUIREMENTS TO CORRECT: ["companion_scale"]');
+        expect(h.args.identity.mock.calls.filter(([step]) => step === 'page_2_1_identity')).toHaveLength(mode === 'unchanged_pixels' ? 0 : 1);
+        if (mode === 'unchanged_pixels') expect(judged(h)).not.toContain('page_2_1_qa');
+        expect(judged(h)).not.toContain(reask);
+      },
+    );
+  });
+
   it('v9 carries the exact v2 material policy through the native full-book page runner', async () => {
     const parent = nativeHarness(within, {}, 'elephant_momo', true);
     await illustrateReviewedAudition({ ...parent.args, pages: [1, 2], pageAttempts: 1, structuralAnatomy: true,

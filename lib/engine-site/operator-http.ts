@@ -11,6 +11,7 @@ import { operatorDecisionDigest, policyDigest } from './delivery-gate';
 import { identifierSchema, digestSchema, ENGINE_STORYBOARD_HELD } from './contract';
 import { readQaStoryboardReviews } from './qa-storyboard-reviews';
 import { readQaStoryReadings } from './qa-story-readings';
+import { readQaSavedPageHold } from './qa-saved-page';
 import { readEngineInfrastructureReview,decideEngineInfrastructure,infrastructureActionSchema } from './infrastructure-review';
 import {listEngineOperatorNotices} from './operator-notices';
 import {assertEnginePrivateDatabase} from './private-assets';
@@ -58,7 +59,10 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
       const storyReadings = infrastructure.qualityHoldDomain === 'story'
         ? await readQaStoryReadings(ports.db, ports.storage, orderId, actorId, req.nextUrl.origin).catch(() => undefined)
         : undefined;
-      return NextResponse.json({ ...infrastructure, paymentCases, storyboardReviews, storyReadings }, { headers });
+      const pageHold = infrastructure.qualityHoldDomain === 'illustration'
+        ? await readQaSavedPageHold(ports.db, ports.storage, orderId, actorId, req.nextUrl.origin).catch(() => undefined)
+        : undefined;
+      return NextResponse.json({ ...infrastructure, paymentCases, storyboardReviews, storyReadings, pageHold }, { headers });
     }
     let context:Awaited<ReturnType<typeof loadEngineReaderBook>>;
     try{context=await loadEngineReaderBook(ports.db,ports.storage(),orderId);}catch(error){if(paymentCases.length)return NextResponse.json({kind:'payment_proof',orderId,cases:paymentCases},{headers});throw error;}

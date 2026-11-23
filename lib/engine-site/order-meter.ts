@@ -3,6 +3,7 @@ import 'server-only';
 import { randomUUID } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
+import { pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { NATIVE_BOOK_REVIEW_REASKS } from '@/lib/personal-wizard/native-page-proof';
 import {
   hashOperationPayload, runAtomicOperation, type AtomicOperationDeps,
@@ -37,6 +38,7 @@ const resultSchema = z.object({
   completed: z.boolean(), estimatedMicroUsd: microUsdSchema.nullable(), receiptSha256: digestSchema,
   privateResultAssetId: z.string().uuid().optional(),
   comparisonOutputLimit: z.literal(true).optional(),
+  pageReviewOutputLimit: z.literal(true).optional(),
 }).strict();
 export type EngineCallResult = z.infer<typeof resultSchema>;
 const unwrap = <T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> => z.object({ value: schema }).strict().parse(input).value;
@@ -113,7 +115,7 @@ const add = (left: number, right: number) => {
   return sum;
 };
 
-async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey?: string, nextComparisonRetry?: EngineCall) {
+async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey?: string, nextCall?: EngineCall) {
   await requireAuthority(tx, authority);
   const rows = await tx.atomicOperationReceipt.findMany({
     where: { orderId: authority.orderId, kind: { in: [KINDS.claim, KINDS.result] } },
@@ -142,6 +144,7 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   if ([...results.values()].some(result => claims.get(result.step)?.wireSha256 !== result.wireSha256)) {
     engineSiteFail('engine_result_without_claim');
   }
+  const nextComparisonRetry = nextCall?.step === STORY_COMPARISON_RETRY_SLOT.id ? nextCall : undefined;
   const retry = claims.get(STORY_COMPARISON_RETRY_SLOT.id) ?? nextComparisonRetry;
   const retryResult = results.get(STORY_COMPARISON_RETRY_SLOT.id);
   let comparisonRecovered = false;
@@ -166,9 +169,19 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
     }
     if (!result.completed) failedCalls++;
   }
-  // A known failed receipt stays in the meter. Its exact retry is the only permitted next claim until it has a usable successor.
-  const coveredComparisonFailures = comparisonRecovered || nextComparisonRetry ? 1 : 0;
-  const blocked = pendingCalls > 0 || unknownCalls > 0 || failedCalls > coveredComparisonFailures || overReservedCalls > 0 ||
+  // Keep all failures in accounting. A confirmed output cutoff can authorize only its one exact-wire successor.
+  let coveredFailures = comparisonRecovered || nextComparisonRetry ? 1 : 0;
+  if (authority.savedPageRecoveryPolicy) for (const result of results.values()) {
+    if (!result.pageReviewOutputLimit) continue;
+    const slot = pageReviewRetrySlot(result.step);
+    if (!slot || result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId)
+      engineSiteFail('engine_page_review_retry_evidence_invalid');
+    const next = nextCall?.step === slot ? nextCall : undefined;
+    const successor = claims.get(slot) ?? next, outcome = results.get(slot);
+    if (successor?.wireSha256 === result.wireSha256 &&
+        (next || (outcome?.completed && outcome.estimatedMicroUsd !== null && outcome.privateResultAssetId))) coveredFailures++;
+  }
+  const blocked = pendingCalls > 0 || unknownCalls > 0 || failedCalls > coveredFailures || overReservedCalls > 0 ||
     accountedMicroUsd > authority.budget.maximumMicroUsd || claims.size > authority.budget.maximumCalls;
   return { accountedMicroUsd, knownEstimateMicroUsd, pendingCalls, unknownCalls, failedCalls, overReservedCalls,
     nativeReviewReasks: [...claims.keys()].filter(step => /^page_[0-8]_[0-2]_qa2$/.test(step)).length,
@@ -201,7 +214,7 @@ export async function reserveEngineCall(db: PrismaClient, input: {
     payloadHash: hashOperationPayload({ authoritySha256: digest, ...call }),
     beforeReceipt: async tx => { await assertDispatchable(tx, await lockOrder(tx, authority.orderId)); await requireAuthority(tx, authority); },
     run: async tx => {
-      const state = await snapshot(tx, authority, key, call.step === STORY_COMPARISON_RETRY_SLOT.id ? call : undefined);
+      const state = await snapshot(tx, authority, key, call);
       if (state.blocked) engineSiteFail('engine_previous_call_unresolved_or_failed');
       if (/^page_[0-8]_[0-2]_qa2$/.test(call.step) && state.nativeReviewReasks >= NATIVE_BOOK_REVIEW_REASKS)
         engineSiteFail('engine_native_review_reask_limit');
@@ -224,16 +237,21 @@ export async function settleEngineCall(db: PrismaClient, input: {
   step: string; wireSha256: string; receiptSha256: string; completed: boolean; estimatedMicroUsd: number | null;
   privateResultAssetId?: string;
   comparisonOutputLimit?: true;
+  pageReviewOutputLimit?: true;
 }, deps?: AtomicOperationDeps) {
   const authority = engineOrderAuthoritySchema.parse(input.authority);
   const result = resultSchema.parse({ step: input.step, wireSha256: input.wireSha256,
     authoritySha256: authorityDigest(authority), receiptSha256: input.receiptSha256,
     completed: input.completed, estimatedMicroUsd: input.estimatedMicroUsd,
     ...(input.comparisonOutputLimit ? { comparisonOutputLimit: input.comparisonOutputLimit } : {}),
+    ...(input.pageReviewOutputLimit ? { pageReviewOutputLimit: input.pageReviewOutputLimit } : {}),
     ...(input.privateResultAssetId ? { privateResultAssetId: input.privateResultAssetId } : {}) });
   if (result.comparisonOutputLimit && (!authority.storyComparisonOutputRetryPolicy || !isStoryComparisonStep(result.step) ||
       result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId))
     engineSiteFail('engine_story_comparison_retry_evidence_invalid');
+  if (result.pageReviewOutputLimit && (!authority.savedPageRecoveryPolicy || !pageReviewRetrySlot(result.step) ||
+      result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId))
+    engineSiteFail('engine_page_review_retry_evidence_invalid');
   return runAtomicOperation(db, {
     operationKey: callKey(authority.orderId, result.step, 'result'), orderId: authority.orderId, kind: KINDS.result,
     payloadHash: hashOperationPayload(result),

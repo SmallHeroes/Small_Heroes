@@ -1,4 +1,5 @@
 import 'server-only';
+import { SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
@@ -6,7 +7,7 @@ import { ENGINE_SITE_LAUNCH_OFFER } from './offer-definition';
 import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
 import { ENGINE_STORYBOARD_BINDING } from './storyboard-binding-policy';
 import { locationSheetPolicySchema, LOCATION_SHEET_PROJECTION_V2 } from '@/lib/personal-wizard/location-sheet-projection';
-import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, ENGINE_HOSTED_RESPONSES_WAIT_POLICY, usesCorrectedLocationSpatialDirection } from './current-engine-policy';
+import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, ENGINE_HOSTED_RESPONSES_WAIT_POLICY, usesBoundPageRetry, usesCorrectedLocationSpatialDirection } from './current-engine-policy';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_REPAIR_STEPS } from './hosted-locations-policy';
 import { engineImageModelPolicySchema } from './image-model-policy';
 import {localAttemptExtensionPolicySchema} from './local-attempt-extension-policy';
@@ -27,6 +28,7 @@ export const ENGINE_STORY_READING_INVALID = 'engine_story_reading_invalid' as co
 /** A deterministic refusal while preparing or admitting the scoped content repair. */
 export const ENGINE_STORY_CONTENT_REPAIR_REFUSED = 'engine_story_content_repair_refused' as const;
 export const ENGINE_STORY_COMPARISON_RETRY_HELD = 'engine_story_comparison_retry_held' as const;
+export const ENGINE_SAVED_PAGE_HELD = 'engine_illustration_page_held' as const;
 /**
  * The shared storyboard driver or compiler refused the order's saved planner answer or the engine's planned review input before any
  * review call (failure-policy recognizes it; the stop diagnosis keeps the exact refusal). Replaying the receipts reaches it again.
@@ -44,11 +46,12 @@ export const ENGINE_STORYBOARD_PACKET_LIMIT = 'engine_storyboard_packet_limit' a
  * Quality decisions made from saved provider results. They go to the operator on their first occurrence, never through the
  * infrastructure retry counter, and an operator resume cannot replay them. The value is the operator case domain.
  */
-const ENGINE_QUALITY_HOLDS: Readonly<Record<string, 'storyboard' | 'story'>> = Object.freeze({
+const ENGINE_QUALITY_HOLDS: Readonly<Record<string, 'storyboard' | 'story' | 'illustration'>> = Object.freeze({
   [ENGINE_STORYBOARD_HELD]: 'storyboard', [ENGINE_STORY_READING_HELD]: 'story', [ENGINE_STORY_READING_INVALID]: 'story',
   [ENGINE_STORYBOARD_PREPARATION_REFUSED]: 'storyboard', [ENGINE_STORY_PREPARATION_REFUSED]: 'story',
   [ENGINE_STORY_CONTENT_REPAIR_REFUSED]: 'story', [ENGINE_STORY_COMPARISON_RETRY_HELD]: 'story',
   [ENGINE_STORYBOARD_PACKET_LIMIT]: 'storyboard',
+  [ENGINE_SAVED_PAGE_HELD]: 'illustration',
 });
 export function engineQualityHoldDomain(code: string | null | undefined) {
   return code && Object.prototype.hasOwnProperty.call(ENGINE_QUALITY_HOLDS, code) ? ENGINE_QUALITY_HOLDS[code] : undefined;
@@ -91,6 +94,7 @@ export const engineOrderAuthoritySchema = z.object({
   /** Prospective QA orders reserve one editor and fresh evidence under the same order meter. */
   storyContentRepairPolicy: z.literal(STORY_CONTENT_REPAIR_POLICY).optional(),
   storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
+  savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: the historical flat planner requirement wire. */
   storyboardRequirementShapePolicy: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: a refused planner answer stops for the operator. */
@@ -138,6 +142,8 @@ export const engineOrderAuthoritySchema = z.object({
       comparisonRetrySlot?.maximumMicroUsd !== STORY_COMPARISON_RETRY_SLOT.maximumMicroUsd
     : comparisonRetrySlot !== undefined)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyComparisonOutputRetryPolicy'], message: 'story_comparison_retry_bundle_incomplete' });
+  if (value.savedPageRecoveryPolicy && !usesBoundPageRetry(value))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['savedPageRecoveryPolicy'], message: 'saved_page_recovery_requires_bound_pages' });
   if (value.storyboardRequirementShapePolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRequirementShapePolicy'], message: 'requirement_shape_current_engine_only' });
   if (value.storyboardRefusalRepairPolicy !== undefined && !current)

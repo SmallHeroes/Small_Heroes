@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import type { QaStoryboardIssue, QaStoryboardReview } from '@/lib/engine-site/qa-storyboard-reviews';
 import type { QaStoryReading } from '@/lib/engine-site/qa-story-readings';
+import type { SavedPageHold } from '@/lib/personal-wizard/saved-page-recovery-policy';
 const storyReviewTitle = 'ביקורת הטקסט עצרה את הספר';
 const qualityHoldCopy: Partial<Record<string, { title: string; reason: string; reviewsExpected?: true }>> = {
   engine_story_preparation_refused: {
@@ -62,11 +63,20 @@ function StopDiagnosisDetails({diagnosis}:{diagnosis?:StopDiagnosis|null}){
     {diagnosis.at&&<p dir="ltr"><small><bdi>{diagnosis.at}</bdi></small></p>}</details>;
 }
 type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];holdSha256:string;canResume:boolean;resumeBlockedReason?:string|null;holdReason:string;code:string|null;caseId:string|null;
-  qualityHoldDomain:'story'|'storyboard'|null;
+  qualityHoldDomain:'story'|'storyboard'|'illustration'|null;
+  pageHold?: SavedPageHold;
   diagnosis?:StopDiagnosis|null;
   storyboardReviews?: QaStoryboardReview[]; storyReadings?: QaStoryReading[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
 type Review=BookReview|InfrastructureReview|PaymentProofReview;
+const pageHoldReasons: Record<SavedPageHold['reason'], string> = {
+  unusable_evidence: 'ביקורת האיור לא סיפקה ראיות שאפשר להשתמש בהן.',
+  unsafe_or_invalid: 'בדיקת הבטיחות או התאמת הראיות לדרישות לא עברה.',
+  identity: 'זהות הדמות לא אומתה ברמת הביטחון הנדרשת.',
+  protected_finding: 'נשאר ממצא מהותי שטיפול האיור האוטומטי אינו מוסמך לתקן.',
+  no_confirmed_defect: 'נשאר ממצא שלא ניתן להכריע מהאיור השמור.',
+  edit_exhausted: 'האיור לאחר התיקון לא עבר את הביקורת החוזרת.',
+};
 export function PersonalBookReview({ orderId }: { orderId: string }) {
   const [data, setData] = useState<Review | null>(null), [reason, setReason] = useState(''), [message, setMessage] = useState(''), [busy, setBusy] = useState(false);
   async function dismiss(item:PaymentCase){if(!reason.trim()||busy)return;setBusy(true);setMessage('');try{
@@ -160,7 +170,16 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     <h2>פעולות מתועדות</h2><ol>{data.actions.map((r,n)=><li key={n}>{r.result.value.action} · {r.result.value.decidedAt} · {r.result.value.reason}</li>)}</ol>
   </main>;
   if(data?.kind==='infrastructure')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
-    <h1>הזמנה שממתינה לטיפול בתקלת תשתית</h1>{notices}<p role="status">{message}</p>
+    <h1>{data.qualityHoldDomain === 'illustration' ? 'ביקורת האיור עצרה את הספר' : 'הזמנה שממתינה לטיפול בתקלת תשתית'}</h1>
+    {notices}<p role="status">{message}</p>
+    {data.pageHold && <section aria-label="פרטי האיור">
+      <h2>{data.pageHold.pageNumber === 0 ? 'כריכה' : 'עמוד ' + data.pageHold.pageNumber}</h2>
+      <p>{pageHoldReasons[data.pageHold.reason]}</p>
+      {data.pageHold.reviewEndedAtOutputLimit && <p>ביקורת האיור הגיעה למגבלת אורך התשובה.</p>}
+      <p>מספר ניסיונות איור {data.pageHold.attempts}{data.pageHold.rechecked && ' · נערכה ביקורת חוזרת'}</p>
+      {data.pageHold.requirements.length > 0 && <ul>{data.pageHold.requirements.map(requirement =>
+        <li key={requirement}><bdi>{requirement}</bdi></li>)}</ul>}
+    </section>}
     <p>הספר נשמר ללא מסירה. סיבת העצירה: <bdi>{data.code}</bdi></p>
     <p>{data.canResume?'אפשר להמשיך לאחר שהתשתית חזרה לפעול.':data.resumeBlockedReason==='engine_operator_absolute_deadline'?
       'עבר גבול 24 השעות מתחילת העבודה. אי אפשר לחדש את ההרצה; ניתן לבחור עצירה במסלול המתועד.':
@@ -168,7 +187,8 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       'המשך חסום: יש קריאה שלא הוסדרה, סמכות שאינה תואמת או פעולה שאינה בטוחה לחידוש.'}</p>
     <StopDiagnosisDetails diagnosis={data.diagnosis}/>
     <label>סיבת הפעולה <textarea value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} rows={3}/></label>
-    <p><button disabled={busy||!reason.trim()||!data.canResume} onClick={()=>void act('resume')}>המשך במסלול הרגיל</button>{' '}
+    <p>{data.qualityHoldDomain !== 'illustration' &&
+      <button disabled={busy||!reason.trim()||!data.canResume} onClick={()=>void act('resume')}>המשך במסלול הרגיל</button>}{' '}
       <button disabled={busy||!reason.trim()} onClick={()=>void act('fail')}>עצירה והעברה להחזר</button></p>
     <h2>פעולות מתועדות</h2><ol>{data.actions.map((r,n)=><li key={n}>{r.result.value.action} · {r.result.value.actorId} · {r.result.value.decidedAt} · {r.result.value.reason}</li>)}</ol>
   </main>;

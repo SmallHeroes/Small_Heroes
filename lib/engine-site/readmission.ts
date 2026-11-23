@@ -9,7 +9,7 @@ import { engineSiteFail } from './contract';
 import { enginePictureBookReview } from './current-engine-policy';
 import { HOSTED_LOCATIONS_REPAIR_PARENT } from './hosted-locations-policy';
 import { createEngineNativeRecipe } from './native-recipe';
-import type { EngineRuntime, EngineProviderResult } from './durable-worker';
+import { engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import { readEngineCallResult } from './order-meter';
 import type { EnginePrivateStorage } from './private-storage';
@@ -38,11 +38,17 @@ export async function admitEngineBookEvidence(db: PrismaClient, storage: EngineP
   };
   const result = async (step: string): Promise<EngineProviderResult> => {
     const r = await readEngineCallResult(db, checkpoint.authority, step), c = checkpoint.calls[step];
-    if (!r?.completed || r.estimatedMicroUsd === null || !r.privateResultAssetId || !c?.settled || c.wireSha256 !== r.wireSha256)
+    if (!r || (!r.completed && !r.comparisonOutputLimit && !r.pageReviewOutputLimit) || r.estimatedMicroUsd === null ||
+        !r.privateResultAssetId || !c?.settled || c.wireSha256 !== r.wireSha256 || c.resultAssetId !== r.privateResultAssetId)
       engineSiteFail('engine_readmission_call_missing');
     const saved = await readJson(r.privateResultAssetId);
-    if (canonicalHash(saved) !== r.receiptSha256 || saved.wireSha256 !== r.wireSha256 || !saved.completed ||
+    if (canonicalHash(saved) !== r.receiptSha256 || saved.wireSha256 !== r.wireSha256 || saved.completed !== r.completed ||
         saved.result.estimatedMicroUsd !== r.estimatedMicroUsd) engineSiteFail('engine_readmission_receipt_changed');
+    if (!r.completed) {
+      const cutoff = recoverableResponseFailure(checkpoint.authority, step, false, saved.result);
+      if (cutoff.comparisonOutputLimit !== r.comparisonOutputLimit || cutoff.pageReviewOutputLimit !== r.pageReviewOutputLimit)
+        engineSiteFail('engine_readmission_receipt_changed');
+    }
     return saved.result;
   };
   return replayEngineRecordedBook(context, { readJson, result }, { db, storage });
@@ -74,12 +80,23 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
   let final: SavedPage[] | null = null;
   const runtime: EngineRuntime = {
     checkpoint, signal: new AbortController().signal, check() {}, result,
-    load: name => name === 'prepared_source' && !entitiesContinuation ? Promise.resolve(null) : load(name),
+    async load(name) {
+      if (name === 'prepared_source' && !entitiesContinuation) return null;
+      // Reconstruct the recovered review from both receipts, starting at the first frame that used a re-ask.
+      const frame = checkpoint.authority.savedPageRecoveryPolicy && /^native_page_([0-8])$/.exec(name);
+      if (frame && [0, 1].some(attempt => checkpoint.calls[`page_${frame[1]}_${attempt}_qa2`])) return null;
+      return load(name);
+    },
     async call(plan) {
       plan.revalidate?.(); const c = checkpoint.calls[plan.call.step];
       if (!plan.admitSaved || canonicalHash(plan.wire) !== plan.call.wireSha256 || c?.wireSha256 !== plan.call.wireSha256)
         engineSiteFail('engine_readmission_wire_changed');
-      const answer = await result(plan.call.step); await plan.admitSaved(answer); return answer;
+      const answer = await result(plan.call.step);
+      const cutoff = recoverableResponseFailure(checkpoint.authority, plan.call.step, answer.usable !== false, answer);
+      if (cutoff.comparisonOutputLimit || cutoff.pageReviewOutputLimit)
+        throw engineUnusableResult('engine_worker_saved_result_unusable', answer);
+      await plan.admitSaved(answer);
+      return answer;
     },
     async save(name, value) {
       if (name === 'native_book') {
@@ -147,7 +164,7 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       try {assessment=assessAuditionReview(parsedRaw,attempt.candidate.imageSha,judged.contextSha,judged.context.requirementIds??[],
         judged.context.checks?.uniqueLandmarks??[],auditionLandmarkTopology(judged.context),auditionAnatomyCast(judged.context),
         auditionInstanceDistinction(judged.context),companionScaleFromContext(judged.context),
-        enginePictureBookReview(checkpoint.authority),sceneRelationsFromContext(judged.context)).assessment;}
+        enginePictureBookReview(checkpoint.authority),sceneRelationsFromContext(judged.context),checkpoint.authority.savedPageRecoveryPolicy).assessment;}
       catch{engineSiteFail('engine_readmission_assessment_changed');}
       if(canonicalHash(assessment)!==canonicalHash(attempt.assessment))engineSiteFail('engine_readmission_assessment_changed');
       if (attempt.status === 'identity_unusable') engineSiteFail('engine_readmission_identity_changed');

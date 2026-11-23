@@ -1,0 +1,17 @@
+import { z } from 'zod';
+
+export const SAVED_PAGE_RECOVERY = 'saved-page-recovery/v1' as const;
+export const AUDITION_PIXEL_OUTPUT_LIMIT = 'audition_pixel_output_limit' as const;
+export const pageReviewRetrySlot = (step: string) => /^page_[0-8]_[01]_qa$/.test(step) ? step + '2' : undefined;
+export const SAVED_PAGE_HOLD_OUTPUT = 'saved_page_hold' as const;
+export const savedPageHoldSchema = z.object({
+  version: z.literal(SAVED_PAGE_RECOVERY),
+  pageNumber: z.number().int().min(0).max(8),
+  attempts: z.number().int().min(1).max(2),
+  reason: z.enum(['unusable_evidence', 'unsafe_or_invalid', 'identity', 'protected_finding', 'no_confirmed_defect', 'edit_exhausted']),
+  candidateSha: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+  rechecked: z.boolean(),
+  reviewEndedAtOutputLimit: z.boolean(),
+  requirements: z.array(z.string().regex(/^[a-z][a-z0-9_]*(?::[A-Za-z0-9_.-]+)*$/).max(160)).max(32),
+}).strict();
+export type SavedPageHold = z.infer<typeof savedPageHoldSchema>;

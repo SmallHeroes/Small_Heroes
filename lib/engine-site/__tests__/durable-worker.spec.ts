@@ -21,6 +21,10 @@ import { STORYBOARD_BOOK_CHECKS, STORYBOARD_FRAME_CHECKS } from '@/lib/personal-
 import { readEnginePrivateBytes, loadEnginePrivateAsset } from '../private-assets';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
 import { prepareEngineResponse } from '../provider-plans';
+import { createNativeReviewCaller } from '../native-page-review';
+import { readQaSavedPageHold } from '../qa-saved-page';
+import { ENGINE_SAVED_PAGE_HELD } from '../contract';
+import { AUDITION_PIXEL_OUTPUT_LIMIT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 const policy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sourceRevision: 'a'.repeat(40), maximumMicroUsd: 10_000_000,
   maximumCalls: 200, approvalReference: 'SYNTHETIC_TEST_ONLY', approvedBy: 'synthetic_test', approvedAt: '2026-11-04T00:00:00.000Z',
   paidProviderActivation: 'owner_approved_live_personal_orders' };
@@ -79,6 +83,79 @@ async function setupResponseWait(approvedPolicy = hostedPolicy) {
   const meter = () => inspectEngineOrderMeter(s.db, s.checkpoint.authority);
   return { ...s, fetch, plan, pending, checkpoint, meter };
 }
+
+describe('saved illustration recovery in the durable worker', () => {
+  const recovery = { ...hostedPolicy, engineProfile: { ...hostedPolicy.engineProfile!, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY } };
+  it('keeps the saved image and exact review wire across worker invocations after a known output cutoff', async () => {
+    const s = await setup(recovery, true), step = 'page_0_0_qa';
+    const body = { model: 'gpt-6.1-sol', service_tier: 'default', reasoning: { effort: 'medium' },
+      instructions: 'Synthetic QA only', input: 'Same exact synthetic pixels', max_output_tokens: 1000,
+      text: { format: { type: 'json_schema', name: 'synthetic', strict: true, schema: {
+        type: 'object', properties: { supported: { type: 'boolean' } }, required: ['supported'], additionalProperties: false,
+      } } } };
+    const output = { supported: true };
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'resp_synthetic_cutoff', status: 'incomplete', error: null,
+        model: body.model, service_tier: 'default', incomplete_details: { reason: 'max_output_tokens' }, max_output_tokens: 1000,
+        usage: { input_tokens: 500, output_tokens: 1000 } })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'resp_synthetic_retry', status: 'completed', error: null,
+        model: body.model, service_tier: 'default', output_text: JSON.stringify(output), usage: { input_tokens: 500, output_tokens: 300 } })));
+    const ports = { fetch, openAIKey: () => 'SYNTHETIC_TEST_ONLY', anthropicKey: () => { throw Error('forbidden'); } };
+    const invoked = async (runtime: EngineRuntime) => {
+      await runtime.call(s.plan('page_0_0'));
+      const review = createNativeReviewCaller(runtime, ports);
+      let answer;
+      try { answer = await review(step, body, 'page'); }
+      catch (error) {
+        if ((error as { code?: string }).code !== AUDITION_PIXEL_OUTPUT_LIMIT) throw error;
+        answer = await review(step + '2', body, 'page');
+      }
+      await runtime.save('synthetic_admitted_review', answer);
+      await runtime.advance('materialize');
+    };
+    expect(await s.invoke(invoked)).toMatchObject({ kind: 'progress', phase: 'story' });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await s.invoke(invoked)).toMatchObject({ kind: 'progress', phase: 'story' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(await s.invoke(invoked)).toMatchObject({ kind: 'progress', phase: 'materialize' });
+    expect(await s.invoke(invoked)).toMatchObject({ kind: 'progress', phase: 'materialize' });
+    expect(fetch.mock.calls.map(([, init]) => init?.body)).toEqual([fetch.mock.calls[0][1]?.body, fetch.mock.calls[0][1]?.body]);
+    expect(s.execute).toHaveBeenCalledTimes(1);
+    const state = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
+    expect(state.calls[step].wireSha256).toBe(state.calls[step + '2'].wireSha256);
+    expect(state.calls[step].resultAssetId).not.toBe(state.calls[step + '2'].resultAssetId);
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({
+      logicalCalls: 3, pendingCalls: 0, unknownCalls: 0, failedCalls: 1, blocked: false,
+    });
+  });
+
+  it('keeps a blocked frame with its reason in the protected operator view and never redrives it', async () => {
+    const s = await setup(recovery, true);
+    const hold = { version: SAVED_PAGE_RECOVERY, pageNumber: 2, attempts: 2, reason: 'edit_exhausted',
+      candidateSha: 'a'.repeat(64), rechecked: true, reviewEndedAtOutputLimit: false, requirements: ['companion_scale'] };
+    const recipe = async (r: EngineRuntime) => {
+      await r.call(s.plan());
+      await r.save(SAVED_PAGE_HOLD_OUTPUT, hold);
+      engineSiteFail(ENGINE_SAVED_PAGE_HELD);
+    };
+    expect(await s.invoke(recipe)).toMatchObject({
+      kind: 'held', code: ENGINE_SAVED_PAGE_HELD, terminalWritten: false, operatorParked: true,
+    });
+    const view = (await readEngineInfrastructureReview(s.db, 'synthetic_order'))!;
+    expect(view).toMatchObject({ canResume: false, code: ENGINE_SAVED_PAGE_HELD, qualityHoldDomain: 'illustration' });
+    await expect(decideEngineInfrastructure(s.db, 'synthetic_order', {
+      action: 'resume', expectedHoldSha256: view.holdSha256, idempotencyKey: 'no-page-redrive', reason: 'Synthetic QA',
+    }, s.parent.id)).rejects.toThrow(ENGINE_SAVED_PAGE_HELD);
+    const storage = vi.fn(() => s.storage);
+    const read = (actor = s.parent.id, origin = syntheticQaOrigin) => readQaSavedPageHold(s.db, storage, 'synthetic_order', actor, origin);
+    expect(await read('wrong_account')).toBeUndefined();
+    expect(await read(s.parent.id, 'https://wrong.example.invalid')).toBeUndefined();
+    expect(storage).not.toHaveBeenCalled();
+    expect(await read()).toEqual(hold);
+    expect(await s.invoke(recipe)).toMatchObject({ kind: 'busy' });
+    expect(s.execute).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('hosted QA Responses wait', () => {
   it('collects one reserved background response after the old deadline across fresh worker invocations', async () => {

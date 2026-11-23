@@ -12,6 +12,7 @@ import { ENGINE_HOSTED_RESPONSES_WAIT_MS } from './current-engine-policy';
 import { hostedLocationsHoldSchema } from './hosted-locations-policy';
 import { engineFailureDiagnosis, engineFailureDiagnosisSchema } from './failure-diagnosis';
 import { createLogger } from '@/lib/logger';
+import { pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep } from './story-comparison-retry-policy';
 
 const logger = createLogger({ subsystem: 'engine-site-worker' });
@@ -50,9 +51,12 @@ export function engineUnusableResult(code: 'engine_worker_provider_result_unusab
   return result.responsesOutputLimit ? Object.assign(error, { cause: new EngineSiteError(ENGINE_RESPONSES_OUTPUT_LIMIT) }) : error;
 }
 
-function comparisonFailure(authority: EngineOrderAuthority, step: string, completed: boolean, result: EngineProviderResult) {
-  return !completed && authority.storyComparisonOutputRetryPolicy && isStoryComparisonStep(step) &&
-    result.responsesOutputLimit === true && result.estimatedMicroUsd !== null ? { comparisonOutputLimit: true as const } : {};
+export function recoverableResponseFailure(authority: EngineOrderAuthority, step: string, completed: boolean, result: EngineProviderResult | undefined) {
+  if (completed || result?.usable !== false || result.responsesOutputLimit !== true ||
+      typeof result.estimatedMicroUsd !== 'number' || !Number.isSafeInteger(result.estimatedMicroUsd) || result.estimatedMicroUsd < 0) return {};
+  if (authority.storyComparisonOutputRetryPolicy && isStoryComparisonStep(step)) return { comparisonOutputLimit: true as const };
+  if (authority.savedPageRecoveryPolicy && pageReviewRetrySlot(step)) return { pageReviewOutputLimit: true as const };
+  return {};
 }
 export type PreparedEngineCall = { call: EngineCall; wire: unknown; requiredMs: number;
   admitSaved?: (result: EngineProviderResult) => void | Promise<void>;
@@ -206,7 +210,7 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         if (saved.wireSha256 !== wireSha256 || typeof saved.completed !== 'boolean') engineSiteFail('engine_worker_saved_result_invalid');
         await settleEngineCall(db, { authority, step, wireSha256, completed: saved.completed,
           estimatedMicroUsd: saved.result.estimatedMicroUsd, receiptSha256: valueHash(saved), privateResultAssetId: prior.resultAssetId,
-          ...comparisonFailure(authority, step, saved.completed, saved.result) });
+          ...recoverableResponseFailure(authority, step, saved.completed, saved.result) });
         if (!prior.settled) { prior.settled = true; progress(); await persist(); }
         if (saved.result.estimatedMicroUsd === null) engineSiteFail('engine_worker_provider_cost_unknown');
         if (!saved.completed) throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result);
@@ -270,7 +274,7 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       }
       await settleEngineCall(db, { authority, step, wireSha256, completed,
         estimatedMicroUsd: answer.result.estimatedMicroUsd, receiptSha256: valueHash(saved), privateResultAssetId,
-        ...comparisonFailure(authority, step, completed, answer.result) });
+        ...recoverableResponseFailure(authority, step, completed, answer.result) });
       await fence();
       checkpoint.calls[step].resultAssetId = privateResultAssetId;
       checkpoint.calls[step].settled = true; progress(); await persist();

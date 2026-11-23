@@ -14,6 +14,7 @@ import { z } from 'zod';
 import { dispatchAnthropicAuthor } from '../anthropic-author';
 import { ENGINE_CURRENT_CUSTOMER_V9 } from '../current-engine-policy';
 import { engineProfileAuthority } from '../platform-policy';
+import { SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from '../story-comparison-retry-policy';
 
@@ -117,6 +118,54 @@ describe('comparison retry receipt fence', () => {
     await expect(reserveEngineCall(db, { authority: auth, call: retry })).rejects.toThrow('engine_budget_exhausted');
     expect(await inspectEngineOrderMeter(db, auth)).toMatchObject({ logicalCalls: 1, accountedMicroUsd: 101, blocked: true });
   });
+});
+
+describe('saved illustration output-limit recovery', () => {
+  it.each(['confirmed', 'unknown', 'unqualified', 'budget', 'retry_failed'] as const)(
+    'only admits the exact same wire under the existing page slot when the first cutoff is %s', async mode => {
+      const first = { step: 'page_2_0_qa', wireSha256: hash('a'), maximumMicroUsd: 600_000 };
+      const retry = { ...first, step: 'page_2_0_qa2' };
+      const later = { ...retry, step: 'page_3_0_qa2' };
+      const a = authority(), profile = engineProfileAuthority({
+        ...a.budget, version: 'engine-site-spend-policy/v1', sourceRevision: a.sourceRevision,
+        paidProviderActivation: 'owner_approved_live_personal_orders',
+        engineProfile: { version: ENGINE_CURRENT_CUSTOMER_V9, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
+          imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'medium' } },
+      });
+      const auth = { ...a, ...profile,
+        budget: { ...a.budget, maximumCalls: 121,
+          maximumMicroUsd: mode === 'budget' ? 600_100 : 12_000_000,
+          steps: [first, retry, later].map(({ step, maximumMicroUsd }) => ({ id: step, maximumMicroUsd })) } };
+      const reserve = (call: EngineCall) => reserveEngineCall(db, { authority: auth, call });
+      const privateResultAssetId = '00000000-0000-4000-8000-000000000012';
+      await registerEngineOrderAuthority(db, auth);
+      expect((await reserve(first)).dispatchGranted).toBe(true);
+      const record = { authority: auth, ...first, completed: false, receiptSha256: hash('b'),
+        estimatedMicroUsd: mode === 'unknown' ? null : 101, privateResultAssetId };
+      if (mode === 'unknown') {
+        await expect(settleEngineCall(db, { ...record, pageReviewOutputLimit: true })).rejects.toThrow('engine_page_review_retry_evidence_invalid');
+      }
+      const annotated = mode === 'confirmed' || mode === 'budget' || mode === 'retry_failed';
+      await settleEngineCall(db, { ...record, ...(annotated ? { pageReviewOutputLimit: true as const } : {}) });
+      await expect(reserve(later)).rejects.toThrow('engine_previous_call_unresolved_or_failed');
+      await expect(reserve({ ...retry, wireSha256: hash('c') })).rejects.toThrow('engine_previous_call_unresolved_or_failed');
+      if (mode === 'budget' || !annotated) {
+        await expect(reserve(retry)).rejects.toThrow(mode === 'budget' ? 'engine_budget_exhausted' : 'engine_previous_call_unresolved_or_failed');
+        expect(await inspectEngineOrderMeter(db, auth)).toMatchObject({ blocked: true, logicalCalls: 1 });
+        return;
+      }
+      expect((await reserve(retry)).dispatchGranted).toBe(true);
+      expect((await reserve(retry)).dispatchGranted).toBe(false);
+      await expect(reserve(later)).rejects.toThrow('engine_previous_call_unresolved_or_failed');
+      await settleEngineCall(db, { authority: auth, ...retry, completed: mode === 'confirmed', receiptSha256: hash('d'),
+        privateResultAssetId: '00000000-0000-4000-8000-000000000034', estimatedMicroUsd: 99 });
+      expect(await inspectEngineOrderMeter(db, auth)).toMatchObject({
+        blocked: mode === 'retry_failed', failedCalls: mode === 'retry_failed' ? 2 : 1, knownEstimateMicroUsd: 200, logicalCalls: 2,
+      });
+      if (mode === 'retry_failed') await expect(reserve(later)).rejects.toThrow('engine_previous_call_unresolved_or_failed');
+      else expect((await reserve(later)).dispatchGranted).toBe(true);
+    },
+  );
 });
 
 describe('order-scoped native engine meter through the existing receipt fence', () => {

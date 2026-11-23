@@ -1,0 +1,20 @@
+import 'server-only';
+import type { PrismaClient } from '@prisma/client';
+import { SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { ENGINE_SAVED_PAGE_HELD } from './contract';
+import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
+import type { EnginePrivateStorage } from './private-storage';
+import { qaHeldOperatorCheckpoint } from './qa-storyboard-reviews';
+
+/** A bound diagnostic for the QA owner only. It has no authority to reissue a provider call. */
+export async function readQaSavedPageHold(db: PrismaClient, storage: () => EnginePrivateStorage,
+  orderId: string, actorId: string, origin: string) {
+  const checkpoint = await qaHeldOperatorCheckpoint(db, orderId, actorId, origin, [ENGINE_SAVED_PAGE_HELD]);
+  if (checkpoint?.authority.savedPageRecoveryPolicy !== SAVED_PAGE_RECOVERY) return;
+  const id = checkpoint.outputs[SAVED_PAGE_HOLD_OUTPUT];
+  if (!id) return;
+  const asset = await loadEnginePrivateAsset(db, id);
+  if (asset.orderId !== orderId || asset.ownerId !== actorId || asset.draftId !== checkpoint.draftId ||
+      asset.kind !== 'receipt' || asset.contentType !== 'application/json') return;
+  return savedPageHoldSchema.parse(JSON.parse((await readEnginePrivateBytes(storage(), asset)).toString('utf8')));
+}

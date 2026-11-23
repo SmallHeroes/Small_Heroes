@@ -58,6 +58,8 @@ export const instanceCoverageTopologySchema = landmarkCoverageTopologySchema.ext
 export type LandmarkTopology = z.infer<typeof landmarkTopologySchema> | z.infer<typeof landmarkCoverageTopologySchema>;
 type Feature = { id: string; text: string; aspect: string; decisive: boolean };
 type Landmark = { id: string; features: readonly Feature[]; plannedVisible?: boolean };
+/** The original sparse rule is limited to planned subjects. The hosted opt-in also covers observed background wholes. */
+export type SparseLandmarkEvidence = true | 'visible_whole';
 type Inventory = { objects: { objectId: string; quadrants?: string[] }[]; landmarks: { landmarkId: string; candidates: {
   objectId: string; association: string; featureChecks: { featureId: string; observed: string }[];
 }[] }[] };
@@ -117,7 +119,7 @@ function assessCoverage(topology: z.infer<typeof landmarkCoverageTopologySchema>
 
 /** Validate the physical graph separately from source ownership; never union component siblings. */
 export function assessLandmarkTopology(raw: LandmarkTopology, inventory: Inventory, landmarks: readonly Landmark[], instance?: true,
-  sparseWholeEvidence?: true) {
+  sparseWholeEvidence?: SparseLandmarkEvidence) {
   if (instance !== undefined && (instance !== true || raw.version !== LANDMARK_COVERAGE_TOPOLOGY_VERSION)) bad();
   const topology = instance ? instanceCoverageTopologySchema.parse(raw) as z.infer<typeof landmarkCoverageTopologySchema>
     : raw.version === LANDMARK_COVERAGE_TOPOLOGY_VERSION ? landmarkCoverageTopologySchema.parse(raw) : landmarkTopologySchema.parse(raw);
@@ -204,7 +206,8 @@ export function assessLandmarkTopology(raw: LandmarkTopology, inventory: Invento
         topology.coverage.scans.some(scan => scan.status !== 'complete') ||
         [...kinds.values()].filter(candidate => candidate.text === kind.text).length !== 1) return false;
     const source = landmarks.find(row => row.id === landmarkId)!;
-    if (!source.plannedVisible || source.features.filter(f => f.decisive).length !== 1) return false;
+    if ((sparseWholeEvidence !== 'visible_whole' && !source.plannedVisible) ||
+        source.features.filter(f => f.decisive).length !== 1) return false;
     const physical = root(objectId);
     const rows = inventory.landmarks.find(row => row.landmarkId === landmarkId)!.candidates;
     return rows.every(row => root(row.objectId) === physical

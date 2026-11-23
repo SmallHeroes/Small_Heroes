@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
 import { assessAuditionReview, auditionJudgeInstruction, auditionPageReviewSchemaForContext, reviewedAuditionPolicy,
   LANDMARK_DESIGN_HEAD_VERSION, type AuditionLandmark } from '../simple-book-reviewed-audition';
 import { LANDMARK_SCAN_REGIONS as regions, LANDMARK_COVERAGE_TOPOLOGY_VERSION as V } from '../landmark-topology';
@@ -49,8 +50,17 @@ describe('whole-object evidence for a landmark with one source-bound aspect', ()
     s.topology.bindings.find((b: any) => b.landmarkId === 's0' && b.objectId === 'o2').extent = 'not_instance';
     return s;
   };
-  const sparse = (s: ReturnType<typeof fixture>) => assessAuditionReview(s.raw, sha('a'), sha('b'),
-    ['landmark_unique:s0', 'landmark_unique:s1'], s.landmarks, V, undefined, undefined, undefined, PICTURE_BOOK_SPARSE_LANDMARK_REVIEW).assessment;
+  const sparse = (s: ReturnType<typeof fixture>, policy?: typeof SAVED_PAGE_RECOVERY) => assessAuditionReview(s.raw, sha('a'), sha('b'),
+    ['landmark_unique:s0', 'landmark_unique:s1'], s.landmarks, V, undefined, undefined, undefined,
+    PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, undefined, policy).assessment;
+  it('saved illustration recovery qualifies an incidental whole from the same structured evidence', () => {
+    const s = singleAspect();
+    s.landmarks[0].plannedVisible = false;
+    const original = structuredClone(s.raw);
+    expect(sparse(s).counts.continuity).toBe(1);
+    expect(sparse(s, SAVED_PAGE_RECOVERY).counts.continuity).toBe(0);
+    expect(s.raw).toEqual(original);
+  });
   it('accepts the single whole kind with complete exclusions and retains the historical hold', () => {
     const s = singleAspect();
     expect(assess(s).findings).toContainEqual(expect.objectContaining({ requirement: 'landmark_unique:s0', derived: true }));
@@ -83,12 +93,17 @@ describe('whole-object evidence for a landmark with one source-bound aspect', ()
     if (mode === 'unplanned-landmark') s.landmarks[0].plannedVisible = false;
     if (mode === 'component-only') { whole.association = 'possible_copy'; binding('o1').extent = 'component_only'; }
     expect(sparse(s).findings).toContainEqual(expect.objectContaining({ requirement: 'landmark_unique:s0', derived: true }));
+    if (mode !== 'unplanned-landmark') {
+      s.landmarks[0].plannedVisible = false;
+      expect(sparse(s, SAVED_PAGE_RECOVERY).findings).toContainEqual(expect.objectContaining({ requirement: 'landmark_unique:s0', derived: true }));
+    }
   });
   it('preserves material defects even when identity and coverage support one whole', () => {
     const s = singleAspect();
     Object.assign(s.raw.checks.find((c: any) => c.category === 'environment'), { verdict: 'defect', correction: 'restore the separated objects',
       issues: [{ requirement: 'landmark_unique:s0', impact: 'continuity', note: 'distinct parts were visibly combined too early' }] });
-    expect(sparse(s).findings).toEqual([expect.objectContaining({ requirement: 'landmark_unique:s0', verdict: 'defect' })]);
+    s.landmarks[0].plannedVisible = false;
+    expect(sparse(s, SAVED_PAGE_RECOVERY).findings).toEqual([expect.objectContaining({ requirement: 'landmark_unique:s0', verdict: 'defect' })]);
   });
 });
 

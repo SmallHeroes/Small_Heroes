@@ -1,4 +1,5 @@
 import 'server-only';
+import { SAVED_PAGE_RECOVERY } from './saved-page-recovery-policy';
 import sharp from 'sharp';
 import { zodTextFormat } from 'openai/helpers/zod';
 import { previewSha } from '@/lib/local-story-preview';
@@ -8,14 +9,21 @@ import { auditionJudgeInstruction, auditionPageReviewSchemaForContext, auditionA
 import { sceneJudgeReferenceRoles } from './scene-preservation';
 import { sceneRelationsFromContext, SCENE_RELATIONS_WORK_EDGES_VERSION } from './storyboard-scene-relations';
 import { auditionReviewOutputCap, type AUDITION_REVIEW_CAPACITY_VERSION } from './audition-review-capacity';
-import { PICTURE_BOOK_CONCISE_REVIEW, PICTURE_BOOK_LANDMARK_REPORTING, PICTURE_BOOK_REVIEW_DIRECTION, PICTURE_BOOK_SCALE_REPORTING, PICTURE_BOOK_SCALE_REVIEW,
+import { PICTURE_BOOK_CONCISE_REVIEW, PICTURE_BOOK_LANDMARK_REPORTING, PICTURE_BOOK_VISIBLE_LANDMARK_REPORTING, PICTURE_BOOK_REVIEW_DIRECTION, PICTURE_BOOK_SCALE_REPORTING, PICTURE_BOOK_SCALE_REVIEW,
   PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, type PictureBookReview } from './picture-book-direction';
 const REVIEW_MODEL = 'gpt-6.1-sol';
 const dataUrl = (bytes: Buffer) => `data:image/png;base64,${bytes.toString('base64')}`;
 const fail = (code: string): never => { throw new ReviewedAuditionError(code); };
 export async function auditionJudgePayload(args: { candidate: AuditionImage; candidateBytes: Buffer; context: unknown; contextSha: string;
   refs: readonly Buffer[]; predecessor: Buffer | null; kind: 'sheet' | 'page'; reviewCapacity?: typeof AUDITION_REVIEW_CAPACITY_VERSION;
-  pictureBookReview?: PictureBookReview; concisePageEvidence?: true }) {
+  pictureBookReview?: PictureBookReview; concisePageEvidence?: true;
+  savedPageRecovery?: typeof SAVED_PAGE_RECOVERY; focus?: readonly string[] }) {
+  if (args.focus) {
+    const { requirementIds } = (args.context ?? {}) as { requirementIds?: string[] };
+    if (args.savedPageRecovery !== SAVED_PAGE_RECOVERY || args.kind !== 'page' || !args.focus.length || !Array.isArray(requirementIds) ||
+        !args.focus.every(id => /^[a-z][a-z0-9_]*(?::[A-Za-z0-9_.-]+)*$/.test(id) && requirementIds?.includes(id)))
+      fail('audition_saved_page_recovery_focus');
+  }
   const outputCap = auditionReviewOutputCap(args.reviewCapacity);
   const buffer = args.candidateBytes, meta = await sharp(buffer).metadata();
   const width = meta.width!, height = meta.height!, cw = Math.ceil(width * .7), ch = Math.ceil(height * .7);
@@ -34,7 +42,10 @@ export async function auditionJudgePayload(args: { candidate: AuditionImage; can
     (args.pictureBookReview ? '\n' + PICTURE_BOOK_REVIEW_DIRECTION : '') +
     (args.kind === 'page' && (args.pictureBookReview === PICTURE_BOOK_SCALE_REVIEW ||
       args.pictureBookReview === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW) ? '\n' + PICTURE_BOOK_SCALE_REPORTING : '') +
-    (args.kind === 'page' && args.pictureBookReview === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW ? '\n' + PICTURE_BOOK_LANDMARK_REPORTING : '') +
+    (args.kind === 'page' && args.pictureBookReview === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW ?
+      '\n' + (args.savedPageRecovery === SAVED_PAGE_RECOVERY ? PICTURE_BOOK_VISIBLE_LANDMARK_REPORTING : PICTURE_BOOK_LANDMARK_REPORTING) : '') +
+    (args.focus ? '\nRecheck the same image and its crops for these unresolved requirement IDs (data): ' + JSON.stringify(args.focus) +
+      '. Resolve them only with readable visual evidence. Return the complete review and continue to check every other requirement.' : '') +
     (args.kind === 'page' && args.concisePageEvidence ? '\n' + PICTURE_BOOK_CONCISE_REVIEW : '');
   if (imageURLs.length > 10 || Buffer.byteLength(text + instructions, 'utf8') > 104000) fail('audition_pixel_input_limit');
   const relations = args.kind === 'page' ? sceneRelationsFromContext(args.context) : undefined;
