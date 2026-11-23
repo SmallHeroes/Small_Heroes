@@ -1,5 +1,48 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-23 — Engine recovery C1–C5 (Claude Code develops, Codex runs QA)
+
+Guy moved engine ownership to Claude Code: Claude develops and executes, and Codex runs independent read-only QA. These are five local commits `e51ec04c..edd66c4a` on `claude/wizard-qa-hosted-20261112`. They are not pushed or deployed, and no provider calls were made.
+
+- **The trigger.** QA order `cmwt1rtm` stopped at `sheet_entities_0_qa` on one bound story finding: a chick already wore the striped feather that lands on it only on page 4. The entities sheet had a single attempt, so the order ended with `engine_reference_sheet_held` before any page.
+- **Stop-path audit.** A read-only map of the whole hosted chain ranked the remaining stops:
+  1. page holds the edit may not fix;
+  2. single-shot reference sheets;
+  3. QA-queue stalls after a lost wake or an operator resume;
+  4. narration with no retry.
+
+  Evidence is in `_review/engine-e2e-20261123/evidence/STOP-PATH-AUDIT.md` in the main checkout.
+- **`aaa77341` / `1897e28f` `hosted-sheet-repair/v2`.**
+  - The entities sheet gets one focused edit of the exact saved image plus one fresh review, for material or uncertain bound findings. The edit is built from the order's own scoped design and the cited requirements; reviewer notes are only labelled observations.
+  - With locations v1, the locations edit also covers uncertain findings.
+  - Safety, invalid reviews, a blocked meter, a missing 1.4M reserve and identical pixels hold without the next call.
+  - Two new slots. Replays reuse claims. Readmission requires the parent record and an unchanged sheet.
+  - The replay of the exact saved review of `cmwt1rtm` classifies it as repairable.
+- **`e801c19a` QA queue restart.**
+  - An operator resume publishes a wake; before this every infrastructure resume stalled on the Preview.
+  - The QA parent's status poll restarts a provably stopped chain once per stalled state: a paid order with no job 60 s after its payment receipt, or no lease and no job update for 15 min.
+  - An optional `epoch` keeps idempotency keys distinct. Every existing fence still applies.
+- **`56960290` `page-redraw-recovery/v1`.**
+  - A first drawing held for identity below 0.70, a protected finding or unresolved uncertainty gets one fresh redraw in the frame's existing second slot. It uses the same references and the canonical typed corrections.
+  - Safety, invalid citations and unusable evidence still park.
+  - No slot, threshold or re-ask change.
+- **`edd66c4a` `narration-retry/v1`.**
+  - A received transient ElevenLabs status (429/5xx, no audio) settles as a known, conservatively priced failure. One book-wide `narration_retry` slot repeats the identical wire, and the meter binds it to exactly one such failure.
+  - Timeouts without a response stay unknown with the full reserve.
+- **Proposed Preview profile.** The deployed profile plus the three opt-ins is 117 → 120 slots of 121, still $12. This is pinned by a test.
+- **Checks.**
+  - Root TypeScript exit 0 after every commit.
+  - On HEAD `1897e28f`, the focused suite passed 762/762 across 14 files; exit 1 came only from 2 unhandled vitest RPC timeouts.
+  - C5 regression: 190/190 across 13 files. Materialization 10/10 and readmission 9/9 use the actual worker and SQL meter.
+  - Full-suite parallel runs on this Windows PGlite harness time out at the 5 s default; with 20 s the same files pass.
+  - `runtime-files.spec.ts` fails here only because of the `node_modules` junction path.
+- **Status.** Codex QA of C1–C4 is in progress (`_review/engine-e2e-20261123/codex-qa/`), and the C5 request is queued.
+- **Next.** The Decision Gate for one protected-Preview proof order is `_review/engine-e2e-20261123/DECISION-GATE-LIVE-PROOF.md`. It waits for Codex PASS and Guy's decision.
+- **Still open.**
+  - Book-level scale coverage can end a fully paid book with `engine_native_book_held`; changing that is Guy's quality decision.
+  - Transport errors without a response still park.
+  - Linux PDF and ffmpeg are unproven until the live order.
+
 ## 2026-11-23 — Recover saved illustrations before advancing the hosted book
 
 - The previous protected QA order recorded 48 settled provider calls at $3.839322 estimated. All nine illustrations exist, and the cover and page 3 are the two supported frames. The first unresolved page was followed by 22 further page calls before assembly stopped. [Historical order evidence](C:/Users/guyna/.codex/visualizations/2026/09/04/01a06c5c-a233-76c0-ac8e-618c02ce6246/hosted-image-recovery-20261123/../qa-story-comparison-retry-20261122/live-order-cmwsapw5/LIVE-ORDER-OUTCOME.json)
