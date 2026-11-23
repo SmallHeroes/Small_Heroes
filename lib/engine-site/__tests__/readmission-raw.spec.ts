@@ -26,11 +26,26 @@ import { parseEngineCheckpoint, type EngineProviderResult } from '../durable-wor
 import { persistEnginePrivateAsset, assetBytesSha256 } from '../private-assets';
 import { reserveEngineCall, settleEngineCall } from '../order-meter';
 import { prepareEngineNarration } from '../narration';
-import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT, NARRATION_TRANSIENT_RECEIPT } from '../narration-retry-policy';
+import { NARRATION_ERROR_BODY_LIMIT, NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT, NARRATION_TRANSIENT_RECEIPT } from '../narration-retry-policy';
+/** Saved transient receipts the live transport would not emit for an error-only answer (Codex F7). */
+type TransientReceiptVariant = 'unread' | 'oversized' | 'media' | 'json_media';
+/** Saved success receipts the live transport would not emit (Codex F8 and its neighbours). */
+type SuccessReceiptVariant = 'no_usage' | 'fractional_usage' | 'string_usage' | 'legacy_keys' | 'error_status' | 'bytes_mismatch' |
+  'no_request_id' | 'wav_type' | 'estimate_mismatch';
+function successReceiptVariant(receipt: Record<string, unknown>, variant: SuccessReceiptVariant): Record<string, unknown> {
+  const { status, contentType, bytes, ...legacy } = receipt;
+  void status; void contentType; void bytes;
+  return variant === 'legacy_keys' ? legacy : { ...receipt, ...{
+    no_usage: { characterCost: null }, fractional_usage: { characterCost: (receipt.characterCost as number) + 0.5 },
+    string_usage: { characterCost: String(receipt.characterCost) }, error_status: { status: 503 },
+    bytes_mismatch: { bytes: (receipt.bytes as number) - 1 }, no_request_id: { requestId: null }, wav_type: { contentType: 'audio/wav' },
+    estimate_mismatch: { estimatedMicroUsd: (receipt.estimatedMicroUsd as number) + 100 } }[variant] };
+}
 const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
 afterEach(async () => { producer.observe = undefined; for (const s of stores.splice(0)) await s.pg.close(); });
 async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutoff?: 'comparison' | 'page',
-  narrationFailure?: { page: number; retried: boolean; status?: number; receipt?: 'other_wire' | 'malformed' }) {
+  narrationFailure?: { page: number; retried: boolean; status?: number; receipt?: 'other_wire' | 'malformed' | TransientReceiptVariant;
+    retryReceipt?: SuccessReceiptVariant }, savedSuccess?: { page: number; receipt: SuccessReceiptVariant }) {
   const policy = JSON.parse(syntheticEngineActivationEnv().ENGINE_SITE_SPEND_POLICY!);
   if (cutoff || narrationFailure) policy.engineProfile = { version: ENGINE_CURRENT_CUSTOMER_V9, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
     imageModelPolicy: { version: ENGINE_IMAGE26_POLICY, model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
@@ -102,20 +117,29 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
     }
     pages.push({ pageNumber: n, context: {}, contextSha: canonicalHash(n), attempts, chosen: attempts[attempts.length - 1] });
     const plan = prepareEngineNarration(cp.authority, prepareNarrationWire(n, texts[n], voice), { key: () => { throw Error('forbidden'); }, fetch: async () => { throw Error('forbidden'); } });
-    const audio = Buffer.from('synthetic admitted audio bytes'), audioSha256 = assetBytesSha256(audio), characters = (plan.wire as any).narration.body.text.length;
+    // A live-shaped success: the transport's full receipt (2xx, reported usage, request id, MP3 type, the exact bytes and their price).
+    const audio = Buffer.from('synthetic admitted audio bytes '.repeat(40)), audioSha256 = assetBytesSha256(audio), characters = (plan.wire as any).narration.body.text.length;
     const cost = narrationCostMicroUsd((plan.wire as any).narration, characters);
     const narrated = { output: { b64: audio.toString('base64'), audioSha256 }, raw: { wireSha256: canonicalHash(plan.wire),
-      receipt: { requestId: `synthetic_${n}`, audioSha256, characterCost: characters, estimatedMicroUsd: cost } }, estimatedMicroUsd: cost };
+      receipt: { status: 200, characterCost: characters, requestId: `synthetic_${n}`, contentType: 'audio/mpeg', bytes: audio.length, audioSha256,
+        estimatedMicroUsd: cost } as Record<string, unknown> }, estimatedMicroUsd: cost };
+    const success = (variant?: SuccessReceiptVariant) => variant
+      ? { ...narrated, raw: { ...narrated.raw, receipt: successReceiptVariant(narrated.raw.receipt, variant) } } : narrated;
     if (narrationFailure?.page === n) {
-      // The page's first narration received a status without audio or usage (usage stays unknown); the book's single retry slot
-      // repeated the exact wire. Every saved flag is coherent; only the raw receipt varies.
-      const receipt = { status: narrationFailure.status ?? 503, characterCost: null, requestId: null, contentType: 'application/json', bytes: null,
-        audioSha256: null, estimatedMicroUsd: null, ...(narrationFailure.receipt === 'malformed' ? { characterCost: 12 } : {}) };
+      // The page's first narration received a transient status whose read error body is a JSON document, without usage (usage stays
+      // unknown); the book's single retry slot repeated the exact wire. Every saved flag is coherent; only the raw receipt varies.
+      const errorBody = Buffer.byteLength('{"detail":"synthetic status"}');
+      const receipt = { status: narrationFailure.status ?? 503, characterCost: null, requestId: null, contentType: 'application/json', bytes: errorBody,
+        audioSha256: null, estimatedMicroUsd: null, ...(narrationFailure.receipt === 'malformed' ? { characterCost: 12 } : {}),
+        ...(narrationFailure.receipt === 'unread' ? { bytes: null } : {}),
+        ...(narrationFailure.receipt === 'oversized' ? { bytes: NARRATION_ERROR_BODY_LIMIT + 1 } : {}),
+        ...(narrationFailure.receipt === 'media' ? { contentType: 'audio/mpeg', bytes: 6628, audioSha256: 'a'.repeat(64) } : {}),
+        ...(narrationFailure.receipt === 'json_media' ? { bytes: 6628, audioSha256: 'b'.repeat(64) } : {}) };
       await record(`narration_${n}`, { output: null, usable: false, narrationTransient: true, estimatedMicroUsd: null,
         raw: { version: NARRATION_TRANSIENT_RECEIPT, receipt, failed: true, transientHttp: true,
           wireSha256: narrationFailure.receipt === 'other_wire' ? canonicalHash({ other: true }) : canonicalHash(plan.wire) } }, plan.wire, 'narration');
-      if (narrationFailure.retried) await record(NARRATION_RETRY_SLOT.id, narrated, plan.wire);
-    } else await record(`narration_${n}`, narrated, plan.wire);
+      if (narrationFailure.retried) await record(NARRATION_RETRY_SLOT.id, success(narrationFailure.retryReceipt), plan.wire);
+    } else await record(`narration_${n}`, success(savedSuccess?.page === n ? savedSuccess.receipt : undefined), plan.wire);
     bookPages.push({ text, image: { sha256: imageSha }, audio: { sha256: audioSha256 } });
   }
   cp.outputs.native_book = await save({ pages }); cp.outputs.prepared_source = await save({ childB64: b64, source: { manuscript: { title: text, pages: texts.slice(1).map(text => ({text})) } } });
@@ -181,6 +205,35 @@ describe('Q5/Q11 actual raw-evidence admission (producer/compiler boundary isola
       pages => ({ admittedPages: pages.length, errorCode: null }),
       (error: unknown) => ({ admittedPages: 0, errorCode: (error as { code?: string }).code ?? String(error) }));
     expect(admitted).toEqual({ admittedPages: 0, errorCode: 'engine_readmission_receipt_changed' });
+  }, 120_000);
+
+  const admission = (s: Awaited<ReturnType<typeof fixture>>) => admitEngineBookEvidence(s.db, s.storage, s.context).then(
+    pages => ({ admittedPages: pages.length, errorCode: null as string | null }),
+    (error: unknown) => ({ admittedPages: 0, errorCode: (error as { code?: string }).code ?? String(error) }));
+
+  // Codex QA re-gate 2 F7, final readmission: a coherent flagged failure without positive no-audio evidence is not a retryable failure.
+  it.each([
+    ['an error body that was never read', 'unread'],
+    ['an error body longer than the bound', 'oversized'],
+    ['returned audio', 'media'],
+    ['media bytes under a JSON type', 'json_media'],
+  ] as const)('rejects %s as the evidence for the retry even when both saved flags agree', async (_label, receipt) => {
+    const s = await fixture(false, false, undefined, { page: 4, retried: true, receipt });
+    expect(await admission(s)).toEqual({ admittedPages: 0, errorCode: 'engine_readmission_receipt_changed' });
+  }, 120_000);
+
+  // Codex QA re-gate 2 F8: a saved success is admitted only as the live transport emits one, for the retry and for every other page.
+  it.each([false, true])('requires reported usage on the successful retry (usage missing = %s)', async missing => {
+    const s = await fixture(false, false, undefined, { page: 4, retried: true, ...(missing ? { retryReceipt: 'no_usage' as const } : {}) });
+    expect((s.resultRecords.get(NARRATION_RETRY_SLOT.id)!.raw as any).receipt.characterCost).toEqual(missing ? null : expect.any(Number));
+    expect(await admission(s)).toEqual(missing ? { admittedPages: 0, errorCode: 'engine_saved_narration_invalid' } : { admittedPages: 9, errorCode: null });
+  }, 120_000);
+  it.each(['no_usage', 'fractional_usage', 'string_usage', 'legacy_keys', 'error_status', 'bytes_mismatch', 'no_request_id', 'wav_type',
+    'estimate_mismatch'] as const)('rejects a saved %s success receipt, on the retry and on an ordinary page', async receipt => {
+    const retry = await fixture(false, false, undefined, { page: 4, retried: true, retryReceipt: receipt });
+    expect(await admission(retry)).toEqual({ admittedPages: 0, errorCode: 'engine_saved_narration_invalid' });
+    const page = await fixture(false, false, undefined, undefined, { page: 2, receipt });
+    expect(await admission(page)).toEqual({ admittedPages: 0, errorCode: 'engine_saved_narration_invalid' });
   }, 120_000);
 
   // Codex QA F4 reproducer and its acceptance: a redrawn frame is re-derived even without a re-ask, keyed by its claim, and the

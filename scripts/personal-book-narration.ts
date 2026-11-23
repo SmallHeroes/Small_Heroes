@@ -15,6 +15,7 @@ import { buildPageNarrationTtsText, resolveVoiceSettings } from '../backend/prov
 import { localReaderPreviewSchema, localReaderId } from '../lib/local-reader-preview';
 import { exclusiveJson } from './personal-causal-trial-journal';
 import type { MeterRule } from './personal-simple-book-reviewed-audition';
+import { NARRATION_ERROR_BODY_LIMIT, narrationErrorDocument } from '../lib/engine-site/narration-retry-policy';
 
 export const BOOK_NARRATION = Object.freeze({ version: 'book-narration/v1' as const, model: 'eleven_v3' as const, language: 'he' as const,
   accountingMicroUsdPerCharacter: 100, reserveFactor: 2, maxCharacters: 5000, endpoint: 'https://api.elevenlabs.io/v1/text-to-speech/' });
@@ -65,6 +66,37 @@ export const narrationMeterRule: MeterRule = {
     return { estimatedMicroUsd: known, coherent: r.data.estimatedMicroUsd === known };
   },
 };
+/** The transport's accepted MP3 size range. */
+export const NARRATION_AUDIO_BYTES = Object.freeze({ minimum: 1000, maximum: 10_000_000 });
+/**
+ * The transport's success predicate (below) re-applied to a SAVED receipt and its saved bytes: exactly the receipt's keys, a 2xx status,
+ * reported usage (a header integer, never null coerced to 0), a request id, an MP3 type, the returned bytes (length, size range and
+ * hash) and the estimate priced from that reported usage. A saved success is admissible only if the live transport could have emitted it.
+ */
+export function narrationSuccessReceipt(wire: NarrationWire, receipt: unknown, audio: Buffer) {
+  const parsed = receiptSchema.safeParse(receipt);
+  if (!parsed.success) return false;
+  const r = parsed.data;
+  return r.status !== null && r.status >= 200 && r.status <= 299 && r.characterCost !== null && r.characterCost <= 999_999_999 &&
+    !!r.requestId && /^audio\/mpeg/.test(r.contentType ?? '') && r.bytes === audio.length &&
+    audio.length >= NARRATION_AUDIO_BYTES.minimum && audio.length <= NARRATION_AUDIO_BYTES.maximum && r.audioSha256 === sha(audio) &&
+    r.estimatedMicroUsd === narrationCostMicroUsd(wire, r.characterCost);
+}
+/** An HTTP error body, read up to the bound. Null when it is longer or cannot be read (ambiguous evidence). */
+async function readErrorBody(response: Response): Promise<Buffer | null> {
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader(), chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks);
+      total += value.length;
+      if (total > NARRATION_ERROR_BODY_LIMIT) { await reader.cancel().catch(() => {}); return null; }
+      chunks.push(value);
+    }
+  } catch { return null; }
+}
 /** The ElevenLabs key from the existing key file, read only when a claimed call invokes it. */
 export function elevenLabsKeyReader(file: string) {
   return () => {
@@ -91,13 +123,20 @@ export function createNarrationTransport(args: { key: () => string; fetch?: type
     receipt.contentType = response.headers.get('content-type')?.slice(0, 100) ?? null;
     receipt.characterCost = /^\d{1,9}$/.test(cost) ? Number(cost) : null;
     receipt.estimatedMicroUsd = receipt.characterCost === null ? null : narrationCostMicroUsd(wire, receipt.characterCost);
-    if (!response.ok) return stop('narration_http');
+    if (!response.ok) {
+      // The error body is read (bounded) so returned media is never mistaken for an error-only response: `bytes` is its length and
+      // `audioSha256` its hash unless it is positively a text error document or empty. An oversized or unreadable body leaves both null.
+      const body = await readErrorBody(response);
+      if (body) { receipt.bytes = body.length; if (!narrationErrorDocument(receipt.contentType, body)) receipt.audioSha256 = sha(body); }
+      return stop('narration_http');
+    }
     if (receipt.characterCost === null) return stop('narration_usage_unknown');
     if (!receipt.requestId) return stop('narration_request_id');
     let audio: Buffer;
     try { audio = Buffer.from(await response.arrayBuffer()); } catch { return stop('narration_body'); }
     receipt.bytes = audio.length; receipt.audioSha256 = sha(audio);
-    if (audio.length < 1000 || audio.length > 10_000_000 || !/^audio\/mpeg/.test(receipt.contentType ?? '')) return stop('narration_audio_invalid');
+    if (audio.length < NARRATION_AUDIO_BYTES.minimum || audio.length > NARRATION_AUDIO_BYTES.maximum || !/^audio\/mpeg/.test(receipt.contentType ?? ''))
+      return stop('narration_audio_invalid');
     return { audio, receipt: { ...receipt } };
   };
 }

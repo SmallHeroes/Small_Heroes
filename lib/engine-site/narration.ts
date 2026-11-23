@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { canonicalHash } from '@/lib/canonical-json';
 import { BOOK_NARRATION, BookNarrationError, createNarrationTransport, narrationCostMicroUsd, narrationReserveMicroUsd,
-  narrationWireSchema, probeNarrationAudio, type NarrationWire } from '@/scripts/personal-book-narration';
+  narrationSuccessReceipt, narrationWireSchema, probeNarrationAudio, type NarrationWire } from '@/scripts/personal-book-narration';
 import { authorityDigest, engineOrderAuthoritySchema, engineSiteFail, EngineSiteError, type EngineOrderAuthority } from './contract';
 import { assetBytesSha256 } from './private-assets';
 import type { EngineRuntime, PreparedEngineCall } from './durable-worker';
@@ -38,7 +38,7 @@ export function engineNarrationTransientFailure(error: unknown) {
     cause instanceof EngineSiteError && cause.code === ENGINE_NARRATION_TRANSIENT;
 }
 /**
- * One page's narration. Under narration-retry/v1, a known transient HTTP failure of the page is followed by the book's single
+ * One page's narration. Under narration-retry/v2, a known transient HTTP failure of the page is followed by the book's single
  * exact-wire repeat (replays settle both from their receipts). Every other error, and a failed repeat, propagates unchanged.
  */
 export async function callEngineNarration(runtime: EngineRuntime, authority: EngineOrderAuthority, wire: NarrationWire, ports: EngineNarrationPorts) {
@@ -59,11 +59,15 @@ export function prepareEngineNarration(a: EngineOrderAuthority, input: Narration
   if (!authority.entitlements.narration || !slot || reserve > slot.maximumMicroUsd) engineSiteFail('engine_narration_reservation');
   return { wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: slot.maximumMicroUsd }, requiredMs: 185_000,
     admitSaved(answer) {
-      const raw = answer.raw as any, output = answer.output as any, receipt = raw.receipt;
-      if (raw.wireSha256 !== canonicalHash(wire) || !receipt?.requestId || typeof output?.b64 !== 'string' ||
-          receipt.audioSha256 !== output.audioSha256 || assetBytesSha256(Buffer.from(output.b64, 'base64')) !== output.audioSha256 ||
-          receipt.estimatedMicroUsd !== answer.estimatedMicroUsd || receipt.estimatedMicroUsd !== narrationCostMicroUsd(narration, receipt.characterCost) ||
-          receipt.characterCost > narration.body.text.length * BOOK_NARRATION.reserveFactor) engineSiteFail('engine_saved_narration_invalid');
+      // Admitted only as the live transport and execute() below emit a success (Codex F8): this wire, the exact MP3 bytes, the transport's
+      // full success receipt with REPORTED usage (never a null coerced to 0), usage within the page's reservation, and the settled estimate.
+      const raw = answer.raw as any, output = answer.output as any;
+      const audio = typeof output?.b64 === 'string' ? Buffer.from(output.b64, 'base64') : null;
+      if (!raw || typeof raw !== 'object' || JSON.stringify(Object.keys(raw).sort()) !== '["receipt","wireSha256"]' ||
+          raw.wireSha256 !== canonicalHash(wire) || !audio || audio.toString('base64') !== output.b64 ||
+          assetBytesSha256(audio) !== output.audioSha256 || !narrationSuccessReceipt(narration, raw.receipt, audio) ||
+          raw.receipt.characterCost > narration.body.text.length * BOOK_NARRATION.reserveFactor ||
+          raw.receipt.estimatedMicroUsd !== answer.estimatedMicroUsd) engineSiteFail('engine_saved_narration_invalid');
     },
     revalidate() { if (canonicalHash({ ...wire, narration: narrationWireSchema.parse(input) }) !== canonicalHash(wire)) engineSiteFail('engine_narration_wire_changed'); },
     async execute(pending, signal, assertDispatch) {
@@ -81,8 +85,9 @@ export function prepareEngineNarration(a: EngineOrderAuthority, input: Narration
           raw: { receipt, wireSha256: canonicalHash(wire) }, estimatedMicroUsd: narrationCostMicroUsd(narration, receipt.characterCost) } };
       } catch (error) {
         if (error instanceof BookNarrationError) receipt = error.receipt;
-        // A received transient HTTP status without audio or usage: under the opt-in the raw values are kept (usage unknown) in a versioned
-        // receipt bound to this wire. Eligibility is re-derived from it (narrationTransientEvidence); the meter carries the conservative debit.
+        // A received transient HTTP status whose read error body is positively not audio, without usage: under the opt-in the raw values
+        // are kept (usage unknown) in a versioned receipt bound to this wire. Eligibility is re-derived from it (narrationTransientEvidence);
+        // the meter carries the conservative debit. Returned media, an unread or oversized body and every other case keep the unknown hold.
         const transient = { output: null, usable: false as const, estimatedMicroUsd: null, narrationTransient: true as const,
           raw: { version: NARRATION_TRANSIENT_RECEIPT, receipt, failed: true, transientHttp: true, wireSha256: canonicalHash(wire) } };
         if (authority.narrationRetryPolicy === NARRATION_RETRY_POLICY && error instanceof BookNarrationError &&
