@@ -5,7 +5,26 @@ import { ROUTES } from '@/lib/routes';
 import type { HostedLocationsHold } from '@/lib/engine-site/hosted-locations-policy';
 
 type Status = { status: string; readerUrl: string | null; pdfUrl: string | null; bookSha256?: string; reviewUrl?: string;
-  locationsSheetHold?: HostedLocationsHold };
+  locationsSheetHold?: HostedLocationsHold; entitiesSheetHold?: HostedLocationsHold };
+const entitiesHoldText: Record<HostedLocationsHold['reason'], string> = {
+  material: 'הביקורת זיהתה בעיה מהותית בעיצוב של הדמויות או החפצים.',
+  uncertain: 'הביקורת לא הצליחה לאמת פרט שנדרש בעיצוב הדמויות או החפצים.',
+  safety: 'הביקורת זיהתה בעיית בטיחות בתמונה.',
+  invalid_review: 'לא התקבלה ביקורת תקפה שמתאימה לאיור ולדרישות הסיפור.',
+  budget: 'התקציב שנותר אינו מספיק לתיקון דף הדמויות והחפצים ולביקורת עליו.',
+  unchanged_image: 'התיקון החזיר את אותה תמונה, והממצא המקורי עדיין דורש פתרון.',
+};
+function SheetHold({ id, title, hold, text }: { id: string; title: string; hold: HostedLocationsHold;
+  text: Record<HostedLocationsHold['reason'], string> }) {
+  return <section aria-labelledby={id}>
+    <h2 id={id}>{title} {hold.attempt === 1 ? 'לאחר תיקון' : 'בבדיקה הראשונה'}</h2>
+    <p>{text[hold.reason]}</p>
+    {hold.findings.length > 0 && <ul>
+      {hold.findings.map((finding, index) =>
+        <li key={index}><bdi>{finding.requirement}</bdi> · <bdi>{finding.note}</bdi></li>)}
+    </ul>}
+  </section>;
+}
 const locationsHoldText: Record<HostedLocationsHold['reason'], string> = {
   material: 'הביקורת זיהתה בעיה מהותית בעיצוב או ברצף של המקומות.',
   uncertain: 'הביקורת לא הצליחה לאמת פרט שנדרש כדי להבין את הסצנה.',
@@ -41,14 +60,8 @@ export function PersonalOrderStatus({ orderId, preview, simulatedPayment }: { or
           : <p role="status">{simulatedPayment
             ? 'אנחנו מכינים את ספר הבדיקה. כשהספר יהיה מוכן, הקישור לקריאה ולהאזנה יופיע כאן.'
             : 'אנחנו מכינים את הסיפור והאיורים שלכם. כשהספר יהיה מוכן, נשלח לכם קישור באימייל. אפשר לחזור לכאן בהמשך.'}</p>}
-    {value?.locationsSheetHold && <section aria-labelledby="locations-hold">
-      <h2 id="locations-hold">דף המקומות {value.locationsSheetHold.attempt === 1 ? 'לאחר תיקון' : 'בבדיקה הראשונה'}</h2>
-      <p>{locationsHoldText[value.locationsSheetHold.reason]}</p>
-      {value.locationsSheetHold.findings.length > 0 && <ul>
-        {value.locationsSheetHold.findings.map((finding, index) =>
-          <li key={index}><bdi>{finding.requirement}</bdi> · <bdi>{finding.note}</bdi></li>)}
-      </ul>}
-    </section>}
+    {value?.entitiesSheetHold && <SheetHold id="entities-hold" title="דף הדמויות והחפצים" hold={value.entitiesSheetHold} text={entitiesHoldText} />}
+    {value?.locationsSheetHold && <SheetHold id="locations-hold" title="דף המקומות" hold={value.locationsSheetHold} text={locationsHoldText} />}
     {preview && value?.bookSha256 && <p>תצוגת מפעיל · גרסת הספר: <code>{value.bookSha256}</code></p>}
   </main>;
 }

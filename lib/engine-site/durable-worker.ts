@@ -33,6 +33,7 @@ const checkpointSchema = z.object({
   phase: z.enum(['story', 'native', 'materialize', 'accept', 'held', 'operator', 'done']),
   progressAt: z.number().int().positive().optional(),
   locationsSheetHold: hostedLocationsHoldSchema.optional(),
+  entitiesSheetHold: hostedLocationsHoldSchema.optional(),
   recovery: z.object({ failures: z.number().int().nonnegative(), nextAt: z.number().int().nonnegative(),
     resumePhase: z.enum(['story','native','materialize','accept']).optional() }).strict().optional(),
   /** The original exception behind the latest held write (stop code in lastError); progress clears it. */

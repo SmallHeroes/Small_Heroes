@@ -8,6 +8,7 @@ import type { SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audit
 import { engineSiteFail } from './contract';
 import { enginePictureBookReview } from './current-engine-policy';
 import { HOSTED_LOCATIONS_REPAIR_PARENT } from './hosted-locations-policy';
+import { HOSTED_ENTITIES_REPAIR_PARENT } from './hosted-entities-policy';
 import { createEngineNativeRecipe } from './native-recipe';
 import { engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
@@ -107,12 +108,17 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
             (!book.saved?.sheet_locations || !prior.saved?.sheet_locations ||
               canonicalHash(book.saved.sheet_locations) !== canonicalHash(prior.saved.sheet_locations)))
           engineSiteFail('engine_readmission_locations_sheet_changed');
+        if (checkpoint.authority.hostedEntitiesRepairPolicy &&
+            (!book.saved?.sheet_entities || !prior.saved?.sheet_entities ||
+              canonicalHash(book.saved.sheet_entities) !== canonicalHash(prior.saved.sheet_entities)))
+          engineSiteFail('engine_readmission_entities_sheet_changed');
         final = book.pages; return;
       }
       const prior = await load(name);
       if (prior !== null && canonicalHash(value) !== canonicalHash(prior)) engineSiteFail('engine_readmission_output_changed');
       if (name === 'prepared_source' && prior === null) engineSiteFail('engine_readmission_source_missing');
       if (name === HOSTED_LOCATIONS_REPAIR_PARENT && prior === null) engineSiteFail('engine_readmission_locations_parent_missing');
+      if (name === HOSTED_ENTITIES_REPAIR_PARENT && prior === null) engineSiteFail('engine_readmission_entities_parent_missing');
     },
     async advance(phase) { checkpoint.phase = phase; },
   };

@@ -14,6 +14,7 @@ import { engineQaRequired, engineQaScope } from './qa-order-policy';
 import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, ENGINE_HOSTED_RESPONSES_WAIT_POLICY, CUSTOMER_STORYBOARD_REPAIR_STEPS, usesBoundPageRetry, usesCorrectedLocationSpatialDirection, usesTypedCustomerCorrections, type EngineCurrentVersion } from './current-engine-policy';
 import { engineImageModelPolicySchema } from './image-model-policy';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_REPAIR_STEPS } from './hosted-locations-policy';
+import { ENGINE_HOSTED_ENTITIES_REPAIR, HOSTED_ENTITIES_REPAIR_STEPS } from './hosted-entities-policy';
 import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
 import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAIR_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP } from './storyboard-binding-policy';
 import { LOCATION_SHEET_PROJECTION_V2 } from '@/lib/personal-wizard/location-sheet-projection';
@@ -39,6 +40,7 @@ export const engineSpendPolicySchema = z.object({
     version: z.enum(ENGINE_CURRENT_VERSIONS), imageModelPolicy: engineImageModelPolicySchema,
     hostedResponsesWaitPolicy: z.literal(ENGINE_HOSTED_RESPONSES_WAIT_POLICY).optional(),
     hostedLocationsRepairPolicy: z.literal(ENGINE_HOSTED_LOCATIONS_REPAIR).optional(),
+    hostedEntitiesRepairPolicy: z.literal(ENGINE_HOSTED_ENTITIES_REPAIR).optional(),
     materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(),
     storyComparisonPolicy: z.literal(STORY_COMPARISON_IMPACT_V1).optional(),
     storyContentRepairPolicy: z.literal(STORY_CONTENT_REPAIR_POLICY).optional(),
@@ -52,7 +54,7 @@ export type EngineSpendPolicy = z.infer<typeof engineSpendPolicySchema>;
 /** Exact authority fields a policy's profile adds to every new order (the profile names its own bundle version). */
 export function engineProfileAuthority(policy: EngineSpendPolicy) {
   if (!policy.engineProfile) return {};
-  const { hostedResponsesWaitPolicy, hostedLocationsRepairPolicy, materialFunctionPolicy, storyComparisonPolicy, storyContentRepairPolicy,
+  const { hostedResponsesWaitPolicy, hostedLocationsRepairPolicy, hostedEntitiesRepairPolicy, materialFunctionPolicy, storyComparisonPolicy, storyContentRepairPolicy,
     storyComparisonOutputRetryPolicy, savedPageRecoveryPolicy, storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy } = policy.engineProfile;
   return { currentEngine: policy.engineProfile.version, authorTransport: ENGINE_AUTHOR_BATCH,
     responseSchemaPolicy: ENGINE_RESPONSE_SCHEMA_POLICY, storyboardBindingPolicy: ENGINE_STORYBOARD_BINDING,
@@ -60,6 +62,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
     imageModelPolicy: { ...policy.engineProfile.imageModelPolicy },
     ...(hostedResponsesWaitPolicy ? { hostedResponsesWaitPolicy } : {}),
     ...(hostedLocationsRepairPolicy ? { hostedLocationsRepairPolicy } : {}),
+    ...(hostedEntitiesRepairPolicy ? { hostedEntitiesRepairPolicy } : {}),
     ...(materialFunctionPolicy ? { materialFunctionPolicy } : {}),
     ...(storyComparisonPolicy ? { storyComparisonPolicy } : {}),
     ...(storyContentRepairPolicy ? { storyContentRepairPolicy } : {}),
@@ -71,7 +74,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
 /** `currentEngine`: the bundle's slots (`true` is v1). The typed correction bundles replace the legacy prep_storyboard_0 pair. */
 export function engineRecipeSteps(options?: { initialStoryboardRecovery?: true; currentEngine?: true | EngineCurrentVersion;
   hostedLocationsRepairPolicy?: typeof ENGINE_HOSTED_LOCATIONS_REPAIR; storyContentRepairPolicy?: typeof STORY_CONTENT_REPAIR_POLICY;
-  storyComparisonOutputRetryPolicy?: typeof STORY_COMPARISON_OUTPUT_RETRY_POLICY }) {
+  storyComparisonOutputRetryPolicy?: typeof STORY_COMPARISON_OUTPUT_RETRY_POLICY; hostedEntitiesRepairPolicy?: typeof ENGINE_HOSTED_ENTITIES_REPAIR }) {
   const steps: { id: string; maximumMicroUsd: number }[] = [];
   const add = (id: string, maximumMicroUsd: number) => steps.push({ id, maximumMicroUsd });
   const boundRepair = usesTypedCustomerCorrections({ purpose: 'customer',
@@ -93,6 +96,8 @@ export function engineRecipeSteps(options?: { initialStoryboardRecovery?: true; 
   PREPARATION_STEPS.forEach((id, i) => { if (!(boundRepair && i < 2)) add(id, PREPARATION_SLOTS[i]); });
   if (options?.hostedLocationsRepairPolicy)
     for (const step of HOSTED_LOCATIONS_REPAIR_STEPS) add(step.id, step.maximumMicroUsd);
+  if (options?.hostedEntitiesRepairPolicy)
+    for (const step of HOSTED_ENTITIES_REPAIR_STEPS) add(step.id, step.maximumMicroUsd);
   if(options?.initialStoryboardRecovery){add('initial_storyboard_repair_1',LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD);add('initial_storyboard_repair_1_review',PREPARATION_SLOTS[1]);}
   if(options?.currentEngine){
     for(const step of CUSTOMER_STORYBOARD_REPAIR_STEPS){add(step,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD);add(`${step}_review`,PREPARATION_SLOTS[1]);}
@@ -121,6 +126,7 @@ export function engineRecipeSteps(options?: { initialStoryboardRecovery?: true; 
 }
 export const engineOrderSteps = (policy: EngineSpendPolicy) => engineRecipeSteps(policy.engineProfile ? {
   currentEngine: policy.engineProfile.version, hostedLocationsRepairPolicy: policy.engineProfile.hostedLocationsRepairPolicy,
+  hostedEntitiesRepairPolicy: policy.engineProfile.hostedEntitiesRepairPolicy,
   storyContentRepairPolicy: policy.engineProfile.storyContentRepairPolicy,
   storyComparisonOutputRetryPolicy: policy.engineProfile.storyComparisonOutputRetryPolicy,
 } : undefined);
@@ -157,6 +163,9 @@ export function configuredEngineSpendPolicy(env: Readonly<Record<string, string 
   if (policy.engineProfile?.hostedLocationsRepairPolicy && (!policy.qaWorkerDispatch ||
       !usesCorrectedLocationSpatialDirection({ currentEngine: policy.engineProfile.version })))
     engineSiteFail('engine_hosted_locations_repair_scope');
+  if (policy.engineProfile?.hostedEntitiesRepairPolicy && (!policy.qaWorkerDispatch || engineOrderSteps(policy).length > policy.maximumCalls ||
+      HOSTED_ENTITIES_REPAIR_STEPS.reduce((total, step) => total + step.maximumMicroUsd, 0) > policy.maximumMicroUsd))
+    engineSiteFail('engine_hosted_entities_repair_scope');
   const deployed = env.VERCEL_GIT_COMMIT_SHA ?? env.ENGINE_SITE_SOURCE_REVISION;
   if (deployed !== policy.sourceRevision) engineSiteFail('engine_runtime_revision_mismatch');
   return policy;
@@ -174,7 +183,7 @@ export function assertEnginePolicyCurrent(authority: EngineOrderAuthority, env: 
   if (authority.policySha256 !== enginePolicyDigest(policy) || authority.sourceRevision !== policy.sourceRevision)
     engineSiteFail('engine_runtime_policy_changed');
   const profile = engineProfileAuthority(policy) as Record<string, unknown>;
-  for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy', 'hostedResponsesWaitPolicy', 'hostedLocationsRepairPolicy', 'materialFunctionPolicy', 'storyComparisonPolicy', 'storyContentRepairPolicy', 'storyComparisonOutputRetryPolicy', 'savedPageRecoveryPolicy', 'storyboardRequirementShapePolicy', 'storyboardRefusalRepairPolicy'] as const)
+  for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy', 'hostedResponsesWaitPolicy', 'hostedLocationsRepairPolicy', 'hostedEntitiesRepairPolicy', 'materialFunctionPolicy', 'storyComparisonPolicy', 'storyContentRepairPolicy', 'storyComparisonOutputRetryPolicy', 'savedPageRecoveryPolicy', 'storyboardRequirementShapePolicy', 'storyboardRefusalRepairPolicy'] as const)
     if (canonicalHash(authority[key] ?? null) !== canonicalHash(profile[key] ?? null)) engineSiteFail('engine_runtime_policy_changed');
   digestSchema.parse(authority.policySha256);
 }

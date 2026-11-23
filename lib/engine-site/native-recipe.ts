@@ -6,6 +6,9 @@ import sharp from 'sharp';
 import { z } from 'zod';
 import { holdHostedLocations, repairHostedLocations } from './hosted-locations-repair';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW } from './hosted-locations-policy';
+import { HOSTED_ENTITIES_EDIT, HOSTED_ENTITIES_REVIEW } from './hosted-entities-policy';
+import { HOSTED_ENTITIES_SPEC, holdHostedEntities, hostedEntitiesCorrection } from './hosted-entities-repair';
+import { repairHostedSheet } from './hosted-sheet-repair';
 import { zodTextFormat } from 'openai/helpers/zod';
 import type { GenerateGPTImageInput, BookDesignReferenceRole } from '@/lib/generate-image';
 import { canonicalJson } from '@/lib/personal-wizard/request-acceptance';
@@ -379,6 +382,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         const hostedRepair = role === 'locations' && authority.hostedLocationsRepairPolicy === ENGINE_HOSTED_LOCATIONS_REPAIR;
         if (hostedRepair && (repair || !spatial || !sheets.entities))
           engineSiteFail('engine_hosted_locations_repair_scope');
+        const hostedEntities = role === 'entities' && HOSTED_ENTITIES_SPEC.enabled(authority);
+        if (hostedEntities && (repair || locationCap || args.currentLocationsRepair))
+          engineSiteFail('engine_hosted_entities_repair_scope');
         const spatialRedraw=args.currentLocationsRepair?.boundary==='locations-spatial-direction'&&role==='locations';
         const spatialCorrection=correctedSpatial&&!!args.currentLocationsRepair&&role==='locations';
         const nextAttempt=repair?(args.currentLocationsRepair ? localCurrentLocationAttempt(localCurrentTransition(args.currentLocationsRepair.boundary).index) :
@@ -421,6 +427,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
             assessed = assessAuditionReview(raw, image.imageSha, context.contextSha, context.requirementIds);
           } catch (error) {
             if (hostedRepair) holdHostedLocations(runtime, index === 1 ? 1 : 0, 'invalid_review');
+            if (hostedEntities) holdHostedEntities(runtime, index === 1 ? 1 : 0, 'invalid_review');
             throw error;
           }
           const attempt: AuditionAttempt = { attempt: index, candidate: image, ...assessed, status: 'unavailable' };
@@ -430,6 +437,17 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         };
         const first = await reviewSheet(`${step}_qa`, candidate, nextAttempt);
         const attempts = [first];
+        if (hostedEntities && first.status !== 'qa_supported') {
+          // One focused edit of the exact saved sheet (same drawing data plus source-derived obligations), then one fresh review.
+          attempts.push(await repairHostedSheet(HOSTED_ENTITIES_SPEC, {
+            db: args.db, runtime, first, contextSha: context.contextSha,
+            sourceDigest: book.sourceDigest, storyboardDigest: book.storyboardDigest, child, companion,
+            edit: (_requirements, findings) => render(HOSTED_ENTITIES_EDIT,
+              direction + '\n' + hostedEntitiesCorrection(designs.entities, findings), [candidate, child, companion], 'book_design',
+              ['rejected_edit_target', 'child_design_authority', 'companion_design_authority']),
+            review: edited => reviewSheet(HOSTED_ENTITIES_REVIEW, edited, 1),
+          }));
+        }
         if (hostedRepair && first.status !== 'qa_supported') {
           attempts.push(await repairHostedLocations({
             db: args.db, runtime, first, contextSha: context.contextSha,

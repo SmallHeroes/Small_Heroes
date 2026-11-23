@@ -69,6 +69,9 @@ export async function GET() {
       ...(policy.engineProfile?.hostedLocationsRepairPolicy ? {
         hostedLocationsRepairPolicy: policy.engineProfile.hostedLocationsRepairPolicy,
       } : {}),
+      ...(policy.engineProfile?.hostedEntitiesRepairPolicy ? {
+        hostedEntitiesRepairPolicy: policy.engineProfile.hostedEntitiesRepairPolicy,
+      } : {}),
       ...(policy.engineProfile?.hostedResponsesWaitPolicy ? {
         hostedResponsesWaitPolicy: policy.engineProfile.hostedResponsesWaitPolicy,
         hostedResponsesWaitSeconds: ENGINE_HOSTED_RESPONSES_WAIT_MS / 1000,
