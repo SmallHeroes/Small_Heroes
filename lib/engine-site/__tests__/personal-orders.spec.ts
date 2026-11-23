@@ -97,6 +97,21 @@ describe('dedicated QA Wizard intake', () => {
       .rejects.toThrow('engine_qa_order_limit_reached');
   });
 
+  // Codex QA G1: the protected proof opens exactly one slot beside the ten retained QA orders (cap 11).
+  it('with ten retained QA sessions and cap 11, admits exactly one new draft, replays it idempotently and refuses the next', async () => {
+    for (let n = 0; n < 10; n++)
+      await pg.query('INSERT INTO "WizardSession" (id,"sessionId",data) VALUES ($1,$2,$3)',
+        [randomUUID(), 'engine-site-qa-order/v2/' + n.toString(16).padStart(64, '0'), JSON.stringify({ historical: n })]);
+    vi.stubEnv('ENGINE_SITE_QA_MAX_ORDERS', '11');
+    const draft = { ...syntheticEngineOrderInput('dad_v2', 'd_synthetic0011'), fictionalQa: true as const };
+    const first = await createEnginePersonalOrder(db, draft, parent, options);
+    expect(first).toMatchObject({ orderId: expect.any(String) });
+    expect(await createEnginePersonalOrder(db, draft, parent, options)).toMatchObject({ orderId: first.orderId, replay: true });
+    await expect(createEnginePersonalOrder(db, { ...syntheticEngineOrderInput('dad_v2', 'd_synthetic0012'), fictionalQa: true }, parent, options))
+      .rejects.toThrow('engine_qa_order_limit_reached');
+    expect((await pg.query('SELECT id FROM "Order"')).rows).toEqual([{ id: first.orderId }]);
+  });
+
   it('refuses missing declaration, wrong voice and photo intake before any write', async () => {
     const dad = syntheticEngineOrderInput('dad_v2');
     const invalid = [dad, { ...syntheticEngineOrderInput(), fictionalQa: true },

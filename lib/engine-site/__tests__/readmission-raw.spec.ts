@@ -26,10 +26,11 @@ import { parseEngineCheckpoint, type EngineProviderResult } from '../durable-wor
 import { persistEnginePrivateAsset, assetBytesSha256 } from '../private-assets';
 import { reserveEngineCall, settleEngineCall } from '../order-meter';
 import { prepareEngineNarration } from '../narration';
-import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT } from '../narration-retry-policy';
+import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT, NARRATION_TRANSIENT_RECEIPT } from '../narration-retry-policy';
 const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
 afterEach(async () => { producer.observe = undefined; for (const s of stores.splice(0)) await s.pg.close(); });
-async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutoff?: 'comparison' | 'page', narrationFailure?: { page: number; retried: boolean }) {
+async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutoff?: 'comparison' | 'page',
+  narrationFailure?: { page: number; retried: boolean; status?: number; receipt?: 'other_wire' | 'malformed' }) {
   const policy = JSON.parse(syntheticEngineActivationEnv().ENGINE_SITE_SPEND_POLICY!);
   if (cutoff || narrationFailure) policy.engineProfile = { version: ENGINE_CURRENT_CUSTOMER_V9, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
     imageModelPolicy: { version: ENGINE_IMAGE26_POLICY, model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
@@ -106,10 +107,13 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
     const narrated = { output: { b64: audio.toString('base64'), audioSha256 }, raw: { wireSha256: canonicalHash(plan.wire),
       receipt: { requestId: `synthetic_${n}`, audioSha256, characterCost: characters, estimatedMicroUsd: cost } }, estimatedMicroUsd: cost };
     if (narrationFailure?.page === n) {
-      // The page's first narration received a 503 without audio; the book's single retry slot repeated the exact wire.
-      await record(`narration_${n}`, { output: null, usable: false, narrationTransient: true, estimatedMicroUsd: cost,
-        raw: { receipt: { status: 503, characterCost: null, requestId: null, contentType: 'application/json', bytes: null, audioSha256: null,
-          estimatedMicroUsd: null }, failed: true, transientHttp: true } }, plan.wire, 'narration');
+      // The page's first narration received a status without audio or usage (usage stays unknown); the book's single retry slot
+      // repeated the exact wire. Every saved flag is coherent; only the raw receipt varies.
+      const receipt = { status: narrationFailure.status ?? 503, characterCost: null, requestId: null, contentType: 'application/json', bytes: null,
+        audioSha256: null, estimatedMicroUsd: null, ...(narrationFailure.receipt === 'malformed' ? { characterCost: 12 } : {}) };
+      await record(`narration_${n}`, { output: null, usable: false, narrationTransient: true, estimatedMicroUsd: null,
+        raw: { version: NARRATION_TRANSIENT_RECEIPT, receipt, failed: true, transientHttp: true,
+          wireSha256: narrationFailure.receipt === 'other_wire' ? canonicalHash({ other: true }) : canonicalHash(plan.wire) } }, plan.wire, 'narration');
       if (narrationFailure.retried) await record(NARRATION_RETRY_SLOT.id, narrated, plan.wire);
     } else await record(`narration_${n}`, narrated, plan.wire);
     bookPages.push({ text, image: { sha256: imageSha }, audio: { sha256: audioSha256 } });
@@ -163,6 +167,20 @@ describe('Q5/Q11 actual raw-evidence admission (producer/compiler boundary isola
     await expect(admitEngineBookEvidence(s.db, s.storage, s.context)).resolves.toHaveLength(9);
     // Without the repeat the failure is uncovered: the real meter refuses every later page's claim.
     await expect(fixture(false, false, undefined, { page: 4, retried: false })).rejects.toThrow('engine_previous_call_unresolved_or_failed');
+  }, 120_000);
+
+  // Codex QA F6 reproducer and acceptance: eligibility is re-derived from the saved raw receipt and wire, never the coherent flags alone.
+  it.each([
+    ['a permanent 401', { status: 401 }],
+    ['a permanent 403', { status: 403 }],
+    ['a receipt bound to another wire', { receipt: 'other_wire' as const }],
+    ['a receipt that reports usage', { receipt: 'malformed' as const }],
+  ])('rejects %s even when both saved flags agree', async (_label, variant) => {
+    const s = await fixture(false, false, undefined, { page: 4, retried: true, ...variant });
+    const admitted = await admitEngineBookEvidence(s.db, s.storage, s.context).then(
+      pages => ({ admittedPages: pages.length, errorCode: null }),
+      (error: unknown) => ({ admittedPages: 0, errorCode: (error as { code?: string }).code ?? String(error) }));
+    expect(admitted).toEqual({ admittedPages: 0, errorCode: 'engine_readmission_receipt_changed' });
   }, 120_000);
 
   // Codex QA F4 reproducer and its acceptance: a redrawn frame is re-derived even without a re-ask, keyed by its claim, and the

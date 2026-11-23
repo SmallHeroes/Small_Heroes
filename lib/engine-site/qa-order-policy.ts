@@ -21,10 +21,12 @@ export const engineQaFakePaymentId = (orderId: string) => `qa_fake:${orderId}`;
 export function isEngineQaSessionId(sessionId: string | null | undefined) {
   return sessionId === ENGINE_QA_SESSION_ID || (typeof sessionId === 'string' && /^engine-site-qa-order\/v2\/[a-f0-9]{64}$/.test(sessionId));
 }
-/** Explicit count of fictional QA orders this staging database may hold (default one). */
+/** Upper bound of the explicit QA order count. The history of old QA orders counts against it, so a new slot needs headroom. */
+export const ENGINE_QA_MAX_ORDERS_LIMIT = 20;
+/** Explicit count of fictional QA orders this staging database may hold (default one; anything else out of bounds is one). */
 export function engineQaMaxOrders(env: Env = process.env) {
   const value = Number(env.ENGINE_SITE_QA_MAX_ORDERS ?? '1');
-  return Number.isInteger(value) && value >= 1 && value <= 10 ? value : 1;
+  return Number.isInteger(value) && value >= 1 && value <= ENGINE_QA_MAX_ORDERS_LIMIT ? value : 1;
 }
 
 export function engineQaScope(env: Env = process.env) {

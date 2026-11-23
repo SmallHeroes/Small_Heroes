@@ -14,7 +14,7 @@ import { engineFailureDiagnosis, engineFailureDiagnosisSchema } from './failure-
 import { createLogger } from '@/lib/logger';
 import { pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep } from './story-comparison-retry-policy';
-import { ENGINE_NARRATION_TRANSIENT, NARRATION_RETRY_POLICY, isNarrationPageStep } from './narration-retry-policy';
+import { ENGINE_NARRATION_TRANSIENT, NARRATION_RETRY_POLICY, isNarrationPageStep, narrationTransientEvidence } from './narration-retry-policy';
 
 const logger = createLogger({ subsystem: 'engine-site-worker' });
 
@@ -49,18 +49,22 @@ export type EngineProviderResult = { output: unknown; raw: unknown; estimatedMic
   usage?: { inputTokens: number; outputTokens: number }; model?: string; usable?: boolean; responsesOutputLimit?: true;
   /** narration-retry/v1: a received transient HTTP status without audio (prepareEngineNarration). */
   narrationTransient?: true };
+/** `narrationTransient`: the caller's re-derived classification (recoverableResponseFailure), never the stored flag alone. */
 export function engineUnusableResult(code: 'engine_worker_provider_result_unusable' | 'engine_worker_saved_result_unusable',
-  result: EngineProviderResult) {
+  result: EngineProviderResult, narrationTransient = false) {
   const error = new EngineSiteError(code);
-  if (result.narrationTransient) return Object.assign(error, { cause: new EngineSiteError(ENGINE_NARRATION_TRANSIENT) });
+  if (narrationTransient) return Object.assign(error, { cause: new EngineSiteError(ENGINE_NARRATION_TRANSIENT) });
   return result.responsesOutputLimit ? Object.assign(error, { cause: new EngineSiteError(ENGINE_RESPONSES_OUTPUT_LIMIT) }) : error;
 }
 
-export function recoverableResponseFailure(authority: EngineOrderAuthority, step: string, completed: boolean, result: EngineProviderResult | undefined) {
-  if (completed || result?.usable !== false ||
-      typeof result.estimatedMicroUsd !== 'number' || !Number.isSafeInteger(result.estimatedMicroUsd) || result.estimatedMicroUsd < 0) return {};
+/** A failure the engine may follow with its bounded repeat. Narration eligibility is re-derived from the raw receipt and exact wire. */
+export function recoverableResponseFailure(authority: EngineOrderAuthority, step: string, completed: boolean, result: EngineProviderResult | undefined,
+  wireSha256?: string) {
+  if (completed || result?.usable !== false) return {};
   if (result.narrationTransient === true)
-    return authority.narrationRetryPolicy === NARRATION_RETRY_POLICY && isNarrationPageStep(step) ? { narrationTransientFailure: true as const } : {};
+    return authority.narrationRetryPolicy === NARRATION_RETRY_POLICY && isNarrationPageStep(step) && narrationTransientEvidence(result, wireSha256)
+      ? { narrationTransientFailure: true as const } : {};
+  if (typeof result.estimatedMicroUsd !== 'number' || !Number.isSafeInteger(result.estimatedMicroUsd) || result.estimatedMicroUsd < 0) return {};
   if (result.responsesOutputLimit !== true) return {};
   if (authority.storyComparisonOutputRetryPolicy && isStoryComparisonStep(step)) return { comparisonOutputLimit: true as const };
   if (authority.savedPageRecoveryPolicy && pageReviewRetrySlot(step)) return { pageReviewOutputLimit: true as const };
@@ -216,12 +220,13 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       if (prior?.resultAssetId) {
         const saved = await readJson(prior.resultAssetId);
         if (saved.wireSha256 !== wireSha256 || typeof saved.completed !== 'boolean') engineSiteFail('engine_worker_saved_result_invalid');
+        const replayed = recoverableResponseFailure(authority, step, saved.completed, saved.result, wireSha256);
         await settleEngineCall(db, { authority, step, wireSha256, completed: saved.completed,
           estimatedMicroUsd: saved.result.estimatedMicroUsd, receiptSha256: valueHash(saved), privateResultAssetId: prior.resultAssetId,
-          ...recoverableResponseFailure(authority, step, saved.completed, saved.result) });
+          ...replayed });
         if (!prior.settled) { prior.settled = true; progress(); await persist(); }
-        if (saved.result.estimatedMicroUsd === null) engineSiteFail('engine_worker_provider_cost_unknown');
-        if (!saved.completed) throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result);
+        if (saved.result.estimatedMicroUsd === null && !replayed.narrationTransientFailure) engineSiteFail('engine_worker_provider_cost_unknown');
+        if (!saved.completed) throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result, !!replayed.narrationTransientFailure);
         await plan.admitSaved?.(saved.result);
         return saved.result as EngineProviderResult;
       }
@@ -280,14 +285,15 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
           estimatedMicroUsd: answer.result.estimatedMicroUsd, receiptSha256: valueHash(saved) });
         engineSiteFail('engine_worker_private_result_persistence_failed');
       }
+      const recovery = recoverableResponseFailure(authority, step, completed, answer.result, wireSha256);
       await settleEngineCall(db, { authority, step, wireSha256, completed,
-        estimatedMicroUsd: answer.result.estimatedMicroUsd, receiptSha256: valueHash(saved), privateResultAssetId,
-        ...recoverableResponseFailure(authority, step, completed, answer.result) });
+        estimatedMicroUsd: answer.result.estimatedMicroUsd, receiptSha256: valueHash(saved), privateResultAssetId, ...recovery });
       await fence();
       checkpoint.calls[step].resultAssetId = privateResultAssetId;
       checkpoint.calls[step].settled = true; progress(); await persist();
-      if (answer.result.estimatedMicroUsd === null) engineSiteFail('engine_worker_provider_cost_unknown');
-      if (!completed) throw engineUnusableResult('engine_worker_provider_result_unusable', answer.result);
+      // Unknown usage stops here, except an evidenced transient narration failure: its debit is the meter's whole reservation.
+      if (answer.result.estimatedMicroUsd === null && !recovery.narrationTransientFailure) engineSiteFail('engine_worker_provider_cost_unknown');
+      if (!completed) throw engineUnusableResult('engine_worker_provider_result_unusable', answer.result, !!recovery.narrationTransientFailure);
       const meter = await inspectEngineOrderMeter(db, authority);
       if (meter.blocked) engineSiteFail('engine_worker_meter_blocked');
       return answer.result;

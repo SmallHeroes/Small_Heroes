@@ -166,7 +166,7 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
     const parents = [...claims.values()].filter(claim => isNarrationPageStep(claim.step) && claim.wireSha256 === narrationRetry.wireSha256);
     const original = parents.length === 1 ? results.get(parents[0].step) : undefined;
     if (authority.narrationRetryPolicy !== NARRATION_RETRY_POLICY || !original?.narrationTransientFailure || original.completed ||
-        original.estimatedMicroUsd === null || !original.privateResultAssetId)
+        original.estimatedMicroUsd !== null || !original.privateResultAssetId)
       engineSiteFail('engine_narration_retry_unbound');
     const outcome = results.get(NARRATION_RETRY_SLOT.id);
     narrationRecovered = !!nextNarrationRetry ||
@@ -177,7 +177,10 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
     const result = results.get(claim.step);
     if (!result) { accountedMicroUsd = add(accountedMicroUsd, claim.maximumMicroUsd); pendingCalls++; continue; }
     if (result.estimatedMicroUsd === null) {
-      accountedMicroUsd = add(accountedMicroUsd, claim.maximumMicroUsd); unknownCalls++;
+      // Unknown usage keeps the claim's whole reservation. An evidenced transient narration failure carries exactly that as its
+      // conservative debit; it is not an unknown call, but stays a failure only its one bound repeat can cover.
+      accountedMicroUsd = add(accountedMicroUsd, claim.maximumMicroUsd);
+      if (!result.narrationTransientFailure) unknownCalls++;
     } else {
       accountedMicroUsd = add(accountedMicroUsd, result.estimatedMicroUsd);
       knownEstimateMicroUsd = add(knownEstimateMicroUsd, result.estimatedMicroUsd);
@@ -265,7 +268,7 @@ export async function settleEngineCall(db: PrismaClient, input: {
     ...(input.narrationTransientFailure ? { narrationTransientFailure: input.narrationTransientFailure } : {}),
     ...(input.privateResultAssetId ? { privateResultAssetId: input.privateResultAssetId } : {}) });
   if (result.narrationTransientFailure && (authority.narrationRetryPolicy !== NARRATION_RETRY_POLICY || !isNarrationPageStep(result.step) ||
-      result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId))
+      result.completed || result.estimatedMicroUsd !== null || !result.privateResultAssetId))
     engineSiteFail('engine_narration_retry_evidence_invalid');
   if (result.comparisonOutputLimit && (!authority.storyComparisonOutputRetryPolicy || !isStoryComparisonStep(result.step) ||
       result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId))

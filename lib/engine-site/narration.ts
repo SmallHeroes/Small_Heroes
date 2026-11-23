@@ -8,7 +8,7 @@ import { BOOK_NARRATION, BookNarrationError, createNarrationTransport, narration
 import { authorityDigest, engineOrderAuthoritySchema, engineSiteFail, EngineSiteError, type EngineOrderAuthority } from './contract';
 import { assetBytesSha256 } from './private-assets';
 import type { EngineRuntime, PreparedEngineCall } from './durable-worker';
-import { ENGINE_NARRATION_TRANSIENT, NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT, NARRATION_TRANSIENT_STATUSES } from './narration-retry-policy';
+import { ENGINE_NARRATION_TRANSIENT, NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT, NARRATION_TRANSIENT_RECEIPT, narrationTransientEvidence } from './narration-retry-policy';
 
 export type EngineNarrationPorts = { key: () => string; fetch: typeof fetch; probe?: (bytes: Buffer) => Promise<number> };
 /** Private, ephemeral file only. Both probe and full decode must succeed; no accepted silent placeholder. */
@@ -81,13 +81,13 @@ export function prepareEngineNarration(a: EngineOrderAuthority, input: Narration
           raw: { receipt, wireSha256: canonicalHash(wire) }, estimatedMicroUsd: narrationCostMicroUsd(narration, receipt.characterCost) } };
       } catch (error) {
         if (error instanceof BookNarrationError) receipt = error.receipt;
-        // A received transient HTTP status without audio narrated nothing. Under the opt-in it settles as a known failure,
-        // priced as one full narration of the text (never lower than a possible charge), so the meter can admit one repeat.
+        // A received transient HTTP status without audio or usage: under the opt-in the raw values are kept (usage unknown) in a versioned
+        // receipt bound to this wire. Eligibility is re-derived from it (narrationTransientEvidence); the meter carries the conservative debit.
+        const transient = { output: null, usable: false as const, estimatedMicroUsd: null, narrationTransient: true as const,
+          raw: { version: NARRATION_TRANSIENT_RECEIPT, receipt, failed: true, transientHttp: true, wireSha256: canonicalHash(wire) } };
         if (authority.narrationRetryPolicy === NARRATION_RETRY_POLICY && error instanceof BookNarrationError &&
-            error.code === 'narration_http' && typeof receipt?.status === 'number' && NARRATION_TRANSIENT_STATUSES.includes(receipt.status) &&
-            receipt.audioSha256 === null && receipt.characterCost === null)
-          return { kind: 'completed', result: { output: null, usable: false, raw: { receipt, failed: true, transientHttp: true },
-            estimatedMicroUsd: narrationCostMicroUsd(narration, 0), narrationTransient: true } };
+            error.code === 'narration_http' && narrationTransientEvidence(transient, canonicalHash(wire)))
+          return { kind: 'completed', result: transient };
         return { kind: 'completed', result: { output: null, usable: false, raw: { receipt, failed: true },
           estimatedMicroUsd: typeof receipt?.estimatedMicroUsd === 'number' ? receipt.estimatedMicroUsd : null } };
       }

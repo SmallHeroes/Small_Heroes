@@ -39,14 +39,17 @@ export async function admitEngineBookEvidence(db: PrismaClient, storage: EngineP
   };
   const result = async (step: string): Promise<EngineProviderResult> => {
     const r = await readEngineCallResult(db, checkpoint.authority, step), c = checkpoint.calls[step];
-    if (!r || (!r.completed && !r.comparisonOutputLimit && !r.pageReviewOutputLimit && !r.narrationTransientFailure) || r.estimatedMicroUsd === null ||
+    // Only an evidenced transient narration failure has unknown usage; every other admitted record has a known estimate.
+    if (!r || (!r.completed && !r.comparisonOutputLimit && !r.pageReviewOutputLimit && !r.narrationTransientFailure) ||
+        (r.estimatedMicroUsd === null) !== !!r.narrationTransientFailure ||
         !r.privateResultAssetId || !c?.settled || c.wireSha256 !== r.wireSha256 || c.resultAssetId !== r.privateResultAssetId)
       engineSiteFail('engine_readmission_call_missing');
     const saved = await readJson(r.privateResultAssetId);
     if (canonicalHash(saved) !== r.receiptSha256 || saved.wireSha256 !== r.wireSha256 || saved.completed !== r.completed ||
         saved.result.estimatedMicroUsd !== r.estimatedMicroUsd) engineSiteFail('engine_readmission_receipt_changed');
     if (!r.completed) {
-      const cutoff = recoverableResponseFailure(checkpoint.authority, step, false, saved.result);
+      // Re-derived from the saved raw receipt and the settled wire; the durable classification must agree exactly.
+      const cutoff = recoverableResponseFailure(checkpoint.authority, step, false, saved.result, r.wireSha256);
       if (cutoff.comparisonOutputLimit !== r.comparisonOutputLimit || cutoff.pageReviewOutputLimit !== r.pageReviewOutputLimit ||
           cutoff.narrationTransientFailure !== r.narrationTransientFailure)
         engineSiteFail('engine_readmission_receipt_changed');
@@ -97,9 +100,9 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       if (!plan.admitSaved || canonicalHash(plan.wire) !== plan.call.wireSha256 || c?.wireSha256 !== plan.call.wireSha256)
         engineSiteFail('engine_readmission_wire_changed');
       const answer = await result(plan.call.step);
-      const cutoff = recoverableResponseFailure(checkpoint.authority, plan.call.step, answer.usable !== false, answer);
+      const cutoff = recoverableResponseFailure(checkpoint.authority, plan.call.step, answer.usable !== false, answer, plan.call.wireSha256);
       if (cutoff.comparisonOutputLimit || cutoff.pageReviewOutputLimit || cutoff.narrationTransientFailure)
-        throw engineUnusableResult('engine_worker_saved_result_unusable', answer);
+        throw engineUnusableResult('engine_worker_saved_result_unusable', answer, !!cutoff.narrationTransientFailure);
       await plan.admitSaved(answer);
       return answer;
     },
