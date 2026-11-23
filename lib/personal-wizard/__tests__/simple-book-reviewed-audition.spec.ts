@@ -1,4 +1,4 @@
-import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
 import type { SavedSheet } from '../simple-book-reviewed-audition';
 import { companionScaleAuthority } from '../companion-scale-authority';
@@ -3613,6 +3613,44 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
           reviewBudgetExhausted: true, rechecked: false, candidateSha: image('page_2_0').imageSha },
       });
       expect(h.saved.get('page_retry_2')).not.toHaveProperty('redraw');
+    });
+
+    // A correction drawing (redraw or edit) the meter refused before dispatch: the first saved frame keeps its reason, nothing more is bought.
+    it.each(['redraw', 'edit'] as const)('a refused %s drawing parks the first frame with the correction-budget reason', async kind => {
+      const { h, input } = await proofInput(within, BOOK);
+      const stop = await runNativeBookFrames({ ...input, ...redrawOptions,
+        render: async (...args) => {
+          if (args[0] === redraw) throw new ReviewedAuditionError(AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED);
+          return input.render(...args);
+        },
+        identity: async (...args) => kind === 'redraw' && args[0] === frame + '_identity' ? identity(.69) : input.identity(args[0]),
+        judge: async (...args) => {
+          const reply = await input.judge(...args);
+          return kind === 'edit' && args[0] === frame + '_qa' ? findingReply(reply, 'defect') : reply;
+        } }).then(() => 'completed', error => error.code ?? error.message);
+      expect(stop).toBe('audition_saved_page_held');
+      expect(h.saved.get(SAVED_PAGE_HOLD_OUTPUT)).toEqual({ version: SAVED_PAGE_RECOVERY, pageNumber: 2, attempts: 1,
+        reason: kind === 'redraw' ? 'identity' : 'edit_exhausted', candidateSha: image(frame).imageSha, rechecked: false,
+        reviewEndedAtOutputLimit: false, correctionBudgetExhausted: true,
+        requirements: kind === 'edit' ? ['scene_plan'] : expect.any(Array) });
+      // The refused correction never reached the provider, and no later step was bought.
+      expect(drawn(h)).toEqual(['page_0_0', 'page_1_0', frame]);
+      expect(judged(h).filter(step => step.startsWith(redraw))).toEqual([]);
+      expect(h.args.identity.mock.calls.filter(([step]) => step.startsWith(redraw))).toHaveLength(0);
+    });
+
+    it('a refused review of the correction drawing keeps that paid drawing with the review-budget reason', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      const stop = await runNativeBookFrames({ ...input, ...redrawOptions,
+        identity: async (...args) => args[0] === frame + '_identity' ? identity(.69) : input.identity(args[0]),
+        judge: async (...args) => {
+          if (args[0].startsWith(redraw + '_qa')) throw new ReviewedAuditionError(AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED);
+          return input.judge(...args);
+        } }).then(() => 'completed', error => error.code ?? error.message);
+      expect(stop).toBe('audition_saved_page_held');
+      expect(h.saved.get(SAVED_PAGE_HOLD_OUTPUT)).toMatchObject({ pageNumber: 2, attempts: 2, reason: 'unusable_evidence',
+        candidateSha: image(redraw).imageSha, reviewBudgetExhausted: true, rechecked: false });
+      expect(drawn(h)).toEqual(['page_0_0', 'page_1_0', frame, redraw]);
     });
 
     // Readmission re-derives a redrawn frame from its receipts; the same inputs must reproduce the same decision and frame exactly.

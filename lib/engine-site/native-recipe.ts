@@ -1,5 +1,5 @@
 import 'server-only';
-import { SAVED_PAGE_HOLD_OUTPUT, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, SAVED_PAGE_HOLD_OUTPUT, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { readFileSync } from 'fs';
 import { createHash } from 'crypto';
 import sharp from 'sharp';
@@ -27,7 +27,7 @@ import { resolveChildAnchorTechnique, childAnchorPoseDescriptionRequest, CHILD_A
   CHILD_ANCHOR_CORRECTION_ROLES } from '@/lib/personal-wizard/child-anchor-style';
 import { companionIdentityReference } from '@/lib/personal-wizard/companion-identity';
 import { auditionSheetDesigns, auditionSheetContext, auditionSheetPrompt, auditionEntitySheetPrompt, assessAuditionReview, attemptStatus,
-  selectAuditionAttempt, localEvaluationEligible, attemptStatus as assessedAttemptStatus, sameSheetContext, sheetRepairPrompt, TYPED_PAGE_CORRECTION_VERSION, BOUND_PAGE_RETRY_POLICY, type AuditionAttempt, type SavedSheet, type SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+  selectAuditionAttempt, localEvaluationEligible, attemptStatus as assessedAttemptStatus, sameSheetContext, sheetRepairPrompt, TYPED_PAGE_CORRECTION_VERSION, BOUND_PAGE_RETRY_POLICY, ReviewedAuditionError, type AuditionAttempt, type SavedSheet, type SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { AUDITION_REVIEW_CAPACITY_VERSION } from '@/lib/personal-wizard/audition-review-capacity';
 import { auditionJudgePayload } from '@/lib/personal-wizard/audition-provider-payload';
 import { runNativeBookFrames } from '@/lib/personal-wizard/native-page-proof-frames';
@@ -38,7 +38,7 @@ import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
 import { READER_PORTRAIT_FRAMING_VERSION } from '@/lib/storybook-scene-framing';
 import { canonicalHash } from '@/lib/canonical-json';
 import { ENGINE_SITE_LAUNCH_OFFER } from './offer-definition';
-import { ENGINE_SAVED_PAGE_HELD, ENGINE_STORYBOARD_HELD, engineSiteFail } from './contract';
+import { ENGINE_SAVED_PAGE_HELD, ENGINE_STORYBOARD_HELD, EngineSiteError, engineSiteFail } from './contract';
 import { createNativeReviewCaller } from './native-page-review';
 import { loadEnginePrivateAsset, readEnginePrivateBytes, assetBytesSha256, type EnginePrivateAsset } from './private-assets';
 import { prepareEngineImage, prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
@@ -502,7 +502,14 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
           const cues = routes.map(route => blockedRouteDrawing({ ...route, overhead: null }, correctedSpatial));
           const staged = cues.length ? direction + '\n' + cues.join('\n') : direction;
           const sparse=pictureBook===PICTURE_BOOK_SPARSE_LANDMARK_REVIEW ? staged+'\n'+PICTURE_BOOK_SPATIAL_STAGING : staged;
-          return render(step,recovery?.localReaderCompletion&&recovery.prospective(step)?sparse+'\n'+PICTURE_BOOK_READABLE_INSTANT:sparse,refs,mode,roles);
+          const drawn = render(step,recovery?.localReaderCompletion&&recovery.prospective(step)?sparse+'\n'+PICTURE_BOOK_READABLE_INSTANT:sparse,refs,mode,roles);
+          // Saved-page recovery: the meter's refusal of a frame's correction drawing (edit or redraw) precedes dispatch. The frame keeps
+          // its first saved image and reason; any other error, and every first drawing, keeps its existing path.
+          return !authority.savedPageRecoveryPolicy || !/^page_[0-8]_1$/.test(step) ? drawn : drawn.catch(error => {
+            if (!runtime.signal.aborted && error instanceof EngineSiteError && error.code === 'engine_budget_exhausted')
+              throw new ReviewedAuditionError(AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED);
+            throw error;
+          });
         }, judge: judged, identity, save: (name, value) => {
           if (name === SAVED_PAGE_HOLD_OUTPUT && authority.savedPageRecoveryPolicy)
             return runtime.save(name, savedPageHoldSchema.parse(value)).then(() => engineSiteFail(ENGINE_SAVED_PAGE_HELD));

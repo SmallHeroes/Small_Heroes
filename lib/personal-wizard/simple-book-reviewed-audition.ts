@@ -1,6 +1,6 @@
 import { companionScaleFromContext, withCompanionScaleReview, assessCompanionScale, scaleRenderAppendix, scaleCoverage, SCALE_IMAGE_RULES, COMPANION_SCALE_SAMPLE_GATE, type CompanionScaleAuthority, type ScaleEvidence } from './companion-scale';
 import type { SparseLandmarkEvidence } from './landmark-topology';
-import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
 import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
   sceneRelationRenderInstructions, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
@@ -2103,7 +2103,7 @@ export async function illustrateReviewedAudition(args: {
     const base = `${packet.render.prompt}${suffix}\n${pageChecksPrompt(checks, refs)}${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}`;
     const diagnoses: NonNullable<SavedPage['recovery']>['diagnoses'] = [];
     if (args.pageRetryPolicy) {
-      const park = async (outcome: AuditionAttempt, reason: SavedPageHold['reason']) => {
+      const park = async (outcome: AuditionAttempt, reason: SavedPageHold['reason'], correctionBudgetExhausted = false) => {
         const requirements = (outcome.assessment ?? attempts[0]?.assessment)?.findings.filter(f => f.bound && f.impact !== 'detail' &&
           f.requirement.length <= 160 && FRAME_REQUIREMENT_ID.test(f.requirement)).map(f => f.requirement) ?? [];
         const reviewBudgetExhausted = stoppedBeforeReviewRecheck(outcome);
@@ -2111,6 +2111,7 @@ export async function illustrateReviewedAudition(args: {
           reason, candidateSha: outcome.candidate?.imageSha ?? null,
           rechecked: attempts.some(a => !!a.reviewReask && !stoppedBeforeReviewRecheck(a)),
           ...(reviewBudgetExhausted ? { reviewBudgetExhausted: true } : {}),
+          ...(correctionBudgetExhausted ? { correctionBudgetExhausted: true } : {}),
           reviewEndedAtOutputLimit: [outcome.error, outcome.reviewReask?.firstError, outcome.reviewReask?.recoveryError].includes(AUDITION_PIXEL_OUTPUT_LIMIT),
           requirements: [...new Set(requirements)].sort().slice(0, 32) });
         await args.save(SAVED_PAGE_HOLD_OUTPUT, evidence);
@@ -2142,6 +2143,10 @@ export async function illustrateReviewedAudition(args: {
         const edit = correction;
         const corrected = await attemptOnce('page', String(pageNumber), 1, edit.prompt, edit.references, edit.mode, edit.roles,
           context, contextSha, checks.requirementIds, canonical, predecessor, checks.uniqueLandmarks);
+        // The meter refused the correction drawing before dispatch: nothing new exists, so the first saved frame keeps its own reason.
+        if (args.savedPageRecovery && corrected.status === 'unavailable' && !corrected.candidate &&
+            corrected.error === AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED)
+          await park(first, plan.decision.action === 'hold' ? plan.decision.reason : 'edit_exhausted', true);
         attempts.push(corrected); report('page', String(pageNumber), corrected);
         const scaleNotVerified = plan.decision.action === 'edit_once' && plan.decision.requirements.includes('companion_scale') &&
           corrected.assessment?.companionScale?.disposition !== 'pass';

@@ -1,5 +1,5 @@
 import 'server-only';
-import { PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from './saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from './saved-page-recovery-policy';
 import { illustrateReviewedAudition, auditionSheetDesigns, reviewedAuditionPolicy, LANDMARK_COVERAGE_TOPOLOGY_VERSION, REFERENCE_QUALIFICATION_VERSION, BOUND_PAGE_RETRY_POLICY, UNUSABLE_REVIEW_CODES, type ScenePreservationRun, type SavedPage, type ExhaustedFrameEdit } from './simple-book-reviewed-audition';
 import { SCENE_PRESERVATION_VERSION, SCENE_PRESERVATION_MODE } from './scene-preservation';
 import { COMPANION_SCALE_SAMPLE_GATE, COMPANION_SCALE_VERSION } from './companion-scale';
@@ -56,7 +56,11 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
     ...(resumePages?{resume:{designs:{policy:reviewedAuditionPolicy(undefined,true,LANDMARK_COVERAGE_TOPOLOGY_VERSION,true),designs:auditionSheetDesigns(args.book,args.texts)},
       sheets:{},pages:resumePages,stepPrefix:'',durable:{version:'native-order-checkpoint/v1' as const,requestId:args.book.requestId,storyboardDigest:args.book.storyboardDigest}}}:{}),
     structuralAnatomy:true,landmarkTopology:LANDMARK_COVERAGE_TOPOLOGY_VERSION,referenceQualification:REFERENCE_QUALIFICATION_VERSION,
-    render:async(...a)=>{begin(a[0],'render');let v;try{v=await observed(...a);}catch(error){if(terminalRender)stop(error);throw error;}check();return v;},
+    // Saved-page recovery: a correction drawing the meter refused before dispatch is a named saved-frame hold, never a run stop.
+    render:async(...a)=>{begin(a[0],'render');let v;try{v=await observed(...a);}catch(error){
+      const refusedCorrection=!!savedPageRecovery&&/^page_[0-8]_1$/.test(a[0])&&error instanceof Error&&'code' in error&&
+        error.code===AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED;
+      if(terminalRender&&!refusedCorrection)stop(error);throw error;}check();return v;},
     judge:async(...a)=>{if(a[6]!=='page')fail('page_proof_step');begin(a[0],'review');return checkedReview(()=>args.judge(...a),true);},
     identity:async(...a)=>{begin(a[0],'identity');return checkedReview(()=>args.identity(...a),false);}});
 }

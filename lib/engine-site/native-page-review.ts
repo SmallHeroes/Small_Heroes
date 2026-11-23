@@ -19,8 +19,9 @@ export function createNativeReviewCaller(runtime: EngineRuntime, ports: EnginePr
       return (await runtime.call(plan)).output;
     } catch (error) {
       if (kind !== 'page' || !authority.savedPageRecoveryPolicy || runtime.signal.aborted || !(error instanceof EngineSiteError)) throw error;
-      // This reserve refusal precedes dispatch. Report the existing candidate and why the recheck was unavailable.
-      if (error.code === 'engine_budget_exhausted' && pageReviewRetrySlot(step.slice(0, -1)) === step)
+      // This reserve refusal precedes dispatch. Report the existing (paid) candidate and why its review was unavailable: the first
+      // review or the repeat of a frame's first or correction drawing.
+      if (error.code === 'engine_budget_exhausted' && (pageReviewRetrySlot(step.slice(0, -1)) === step || pageReviewRetrySlot(step)))
         throw new ReviewedAuditionError(AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED);
       const cause = (error as Error & { cause?: unknown }).cause;
       if (!['engine_worker_provider_result_unusable', 'engine_worker_saved_result_unusable'].includes(error.code) ||

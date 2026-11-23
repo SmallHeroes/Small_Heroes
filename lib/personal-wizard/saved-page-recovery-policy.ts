@@ -10,6 +10,8 @@ export const PAGE_REDRAW_RECOVERY = 'page-redraw-recovery/v1' as const;
 export const PAGE_REDRAW_REASONS = ['identity', 'protected_finding', 'no_confirmed_defect'] as const;
 export const AUDITION_PIXEL_OUTPUT_LIMIT = 'audition_pixel_output_limit' as const;
 export const AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED = 'audition_page_recheck_budget_exhausted' as const;
+/** The meter refused the frame's correction drawing (edit or redraw) before dispatch: the first saved frame is held, nothing more is bought. */
+export const AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED = 'audition_page_correction_budget_exhausted' as const;
 export const pageReviewRetrySlot = (step: string) => /^page_[0-8]_[01]_qa$/.test(step) ? step + '2' : undefined;
 export const SAVED_PAGE_HOLD_OUTPUT = 'saved_page_hold' as const;
 export const savedPageHoldSchema = z.object({
@@ -21,6 +23,7 @@ export const savedPageHoldSchema = z.object({
   rechecked: z.boolean(),
   reviewEndedAtOutputLimit: z.boolean(),
   reviewBudgetExhausted: z.literal(true).optional(),
+  correctionBudgetExhausted: z.literal(true).optional(),
   requirements: z.array(z.string().regex(/^[a-z][a-z0-9_]*(?::[A-Za-z0-9_.-]+)*$/).max(160)).max(32),
 }).strict();
 export type SavedPageHold = z.infer<typeof savedPageHoldSchema>;

@@ -5,6 +5,7 @@ import { PersonalBookReview } from '@/app/personal/review/[orderId]/review';
 import type { QaStoryReading } from '../qa-story-readings';
 import type { QaStoryboardReview } from '../qa-storyboard-reviews';
 import type { EngineFailureDiagnosis } from '../failure-diagnosis';
+import { SAVED_PAGE_RECOVERY, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
 
 vi.mock('react', async importOriginal => {
   const react = await importOriginal<typeof import('react')>();
@@ -30,7 +31,8 @@ const storyReadings: QaStoryReading[] = [
 
 function renderHold(data: {
   code: string;
-  qualityHoldDomain: 'story' | 'storyboard' | null;
+  qualityHoldDomain: 'story' | 'storyboard' | 'illustration' | null;
+  pageHold?: unknown;
   canResume?: boolean;
   storyReadings?: QaStoryReading[];
   storyboardReviews?: QaStoryboardReview[];
@@ -115,5 +117,24 @@ describe('operator quality hold view', () => {
     expect(html).toContain(heading);
     expect(html).toContain('עצירה והעברה להחזר');
     expect(html).not.toContain('המשך במסלול הרגיל');
+  });
+});
+
+describe('saved illustration hold: a correction drawing the budget could not fund', () => {
+  const hold = { version: SAVED_PAGE_RECOVERY, pageNumber: 2, attempts: 1, reason: 'identity', candidateSha: 'e'.repeat(64),
+    rechecked: false, reviewEndedAtOutputLimit: false, correctionBudgetExhausted: true as const, requirements: [] as string[] };
+  it('the schema admits the flag only as literal true, and older holds without it still parse', () => {
+    expect(savedPageHoldSchema.parse(hold)).toEqual(hold);
+    const { correctionBudgetExhausted: _omit, ...older } = hold;
+    expect(savedPageHoldSchema.parse(older)).toEqual(older);
+    expect(savedPageHoldSchema.safeParse({ ...hold, correctionBudgetExhausted: false }).success).toBe(false);
+  });
+  it('the protected operator screen names the reason and that the first drawing was kept', () => {
+    const html = renderHold({ code: 'engine_illustration_page_held', qualityHoldDomain: 'illustration', pageHold: hold });
+    expect(html).toContain('יתרת התקציב לא הספיקה לציור התיקון. האיור הראשון נשמר.');
+    expect(html).not.toContain('נערכה ביקורת חוזרת');
+    const { correctionBudgetExhausted: _omit, ...older } = hold;
+    expect(renderHold({ code: 'engine_illustration_page_held', qualityHoldDomain: 'illustration', pageHold: older }))
+      .not.toContain('לציור התיקון');
   });
 });

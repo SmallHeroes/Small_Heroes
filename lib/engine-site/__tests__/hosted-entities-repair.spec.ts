@@ -19,7 +19,9 @@ import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_EDIT, HOSTED_ENTITIES_HELD,
   HOSTED_ENTITIES_REVIEW, HOSTED_ENTITIES_REPAIR_STEPS } from '../hosted-entities-policy';
 import { hostedEntitiesCorrection } from '../hosted-entities-repair';
 import { hostedSheetHoldReason } from '../hosted-sheet-repair';
-import { PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { ReviewedAuditionError } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import { EngineSiteError } from '../contract';
 import { NARRATION_RETRY_POLICY } from '../narration-retry-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { hash } from './fixtures';
@@ -92,7 +94,7 @@ const newPolicy = engineSpendPolicySchema.parse({ ...basePolicy, engineProfile: 
 } });
 
 async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
-  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; policy?: typeof newPolicy } = {}) {
+  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; policy?: typeof newPolicy; refuse?: string[] } = {}) {
   const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), options.policy ?? (options.legacy ? basePolicy : newPolicy));
   const [entities, locations, correction, child, companion] = await Promise.all(['green', 'red', 'yellow', 'blue', 'purple'].map(background =>
     sharp({ create: { width: 1024, height: 1024, channels: 3, background } }).png().toBuffer()));
@@ -122,6 +124,8 @@ async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
       const prior = receipts.get(step);
       if (prior) { expect(checkpoint.calls[step].wireSha256).toBe(wireSha256); return prior; }
       if (interrupt && step === HOSTED_ENTITIES_REVIEW) { interrupt = false; throw invocationBoundary; }
+      // The meter's reservation refusal precedes dispatch.
+      if (options.refuse?.includes(step)) throw new EngineSiteError('engine_budget_exhausted');
       fresh.push(plan);
       let output: unknown;
       if (step.endsWith('_qa')) {
@@ -153,7 +157,7 @@ async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
   };
   const recipe = createEngineNativeRecipe({ snapshot, db: {} as PrismaClient, storage: { put: denied, read: denied, sign: denied },
     ports: { fetch: denied, openAIKey: denied, anthropicKey: denied, image: denied } });
-  return { run: () => recipe(runtime), checkpoint, fresh, records, entities, correction, child, companion };
+  return { run: () => recipe(runtime), checkpoint, fresh, records, entities, correction, child, companion, image };
 }
 const initialEntities = ['sheet_entities_0', 'sheet_entities_0_qa'];
 const locationsSteps = ['sheet_locations_0', 'sheet_locations_0_qa'];
@@ -298,6 +302,31 @@ describe('page redraw opt-in reaches the native page runner', () => {
       await expect(f.run()).rejects.toBe(handoffBoundary);
       expect(stages.pages.mock.calls.slice(-1)[0][0].pageRedraw).toBe(expected);
     }
+  });
+});
+
+describe('a correction drawing the meter refuses before dispatch', () => {
+  const withRecovery = () => engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
+    savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY } });
+  const pageRender = async (policy: typeof newPolicy) => {
+    const f = await fixture('pass', 'pass', { policy, refuse: ['page_2_0', 'page_2_1'] });
+    await expect(f.run()).rejects.toBe(handoffBoundary);
+    const render = stages.pages.mock.calls.slice(-1)[0][0].render as (step: string, prompt: string, refs: unknown[], mode: string) => Promise<unknown>;
+    const refs = [f.image(f.child, 'reference_child'), f.image(f.companion, 'reference_companion')];
+    // A distinct prompt per step: the same body for two attempts of one frame is (correctly) a refused repeated draw.
+    return (step: string) => render(step, 'Synthetic page prompt for ' + step + '.', refs, 'book_identity').then(
+      () => ({ error: undefined as unknown, code: undefined as string | undefined }),
+      (e: Error & { code?: string }) => ({ error: e as unknown, code: e.code }));
+  };
+  it('is the named correction-budget outcome for page_N_1 under saved-page recovery; a first drawing keeps the terminal refusal', async () => {
+    const draw = await pageRender(withRecovery());
+    expect((await draw('page_2_1')).code).toBe(AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED);
+    expect((await draw('page_2_1')).error).toBeInstanceOf(ReviewedAuditionError);
+    expect((await draw('page_2_0')).code).toBe('engine_budget_exhausted');
+  });
+  it('keeps the historical terminal refusal without saved-page recovery', async () => {
+    const draw = await pageRender(newPolicy);
+    expect((await draw('page_2_1')).code).toBe('engine_budget_exhausted');
   });
 });
 
