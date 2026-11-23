@@ -1,6 +1,6 @@
 import { companionScaleFromContext, withCompanionScaleReview, assessCompanionScale, scaleRenderAppendix, scaleCoverage, SCALE_IMAGE_RULES, COMPANION_SCALE_SAMPLE_GATE, type CompanionScaleAuthority, type ScaleEvidence } from './companion-scale';
 import type { SparseLandmarkEvidence } from './landmark-topology';
-import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
+import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
 import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
   sceneRelationRenderInstructions, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
@@ -1158,7 +1158,7 @@ function closedAttempts(list: readonly AuditionAttempt[] | undefined, limit: num
 }
 type Judge = (step: string, candidate: AuditionImage, context: unknown, contextSha: string, refs: AuditionImage[],
   predecessor: AuditionImage | null, kind: 'sheet' | 'page', focus?: readonly string[]) => Promise<unknown>;
-type SavedPageRecovery = { version: typeof SAVED_PAGE_RECOVERY; canReask: () => boolean };
+type SavedPageRecovery = { version: typeof SAVED_PAGE_RECOVERY; canReask: () => boolean; redraw?: typeof PAGE_REDRAW_RECOVERY };
 type Render = (step: string, prompt: string, refs: AuditionImage[], mode: 'book_identity' | 'book_design' | 'book_scene_edit' | 'book_scene_render' | 'book_scene_edit_v2', roles?: readonly BookDesignReferenceRole[]) => Promise<AuditionImage>;
 /** native-cde-book/v2 opt-in input. Only the offline proof mode exists: real atlas mappings and content evidence need their own qualified source. */
 export type ScenePreservationRun = { version: typeof SCENE_PRESERVATION_VERSION; mode: typeof SCENE_PRESERVATION_MODE;
@@ -1681,7 +1681,8 @@ export async function illustrateReviewedAudition(args: {
       !args.typedCorrections || args.replayAttempts || args.exhaustedFrameEdit || args.scenePreservation || args.recovery || args.localAnatomyRepair ||
       calibration || diagnostic || freshCohort || args.sample || args.anatomyRecovery || args.resume && !args.resume.durable))
     fail('audition_page_retry_scope');
-  if (args.savedPageRecovery && (args.savedPageRecovery.version !== SAVED_PAGE_RECOVERY || !args.pageRetryPolicy || !args.reviewReask))
+  if (args.savedPageRecovery && (args.savedPageRecovery.version !== SAVED_PAGE_RECOVERY || !args.pageRetryPolicy || !args.reviewReask ||
+      (args.savedPageRecovery.redraw !== undefined && args.savedPageRecovery.redraw !== PAGE_REDRAW_RECOVERY)))
     fail('audition_saved_page_recovery_scope');
   if (args.book.sceneRelations && args.pageRetryPolicy !== BOUND_PAGE_RETRY_POLICY) fail('audition_scene_relation_scope');
   const reusedRoles = (['entities', 'locations'] as const).filter(role => args.reuseSheets?.[role] !== undefined);
@@ -2124,11 +2125,19 @@ export async function illustrateReviewedAudition(args: {
       finish('page', String(pageNumber), attempts);
       if (first.status === 'unavailable') fail(first.error ?? 'audition_page_unavailable');
       const plan = planBoundPageCorrection(first, context, contextSha, canonical, args.savedPageRecovery?.version);
+      // page-redraw-recovery/v1: a frame the edit may not fix gets one fresh drawing in its existing second slot, from the same
+      // references, with the canonical typed corrections. Safety, invalid citations and unusable evidence still park.
+      const redraw = args.savedPageRecovery?.redraw === PAGE_REDRAW_RECOVERY && plan.decision.action === 'hold' &&
+        (PAGE_REDRAW_REASONS as readonly string[]).includes(plan.decision.reason) && !!first.candidate && !!first.assessment
+        ? plan.decision.reason : null;
       await args.save('page_retry_' + pageNumber, { version: BOUND_PAGE_RETRY_POLICY, contextSha,
-        parentImageSha: first.candidate?.imageSha ?? null, decision: plan.decision });
-      if (args.savedPageRecovery && plan.decision.action === 'hold') await park(first, plan.decision.reason);
-      if (plan.render) {
-        const edit = plan.render;
+        parentImageSha: first.candidate?.imageSha ?? null, decision: plan.decision,
+        ...(redraw ? { redraw: { version: PAGE_REDRAW_RECOVERY, reason: redraw } } : {}) });
+      if (args.savedPageRecovery && plan.decision.action === 'hold' && !redraw) await park(first, plan.decision.reason);
+      const correction = plan.render ?? (redraw ? { mode: 'book_identity' as const,
+        prompt: base + auditionCorrections(first, 'page', TYPED_PAGE_CORRECTION_VERSION), references: canonical, roles: undefined } : null);
+      if (correction) {
+        const edit = correction;
         const corrected = await attemptOnce('page', String(pageNumber), 1, edit.prompt, edit.references, edit.mode, edit.roles,
           context, contextSha, checks.requirementIds, canonical, predecessor, checks.uniqueLandmarks);
         attempts.push(corrected); report('page', String(pageNumber), corrected);

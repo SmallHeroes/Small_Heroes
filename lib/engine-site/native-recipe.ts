@@ -489,6 +489,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(pictureBook ? { pictureBookReview: pictureBook } : {}),
         ...(boundPageRetry ? { pageRetryPolicy: BOUND_PAGE_RETRY_POLICY } : {}),
         ...(authority.savedPageRecoveryPolicy ? { savedPageRecovery: authority.savedPageRecoveryPolicy } : {}),
+        ...(authority.savedPageRecoveryPolicy && authority.pageRedrawRecoveryPolicy ? { pageRedraw: authority.pageRedrawRecoveryPolicy } : {}),
         ...(spentReviewReasks===undefined?{}:{spentReviewReasks}),
         ...(replayAttempts?{replayAttempts}:{}),
         ...(recovery?{exhaustedFrameEdit:recovery.edit,usedCurrentCorrection:recovery.usedCurrentCorrection}:{}),

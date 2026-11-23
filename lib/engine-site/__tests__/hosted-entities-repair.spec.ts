@@ -19,6 +19,7 @@ import { ENGINE_HOSTED_ENTITIES_REPAIR, HOSTED_ENTITIES_EDIT, HOSTED_ENTITIES_HE
   HOSTED_ENTITIES_REVIEW, HOSTED_ENTITIES_REPAIR_STEPS } from '../hosted-entities-policy';
 import { hostedEntitiesCorrection } from '../hosted-entities-repair';
 import { hostedSheetHoldReason } from '../hosted-sheet-repair';
+import { PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { hash } from './fixtures';
 
@@ -90,8 +91,8 @@ const newPolicy = engineSpendPolicySchema.parse({ ...basePolicy, engineProfile: 
 } });
 
 async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
-  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean } = {}) {
-  const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), options.legacy ? basePolicy : newPolicy);
+  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; policy?: typeof newPolicy } = {}) {
+  const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), options.policy ?? (options.legacy ? basePolicy : newPolicy));
   const [entities, locations, correction, child, companion] = await Promise.all(['green', 'red', 'yellow', 'blue', 'purple'].map(background =>
     sharp({ create: { width: 1024, height: 1024, channels: 3, background } }).png().toBuffer()));
   const image = (bytes: Buffer, step: string) => ({ imageName: step + '.png', imageSha: assetBytesSha256(bytes) });
@@ -274,6 +275,28 @@ describe('hosted entities sheet correction in the actual native recipe', () => {
     expect(configuredEngineSpendPolicy(env)).toEqual(newPolicy);
     expect(() => configuredEngineSpendPolicy({ ...env,
       ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...newPolicy, qaWorkerDispatch: undefined }) })).toThrow();
+  });
+});
+
+describe('page redraw opt-in reaches the native page runner', () => {
+  it('carries page-redraw-recovery/v1 only with saved-page recovery, under the QA queue scope', async () => {
+    const withRecovery = engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
+      savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY } });
+    const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), withRecovery);
+    expect(a).toMatchObject({ savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY });
+    expect(engineOrderSteps(withRecovery)).toEqual(engineOrderSteps(newPolicy));
+    expect(engineOrderAuthoritySchema.safeParse({ ...a, savedPageRecoveryPolicy: undefined }).success).toBe(false);
+    const env = { ...activate, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake', GENERATION_SECRET: 'synthetic-only',
+      VERCEL_DEPLOYMENT_ID: 'dpl_synthetic' };
+    expect(configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(withRecovery) })).toEqual(withRecovery);
+    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...withRecovery,
+      engineProfile: { ...withRecovery.engineProfile, savedPageRecoveryPolicy: undefined } }) })).toThrow('engine_page_redraw_scope_required');
+    // The actual recipe hands the opt-in to the page runner with saved-page recovery; without it, nothing is passed.
+    for (const [policy, expected] of [[withRecovery, PAGE_REDRAW_RECOVERY], [newPolicy, undefined]] as const) {
+      const f = await fixture('pass', 'pass', { policy });
+      await expect(f.run()).rejects.toBe(handoffBoundary);
+      expect(stages.pages.mock.calls.slice(-1)[0][0].pageRedraw).toBe(expected);
+    }
   });
 });
 

@@ -1,5 +1,5 @@
 import 'server-only';
-import { SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
@@ -98,6 +98,8 @@ export const engineOrderAuthoritySchema = z.object({
   storyContentRepairPolicy: z.literal(STORY_CONTENT_REPAIR_POLICY).optional(),
   storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
   savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: such holds park. */
+  pageRedrawRecoveryPolicy: z.literal(PAGE_REDRAW_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: the historical flat planner requirement wire. */
   storyboardRequirementShapePolicy: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: a refused planner answer stops for the operator. */
@@ -147,6 +149,8 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyComparisonOutputRetryPolicy'], message: 'story_comparison_retry_bundle_incomplete' });
   if (value.savedPageRecoveryPolicy && !usesBoundPageRetry(value))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['savedPageRecoveryPolicy'], message: 'saved_page_recovery_requires_bound_pages' });
+  if (value.pageRedrawRecoveryPolicy && value.savedPageRecoveryPolicy !== SAVED_PAGE_RECOVERY)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['pageRedrawRecoveryPolicy'], message: 'page_redraw_requires_saved_page_recovery' });
   if (value.storyboardRequirementShapePolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRequirementShapePolicy'], message: 'requirement_shape_current_engine_only' });
   if (value.storyboardRefusalRepairPolicy !== undefined && !current)

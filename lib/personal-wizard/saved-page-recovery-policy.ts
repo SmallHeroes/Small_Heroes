@@ -1,6 +1,13 @@
 import { z } from 'zod';
 
 export const SAVED_PAGE_RECOVERY = 'saved-page-recovery/v1' as const;
+/**
+ * Prospective opt-in on top of saved-page recovery: a first drawing held for child identity, a protected (anatomy, cast or scale)
+ * finding or findings still unresolved after the focused recheck gets one fresh redraw in the frame's existing second slot, with the
+ * same references and the typed correction wording. No slot, threshold or re-ask allowance changes.
+ */
+export const PAGE_REDRAW_RECOVERY = 'page-redraw-recovery/v1' as const;
+export const PAGE_REDRAW_REASONS = ['identity', 'protected_finding', 'no_confirmed_defect'] as const;
 export const AUDITION_PIXEL_OUTPUT_LIMIT = 'audition_pixel_output_limit' as const;
 export const AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED = 'audition_page_recheck_budget_exhausted' as const;
 export const pageReviewRetrySlot = (step: string) => /^page_[0-8]_[01]_qa$/.test(step) ? step + '2' : undefined;

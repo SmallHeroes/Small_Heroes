@@ -1,4 +1,4 @@
-import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
+import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
 import type { SavedSheet } from '../simple-book-reviewed-audition';
 import { companionScaleAuthority } from '../companion-scale-authority';
@@ -3494,6 +3494,104 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         expect(judged(h)).not.toContain(reask);
       },
     );
+  });
+
+  describe('page redraw recovery', () => {
+    const redrawOptions = { ...retryOptions, savedPageRecovery: SAVED_PAGE_RECOVERY, pageRedraw: PAGE_REDRAW_RECOVERY };
+    const frame = 'page_2_0', redraw = 'page_2_1';
+    const drawn = (h: Awaited<ReturnType<typeof proofInput>>['h']) => h.args.render.mock.calls.map(([step]) => step);
+    const judged = (h: Awaited<ReturnType<typeof proofInput>>['h']) => h.args.judge.mock.calls.map(([step]) => step);
+    const protectedReply = (reply: any, requirement: string) => ({ ...reply, checks: reply.checks.map((check: any) =>
+      check.category === 'anatomy' ? { ...check, verdict: 'defect', observation: 'Synthetic extra limb', correction: 'UNTRUSTED',
+        issues: [issue('continuity', requirement, 'UNTRUSTED REVIEW SENTENCE')] } : check) });
+
+    it('a first drawing below 0.70 identity gets one fresh redraw from the same references and the book completes', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      const model = await runNativeBookFrames({ ...input, ...redrawOptions,
+        identity: async (...args) => args[0] === frame + '_identity' ? identity(.69) : input.identity(args[0]) });
+      expect(model.status).toBe('qa_supported_audition');
+      expect(drawn(h)).toEqual(['page_0_0', 'page_1_0', frame, redraw, 'page_3_0', 'page_4_0', 'page_5_0', 'page_6_0', 'page_7_0', 'page_8_0']);
+      const [first, second] = h.args.render.mock.calls.filter(([step]) => step.startsWith('page_2_'));
+      expect(second[2]).toEqual(first[2]);
+      expect(second[3]).toBe('book_identity');
+      // Exactly the same page description, checks and appendices, plus the canonical correction block.
+      const block = /\nTYPED CORRECTIONS FROM THE PREVIOUS ATTEMPT'S REVIEW[^\n]*\n(?:- [^\n]*(?:\n|$))+/.exec(second[1])?.[0];
+      expect(block).toBeDefined();
+      expect(second[1].replace(block!, '\n')).toBe(first[1]);
+      expect(second[1]).toContain('[identity] cast:child: the child must be the reference child');
+      expect(second[1]).not.toContain('UNTRUSTED');
+      expect((h.saved.get('page_2') as SavedPage).chosen.candidate.imageSha).toBe(image(redraw).imageSha);
+      expect(h.saved.get('page_retry_2')).toMatchObject({ parentImageSha: image(frame).imageSha,
+        decision: { action: 'hold', reason: 'identity' }, redraw: { version: PAGE_REDRAW_RECOVERY, reason: 'identity' } });
+      expect(h.saved.has(SAVED_PAGE_HOLD_OUTPUT)).toBe(false);
+    });
+
+    it('a protected anatomy finding that an edit may not fix is redrawn once, with canonical wording only', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      let requirement = '';
+      const model = await runNativeBookFrames({ ...input, ...redrawOptions, judge: async (...args) => {
+        const reply = await input.judge(...args);
+        if (args[0] !== frame + '_qa') return reply;
+        requirement = (args[2] as { requirementIds: string[] }).requirementIds.find(id => id.startsWith('anatomy:'))!;
+        return protectedReply(reply, requirement);
+      } });
+      expect(requirement).toMatch(/^anatomy:/);
+      expect(model.status).toBe('qa_supported_audition');
+      expect(drawn(h)).toContain(redraw);
+      expect(h.prompts.get(redraw)).toContain(`- [continuity] ${requirement}: satisfy this written requirement exactly`);
+      expect(h.prompts.get(redraw)).not.toContain('UNTRUSTED');
+      expect(h.saved.get('page_retry_2')).toMatchObject({ redraw: { reason: 'protected_finding' } });
+    });
+
+    it('findings still unresolved after the focused recheck are redrawn once instead of parking', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      const model = await runNativeBookFrames({ ...input, ...redrawOptions, judge: async (...args) => {
+        const reply = await input.judge(...args);
+        return args[0] === frame + '_qa' || args[0] === frame + '_qa2' ? findingReply(reply, 'uncertain') : reply;
+      } });
+      expect(model.status).toBe('qa_supported_audition');
+      expect(judged(h).filter(step => step.startsWith('page_2_'))).toEqual([frame + '_qa', frame + '_qa2', redraw + '_qa']);
+      expect(h.saved.get('page_retry_2')).toMatchObject({ redraw: { reason: 'no_confirmed_defect' } });
+    });
+
+    it('a redraw that still fails identity saves both attempts and stops before any later frame', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      await expect(runNativeBookFrames({ ...input, ...redrawOptions,
+        identity: async (...args) => /^page_2_[01]_identity$/.test(args[0]) ? identity(.69) : input.identity(args[0]) }))
+        .rejects.toThrow('audition_saved_page_held');
+      expect(drawn(h)).toEqual(['page_0_0', 'page_1_0', frame, redraw]);
+      expect(h.saved.get(SAVED_PAGE_HOLD_OUTPUT)).toMatchObject({ pageNumber: 2, attempts: 2, reason: 'identity', candidateSha: image(redraw).imageSha });
+    });
+
+    it.each(['unsafe', 'unreadable_twice'] as const)('%s evidence still parks without a redraw', async mode => {
+      const { h, input } = await proofInput(within, BOOK);
+      await expect(runNativeBookFrames({ ...input, ...redrawOptions, judge: async (...args) => {
+        const reply = await input.judge(...args);
+        if (!args[0].startsWith(frame)) return reply;
+        if (mode === 'unreadable_twice') return null;
+        return { ...reply, checks: reply.checks.map((c: any) => c.category === 'safety' ? { ...c, verdict: 'defect',
+          correction: 'Remove the visible hazard', issues: [issue('safety', 'safety')] } : c) };
+      } })).rejects.toThrow('audition_saved_page_held');
+      expect(drawn(h)).toEqual(['page_0_0', 'page_1_0', frame]);
+      expect(h.saved.get(SAVED_PAGE_HOLD_OUTPUT)).toMatchObject({ attempts: 1,
+        reason: mode === 'unsafe' ? 'unsafe_or_invalid' : 'unusable_evidence' });
+    });
+
+    it('without the opt-in the same identity miss parks exactly as before', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      await expect(runNativeBookFrames({ ...input, ...retryOptions, savedPageRecovery: SAVED_PAGE_RECOVERY,
+        identity: async (...args) => args[0] === frame + '_identity' ? identity(.69) : input.identity(args[0]) }))
+        .rejects.toThrow('audition_saved_page_held');
+      expect(drawn(h)).toEqual(['page_0_0', 'page_1_0', frame]);
+      expect(h.saved.get(SAVED_PAGE_HOLD_OUTPUT)).toMatchObject({ attempts: 1, reason: 'identity' });
+      expect(h.saved.get('page_retry_2')).not.toHaveProperty('redraw');
+    });
+
+    it('the opt-in requires saved-page recovery', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      await expect(runNativeBookFrames({ ...input, ...retryOptions, pageRedraw: PAGE_REDRAW_RECOVERY })).rejects.toThrow('page_proof_scope');
+      expect(h.args.render).not.toHaveBeenCalled();
+    });
   });
 
   it('v9 carries the exact v2 material policy through the native full-book page runner', async () => {
