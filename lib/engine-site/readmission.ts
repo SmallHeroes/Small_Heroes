@@ -87,6 +87,9 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       // Reconstruct the recovered review from both receipts, starting at the first frame that used a re-ask.
       const frame = checkpoint.authority.savedPageRecoveryPolicy && /^native_page_([0-8])$/.exec(name);
       if (frame && [0, 1].some(attempt => checkpoint.calls[`page_${frame[1]}_${attempt}_qa2`])) return null;
+      // Under page-redraw-recovery a second drawing is re-derived from the first attempt's receipts (decision, wire and outcome),
+      // keyed by its claim rather than by any stored label, so an absent or changed decision fails before readiness.
+      if (frame && checkpoint.authority.pageRedrawRecoveryPolicy && checkpoint.calls[`page_${frame[1]}_1`]) return null;
       return load(name);
     },
     async call(plan) {
@@ -119,6 +122,9 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       if (prior !== null && canonicalHash(value) !== canonicalHash(prior)) engineSiteFail('engine_readmission_output_changed');
       if (name === 'prepared_source' && prior === null) engineSiteFail('engine_readmission_source_missing');
       if (name === HOSTED_LOCATIONS_REPAIR_PARENT && prior === null) engineSiteFail('engine_readmission_locations_parent_missing');
+      // A re-derived frame decision must match its recorded decision; under page-redraw-recovery an unrecorded one fails too.
+      if (/^page_retry_[0-8]$/.test(name) && prior === null && checkpoint.authority.pageRedrawRecoveryPolicy)
+        engineSiteFail('engine_readmission_page_retry_missing');
       if (name === HOSTED_ENTITIES_REPAIR_PARENT && prior === null) engineSiteFail('engine_readmission_entities_parent_missing');
     },
     async advance(phase) { checkpoint.phase = phase; },

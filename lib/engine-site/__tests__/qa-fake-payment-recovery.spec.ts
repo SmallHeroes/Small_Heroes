@@ -30,6 +30,7 @@ const route = vi.hoisted(() => ({
   fail: vi.fn(),
   recover: vi.fn(),
   backstop: vi.fn(),
+  reconcile: vi.fn(),
   recipe: (async () => {}) as EngineRecipe,
   objects: new Map<string, Buffer>(),
 }));
@@ -53,7 +54,8 @@ vi.mock('../personal-jobs', async importOriginal => {
 vi.mock('../fulfillment', async importOriginal => {
   const actual = await importOriginal<typeof import('../fulfillment')>();
   return { ...actual, failEngineOrder: route.fail.mockImplementation(actual.failEngineOrder),
-    recoverEnginePaidJob: route.recover.mockImplementation(actual.recoverEnginePaidJob) };
+    recoverEnginePaidJob: route.recover.mockImplementation(actual.recoverEnginePaidJob),
+    reconcileEngineBook: route.reconcile.mockImplementation(actual.reconcileEngineBook) };
 });
 vi.mock('../generation-backstop', async importOriginal => {
   const actual = await importOriginal<typeof import('../generation-backstop')>();
@@ -100,6 +102,7 @@ afterEach(async () => {
   route.fail.mockClear();
   route.recover.mockClear();
   route.backstop.mockClear();
+  route.reconcile.mockClear();
   route.wake.mockReset();
   route.send.mockReset();
   route.recipe = async () => {};
@@ -606,6 +609,99 @@ describe('deployment-bound hosted QA queue', () => {
     route.recipe = async () => { ran++; };
     await handleEngineQaQueueWake(db(), restart);
     expect(ran).toBe(1);
+  });
+
+  // Codex QA F2 reproducers: a Preview other than the one the payment receipt names never publishes or acknowledges a restart.
+  it('declines a stalled order on a Preview different from the payment receipt', async () => {
+    const { parent } = await setup();
+    const pending = queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const original = engineQaQueueBinding(configuredEngineSpendPolicy())!;
+    await confirmEngineQaFakePayment(db(), orderId, parent.id, original);
+    const now = Date.now();
+    await db().atomicOperationReceipt.updateMany({ where: { orderId, kind: 'engine_site_qa_queue_payment_v1' }, data: { createdAt: new Date(now - 61_000) } });
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticReplacement');
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, now)).toBe('deployment_changed');
+    expect(pending.size).toBe(0);
+    expect(await db().generationJob.findUnique({ where: { orderId } })).toBeNull();
+    // The deployment the payment names still restarts it.
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticQARun');
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, now)).toBe('enqueued');
+    expect(pending.size).toBe(1);
+  });
+
+  it('the operator resume refuses a mismatched deployment before acknowledging dispatch, and the matching one resumes', async () => {
+    const { parent } = await setup();
+    const pending = queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const { enqueueEngineQaOrder } = await import('../qa-queue');
+    const { recordEngineInfrastructureFault } = await import('../failure-policy');
+    const { readEngineInfrastructureReview, decideEngineInfrastructure } = await import('../infrastructure-review');
+    const original = engineQaQueueBinding(configuredEngineSpendPolicy())!;
+    await confirmEngineQaFakePayment(db(), orderId, parent.id, original);
+    await enqueueEngineQaOrder(orderId, original);
+    await handleEngineQaQueueWake(db(), [...pending.values()][0]);
+    for (const delta of [-900_000, -720_000, 0])
+      await recordEngineInfrastructureFault(db(), orderId, 'native', Error('synthetic_offline_fault'), Date.now() + delta);
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticReplacement');
+    const foreign = (await readEngineInfrastructureReview(db(), orderId))!;
+    expect(foreign).toMatchObject({ canResume: false, resumeBlockedReason: 'engine_operator_queue_deployment_changed' });
+    const before = pending.size;
+    await expect(decideEngineInfrastructure(db(), orderId, { action: 'resume', expectedHoldSha256: foreign.holdSha256,
+      idempotencyKey: 'synthetic_foreign_resume', reason: 'Synthetic fixed fault' }, parent.id)).rejects.toThrow('engine_operator_queue_deployment_changed');
+    expect(pending.size).toBe(before);
+    expect(await db().order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'needs_human_qa',
+      deliveryHoldReason: 'engine_site_hold:infrastructure' });
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticQARun');
+    const view = (await readEngineInfrastructureReview(db(), orderId))!;
+    expect(view.canResume).toBe(true);
+    const resumed = await decideEngineInfrastructure(db(), orderId, { action: 'resume', expectedHoldSha256: view.holdSha256,
+      idempotencyKey: 'synthetic_matching_resume', reason: 'Synthetic fixed fault' }, parent.id);
+    expect(resumed).toMatchObject({ status: 'resumed', queued: true });
+    expect(([...pending.values()][before] as { wake: { epoch?: number } }).wake.epoch).toBe(Date.parse(resumed.action.decidedAt));
+  });
+
+  // Codex QA F3 reproducer: a sealed book whose last wake was lost gets one free acceptance wake; no generation, no provider claim.
+  it('recovers a runnable acceptance checkpoint when the last wake was lost, through the queued finalization entry', async () => {
+    const { parent } = await setup();
+    const pending = queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const { enqueueEngineQaOrder } = await import('../qa-queue');
+    const { persistEnginePrivateAsset } = await import('../private-assets');
+    const binding = engineQaQueueBinding(configuredEngineSpendPolicy())!;
+    await confirmEngineQaFakePayment(db(), orderId, parent.id, binding);
+    await enqueueEngineQaOrder(orderId, binding);
+    await handleEngineQaQueueWake(db(), [...pending.values()][0]);
+    const job = (await db().generationJob.findUnique({ where: { orderId } }))!;
+    const checkpoint = parseEngineCheckpoint(job.pipelineCache);
+    const asset = await persistEnginePrivateAsset(db(), { put: async (key, bytes) => { route.objects.set(key, bytes); },
+      read: async key => route.objects.get(key)!, sign: async () => { throw Error('synthetic storage sign denied'); } },
+    { ownerId: checkpoint.ownerId, draftId: checkpoint.draftId, orderId, kind: 'receipt', contentType: 'application/json' },
+    Buffer.from('{"synthetic":"materialized book checkpoint"}'));
+    checkpoint.outputs.materialized_book = asset.assetId; checkpoint.phase = 'accept';
+    await db().order.update({ where: { id: orderId }, data: { status: 'generating' } });
+    await db().generationJob.update({ where: { orderId }, data: { status: 'running', currentStage: 'engine_site_accept', lockedBy: null,
+      leaseExpiresAt: null, pipelineCache: { engineSite: checkpoint } as never } });
+    const at = (await db().generationJob.findUnique({ where: { orderId } }))!.updatedAt.getTime() + 15 * 60_000 + 1;
+    const before = pending.size;
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, at)).toBe('enqueued');
+    expect(pending.size).toBe(before + 1);
+    // The restart reaches the existing queued acceptance entry (fulfillment's reconcile) exactly once, never the recipe.
+    let generated = 0;
+    route.recipe = async () => { generated++; };
+    route.reconcile.mockResolvedValueOnce({ status: 'accepted' } as never);
+    const claimsBefore = (await db().atomicOperationReceipt.findMany({ where: { orderId, kind: 'engine_site_call_claim_v1' } })).length;
+    await handleEngineQaQueueWake(db(), [...pending.values()][before]);
+    expect(route.reconcile).toHaveBeenCalledTimes(1);
+    expect(generated).toBe(0);
+    expect((await db().atomicOperationReceipt.findMany({ where: { orderId, kind: 'engine_site_call_claim_v1' } })).length).toBe(claimsBefore);
+    // An accept-stage row that is held (operator fail) or has no sealed book is never restarted.
+    await db().order.update({ where: { id: orderId }, data: { deliveryHoldReason: 'engine_site_hold:worker_failed' } });
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, at)).toBe('idle');
+    await db().order.update({ where: { id: orderId }, data: { deliveryHoldReason: null } });
+    delete checkpoint.outputs.materialized_book;
+    await db().generationJob.update({ where: { orderId }, data: { pipelineCache: { engineSite: checkpoint } as never } });
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, Date.now() + 16 * 60_000)).toBe('idle');
   });
 
   it.each(['production', 'development'])('rejects queue configuration on %s outside the protected Preview', async mode => {

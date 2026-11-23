@@ -9,6 +9,7 @@ import { parseEngineCheckpoint } from './durable-worker';
 import { assertEnginePrivateDatabase } from './private-assets';
 import { ENGINE_INFRA_SCOPE } from './failure-policy';
 import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineQaQueueBinding } from './platform-policy';
+import { matchesEngineQaQueuePayment } from './qa-fake-payment';
 import { failEngineOrder } from './fulfillment';
 import { engineAbsoluteDeadlineExpired } from './execution-deadlines';
 
@@ -35,6 +36,9 @@ async function resumeAllowed(db:PrismaClient,s:Awaited<ReturnType<typeof state>>
   try {
     if(s.job&&engineAbsoluteDeadlineExpired(s.job.createdAt))return {allowed:false,reason:'engine_operator_absolute_deadline'};
     if(s.job?.lockedBy&&s.job.leaseExpiresAt&&s.job.leaseExpiresAt>new Date())return {allowed:false,reason:'engine_operator_active_lease'};
+    // On the hosted QA queue only the deployment the payment receipt names can run the order: never resume it elsewhere.
+    const binding=engineQaQueueBinding(configuredEngineSpendPolicy());
+    if(binding&&!await matchesEngineQaQueuePayment(db,s.order.id,binding))return {allowed:false,reason:'engine_operator_queue_deployment_changed'};
     if(s.checkpoint){assertEnginePolicyCurrent(s.checkpoint.authority);const meter=await inspectEngineOrderMeter(db,s.checkpoint.authority);
       return {allowed:!meter.blocked,reason:meter.blocked?'engine_operator_unsettled_call':null};}
     // No job may still have a durable authority/claim after an ambiguous creation. Never guess that it is unpaid.
@@ -109,6 +113,7 @@ async function restartResumedQaQueue(db:PrismaClient,orderId:string,epoch:number
     const job=await db.generationJob.findUnique({where:{orderId}});
     const checkpoint=job?parseEngineCheckpoint(job.pipelineCache):null;
     if(checkpoint&&checkpoint.authority.policySha256!==binding.policySha256)return false;
+    if(!await matchesEngineQaQueuePayment(db,orderId,binding))return false;
     const {enqueueEngineQaOrder}=await import('./qa-queue');
     await enqueueEngineQaOrder(orderId,binding,epoch);
     return true;

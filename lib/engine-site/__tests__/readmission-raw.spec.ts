@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import { canonicalHash } from '@/lib/canonical-json';
 import { QUALITY_CATEGORIES } from '@/lib/local-preview-quality';
 import { assessAuditionReview } from '@/lib/personal-wizard/simple-book-reviewed-audition';
-import { SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { ENGINE_CURRENT_CUSTOMER_V9 } from '../current-engine-policy';
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from '../story-comparison-retry-policy';
@@ -164,6 +164,41 @@ describe('Q5/Q11 actual raw-evidence admission (producer/compiler boundary isola
     // Without the repeat the failure is uncovered: the real meter refuses every later page's claim.
     await expect(fixture(false, false, undefined, { page: 4, retried: false })).rejects.toThrow('engine_previous_call_unresolved_or_failed');
   }, 120_000);
+
+  // Codex QA F4 reproducer and its acceptance: a redrawn frame is re-derived even without a re-ask, keyed by its claim, and the
+  // re-derived decision must match a recorded one (absent or changed fails).
+  it.each(['identity', 'protected_finding'] as const)('forces reconstruction of a %s redraw without a re-ask and compares its decision', async reason => {
+    const s = await fixture(false, false, 'page');
+    const context = structuredClone(s.context), cp = context.checkpoint;
+    cp.authority.pageRedrawRecoveryPolicy = PAGE_REDRAW_RECOVERY;
+    const page = structuredClone(s.jsonRecords.get(cp.outputs.native_book).pages[0]);
+    const picked = structuredClone(page.attempts[0]); picked.attempt = 1; picked.candidate.imageName = 'page_0_1.png';
+    page.status = 'qa_supported'; page.attempts[0].attempt = 0; page.attempts.push(picked); page.chosen = picked;
+    cp.outputs.native_page_0 = randomUUID(); s.jsonRecords.set(cp.outputs.native_page_0, page);
+    const decision = { version: 'bound-page-retry/v1', contextSha: page.contextSha, parentImageSha: page.attempts[0].candidate.imageSha,
+      decision: { action: 'hold', reason }, redraw: { version: PAGE_REDRAW_RECOVERY, reason } };
+    cp.calls.page_0_1 = structuredClone(cp.calls.page_0_0);
+    const evidence = { readJson: async (id: string) => s.jsonRecords.get(id), result: async (step: string) => s.resultRecords.get(step)! };
+    const done = Error('synthetic runtime boundary captured');
+    const probe = async (stored: unknown, rederived: unknown) => {
+      if (stored === undefined) delete cp.outputs.page_retry_0;
+      else { cp.outputs.page_retry_0 = randomUUID(); s.jsonRecords.set(cp.outputs.page_retry_0, stored); }
+      let forwarded: unknown = 'unset';
+      producer.observe = async r => { forwarded = await r.load('native_page_0'); await r.save('page_retry_0', rederived); throw done; };
+      const outcome = await replayEngineRecordedBook(context, evidence).then(() => 'resolved', (e: Error & { code?: string }) => e === done ? 'compared' : e.code ?? e.message);
+      return { forwarded, outcome };
+    };
+    // The saved derivative is never forwarded: the producer re-derives it, even once the stored label is removed.
+    expect(await probe(decision, decision)).toEqual({ forwarded: null, outcome: 'compared' });
+    const { redraw: _label, ...unlabelled } = decision;
+    expect(await probe(unlabelled, decision)).toEqual({ forwarded: null, outcome: 'engine_readmission_output_changed' });
+    expect(await probe({ ...decision, redraw: { ...decision.redraw, reason: reason === 'identity' ? 'protected_finding' : 'identity' } }, decision))
+      .toEqual({ forwarded: null, outcome: 'engine_readmission_output_changed' });
+    expect(await probe(undefined, decision)).toEqual({ forwarded: null, outcome: 'engine_readmission_page_retry_missing' });
+    // Without the redraw authority the historical loader behavior is unchanged.
+    delete cp.authority.pageRedrawRecoveryPolicy;
+    expect((await probe(decision, decision)).forwarded).not.toBeNull();
+  });
 
   it('R2 P3 derives the identity exception from verified raw review rather than a saved safety flag',async()=>{
     const s=await fixture(false,false),asset=await import('../private-assets').then(m=>m.loadEnginePrivateAsset(s.db,s.cp.outputs.native_book));

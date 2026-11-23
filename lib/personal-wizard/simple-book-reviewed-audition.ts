@@ -2126,9 +2126,11 @@ export async function illustrateReviewedAudition(args: {
       if (first.status === 'unavailable') fail(first.error ?? 'audition_page_unavailable');
       const plan = planBoundPageCorrection(first, context, contextSha, canonical, args.savedPageRecovery?.version);
       // page-redraw-recovery/v1: a frame the edit may not fix gets one fresh drawing in its existing second slot, from the same
-      // references, with the canonical typed corrections. Safety, invalid citations and unusable evidence still park.
+      // references, with the canonical typed corrections. Safety, invalid citations and unusable evidence still park, and so does a
+      // frame whose focused recheck the budget refused: its saved hold names that reason, and no further render or review is bought.
       const redraw = args.savedPageRecovery?.redraw === PAGE_REDRAW_RECOVERY && plan.decision.action === 'hold' &&
-        (PAGE_REDRAW_REASONS as readonly string[]).includes(plan.decision.reason) && !!first.candidate && !!first.assessment
+        (PAGE_REDRAW_REASONS as readonly string[]).includes(plan.decision.reason) && !!first.candidate && !!first.assessment &&
+        !stoppedBeforeReviewRecheck(first)
         ? plan.decision.reason : null;
       await args.save('page_retry_' + pageNumber, { version: BOUND_PAGE_RETRY_POLICY, contextSha,
         parentImageSha: first.candidate?.imageSha ?? null, decision: plan.decision,

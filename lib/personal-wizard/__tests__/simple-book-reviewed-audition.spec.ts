@@ -3587,6 +3587,54 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(h.saved.get('page_retry_2')).not.toHaveProperty('redraw');
     });
 
+    // Codex QA F1 reproducer: a refused focused recheck keeps the named saved-frame hold, with or without the redraw opt-in.
+    it.each([false, true])('keeps the saved illustration budget hold when redraw is %s', async canRedraw => {
+      const { h, input } = await proofInput(within, BOOK);
+      const { EngineSiteError } = await import('@/lib/engine-site/contract');
+      const renders: string[] = [];
+      const stop = await runNativeBookFrames({
+        ...input, ...retryOptions, savedPageRecovery: SAVED_PAGE_RECOVERY,
+        ...(canRedraw ? { pageRedraw: PAGE_REDRAW_RECOVERY } : {}),
+        render: async (...args) => {
+          renders.push(args[0]);
+          if (args[0] === 'page_2_1') throw new EngineSiteError('engine_budget_exhausted');
+          return input.render(...args);
+        },
+        judge: async (...args) => {
+          if (args[0] === 'page_2_0_qa2') throw new ReviewedAuditionError(AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED);
+          const response = await input.judge(...args);
+          return args[0] === 'page_2_0_qa' ? findingReply(response, 'uncertain') : response;
+        },
+      }).then(() => 'completed', error => error.code ?? error.message);
+      expect({ stop, renders, hold: h.saved.get(SAVED_PAGE_HOLD_OUTPUT) }).toMatchObject({
+        stop: 'audition_saved_page_held',
+        renders: ['page_0_0', 'page_1_0', 'page_2_0'],
+        hold: { pageNumber: 2, attempts: 1, reason: 'no_confirmed_defect',
+          reviewBudgetExhausted: true, rechecked: false, candidateSha: image('page_2_0').imageSha },
+      });
+      expect(h.saved.get('page_retry_2')).not.toHaveProperty('redraw');
+    });
+
+    // Readmission re-derives a redrawn frame from its receipts; the same inputs must reproduce the same decision and frame exactly.
+    it.each(['identity', 'protected_finding'] as const)('a %s redraw re-derives to the identical decision record and chosen frame', async reason => {
+      const runOnce = async () => {
+        const { h, input } = await proofInput(within, BOOK);
+        await runNativeBookFrames({ ...input, ...redrawOptions,
+          identity: async (...args) => reason === 'identity' && args[0] === frame + '_identity' ? identity(.69) : input.identity(args[0]),
+          judge: async (...args) => {
+            const reply = await input.judge(...args);
+            if (reason !== 'protected_finding' || args[0] !== frame + '_qa') return reply;
+            return protectedReply(reply, (args[2] as { requirementIds: string[] }).requirementIds.find(id => id.startsWith('anatomy:'))!);
+          } });
+        return { retry: h.saved.get('page_retry_2'), page: h.saved.get('page_2') };
+      };
+      const [a, b] = [await runOnce(), await runOnce()];
+      expect(a.retry).toMatchObject({ redraw: { reason } });
+      expect(JSON.stringify(b.retry)).toBe(JSON.stringify(a.retry));
+      expect(JSON.stringify(b.page)).toBe(JSON.stringify(a.page));
+      expect((a.page as SavedPage).chosen.candidate.imageName).toBe(redraw + '.png');
+    });
+
     it('the opt-in requires saved-page recovery', async () => {
       const { h, input } = await proofInput(within, BOOK);
       await expect(runNativeBookFrames({ ...input, ...retryOptions, pageRedraw: PAGE_REDRAW_RECOVERY })).rejects.toThrow('page_proof_scope');

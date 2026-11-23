@@ -4,6 +4,8 @@ import { ENGINE_SITE_PROTOCOL } from './contract';
 import { engineSiteCheckoutEnabled } from './offer';
 import { startEnginePersonalJob } from './personal-jobs';
 import { configuredEngineSpendPolicy, engineQaQueueBinding, type EngineSpendPolicy } from './platform-policy';
+import { parseEngineCheckpoint } from './durable-worker';
+import { matchesEngineQaQueuePayment } from './qa-fake-payment';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope, isEngineQaOrder } from './qa-order-policy';
 
 const TERMINAL = new Set(['done', 'failed', 'engine_site_accept', 'engine_site_review', 'engine_site_operator', 'engine_site_terminal']);
@@ -12,6 +14,8 @@ const STALE_MS = 90_000;
 export const ENGINE_QA_QUEUE_STALE_MS = 15 * 60_000;
 /** Queue mode: a committed simulated payment whose first wake never created a job. */
 export const ENGINE_QA_QUEUE_NO_JOB_MS = 60_000;
+/** Queue mode only: a sealed book at accept is runnable (its free acceptance is re-queued); review, operator and terminal rows are not. */
+const QUEUE_TERMINAL = new Set(['done', 'failed', 'engine_site_review', 'engine_site_operator', 'engine_site_terminal']);
 
 /**
  * QA Preview stand-in for the production crons (Vercel runs crons on Production only). When the QA parent's own
@@ -74,11 +78,19 @@ async function restartStalledQaQueue(db: PrismaClient, orderId: string, qa: NonN
     if (order.status !== 'paid' || !paidAt || now - paidAt < ENGINE_QA_QUEUE_NO_JOB_MS) return 'running' as const;
     epoch = paidAt;
   } else {
-    if (!['pending', 'running'].includes(job.status) || TERMINAL.has(job.currentStage ?? '')) return 'idle' as const;
+    if (!['pending', 'running'].includes(job.status) || QUEUE_TERMINAL.has(job.currentStage ?? '')) return 'idle' as const;
+    // A sealed book waits for free acceptance (production-worker.ts). Only that runnable checkpoint, never another accept-stage row.
+    if (job.currentStage === 'engine_site_accept') {
+      let checkpoint: ReturnType<typeof parseEngineCheckpoint>;
+      try { checkpoint = parseEngineCheckpoint(job.pipelineCache); } catch { return 'idle' as const; }
+      if (checkpoint.phase !== 'accept' || !checkpoint.outputs.materialized_book) return 'idle' as const;
+    }
     const leased = job.lockedBy !== null && job.leaseExpiresAt !== null && job.leaseExpiresAt.getTime() > now;
     if (leased || now - job.updatedAt.getTime() < ENGINE_QA_QUEUE_STALE_MS) return 'running' as const;
     epoch = job.updatedAt.getTime();
   }
+  // The callback runs only an order whose durable payment receipt names this deployment and policy: never publish one it will drop.
+  if (!await matchesEngineQaQueuePayment(db, orderId, binding)) return 'deployment_changed' as const;
   const { enqueueEngineQaOrder } = await import('./qa-queue');
   await enqueueEngineQaOrder(orderId, binding, epoch);
   return 'enqueued' as const;
