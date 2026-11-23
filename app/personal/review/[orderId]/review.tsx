@@ -176,6 +176,7 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       <h2>{data.pageHold.pageNumber === 0 ? 'כריכה' : 'עמוד ' + data.pageHold.pageNumber}</h2>
       <p>{pageHoldReasons[data.pageHold.reason]}</p>
       {data.pageHold.reviewEndedAtOutputLimit && <p>ביקורת האיור הגיעה למגבלת אורך התשובה.</p>}
+      {data.pageHold.reviewBudgetExhausted && <p>יתרת התקציב לא הספיקה לביקורת נוספת על האיור השמור.</p>}
       <p>מספר ניסיונות איור {data.pageHold.attempts}{data.pageHold.rechecked && ' · נערכה ביקורת חוזרת'}</p>
       {data.pageHold.requirements.length > 0 && <ul>{data.pageHold.requirements.map(requirement =>
         <li key={requirement}><bdi>{requirement}</bdi></li>)}</ul>}

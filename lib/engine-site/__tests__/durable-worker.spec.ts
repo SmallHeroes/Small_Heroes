@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { canonicalHash } from '@/lib/canonical-json';
 import { engineTestDb } from './engine-test-db';
 import { startEnginePersonalJob, loadEngineOrderSnapshot } from '../personal-jobs';
-import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, type EngineSpendPolicy } from '../platform-policy';
+import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineOrderSteps, type EngineSpendPolicy } from '../platform-policy';
 import { parseEngineCheckpoint, runEngineDurableInvocation, ENGINE_CHUNK_BUDGET_MS, ENGINE_LONG_BUDGET_MS, ENGINE_QA_QUEUE_BUDGET_MS, type PreparedEngineCall } from '../durable-worker';
 import { inspectEngineOrderMeter } from '../order-meter';
 import type { EnginePrivateStorage } from '../private-storage';
@@ -24,7 +24,7 @@ import { prepareEngineResponse } from '../provider-plans';
 import { createNativeReviewCaller } from '../native-page-review';
 import { readQaSavedPageHold } from '../qa-saved-page';
 import { ENGINE_SAVED_PAGE_HELD } from '../contract';
-import { AUDITION_PIXEL_OUTPUT_LIMIT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 const policy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sourceRevision: 'a'.repeat(40), maximumMicroUsd: 10_000_000,
   maximumCalls: 200, approvalReference: 'SYNTHETIC_TEST_ONLY', approvedBy: 'synthetic_test', approvedAt: '2026-11-04T00:00:00.000Z',
   paidProviderActivation: 'owner_approved_live_personal_orders' };
@@ -126,6 +126,46 @@ describe('saved illustration recovery in the durable worker', () => {
     expect(state.calls[step].resultAssetId).not.toBe(state.calls[step + '2'].resultAssetId);
     expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({
       logicalCalls: 3, pendingCalls: 0, unknownCalls: 0, failedCalls: 1, blocked: false,
+    });
+  });
+
+  it('reports a budget refusal of a saved review recheck before any second provider dispatch', async () => {
+    const step = 'page_0_0_qa', slots = engineOrderSteps(recovery);
+    const largest = slots.reduce((a, b) => a.maximumMicroUsd > b.maximumMicroUsd ? a : b);
+    const reviewReserve = slots.find(slot => slot.id === step)!.maximumMicroUsd;
+    const s = await setup({ ...recovery, maximumMicroUsd: largest.maximumMicroUsd }, true);
+    s.execute.mockResolvedValueOnce({ kind: 'completed', result: {
+      output: { synthetic: true }, raw: { synthetic: true }, estimatedMicroUsd: largest.maximumMicroUsd - reviewReserve,
+    } });
+    const body = { model: 'gpt-6.1-sol', service_tier: 'default', reasoning: { effort: 'medium' },
+      instructions: 'Synthetic QA only', input: 'Previously saved candidate', max_output_tokens: 1000,
+      text: { format: { type: 'json_schema', name: 'synthetic', strict: true, schema: {
+        type: 'object', properties: {}, required: [], additionalProperties: false,
+      } } } };
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response(JSON.stringify({
+      id: 'resp_synthetic_budget_cutoff', status: 'incomplete', error: null, model: body.model, service_tier: 'default',
+      incomplete_details: { reason: 'max_output_tokens' }, max_output_tokens: 1000, usage: { input_tokens: 500, output_tokens: 1000 },
+    })));
+    const ports = { fetch, openAIKey: () => 'SYNTHETIC_TEST_ONLY', anthropicKey: () => { throw Error('forbidden'); } };
+    const seenRefusals: unknown[] = [];
+    const recipe = async (runtime: EngineRuntime) => {
+      await runtime.call(s.plan(largest.id));
+      const review = createNativeReviewCaller(runtime, ports);
+      try { await review(step, body, 'page'); }
+      catch (error) { if ((error as { code?: string }).code !== AUDITION_PIXEL_OUTPUT_LIMIT) throw error; }
+      try { await review(step + '2', body, 'page'); }
+      catch (error) {
+        if ((error as { code?: string }).code !== AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED) throw error;
+        seenRefusals.push(error);
+      }
+    };
+    expect(await s.invoke(recipe)).toMatchObject({ kind: 'progress' });
+    expect(await s.invoke(recipe)).toMatchObject({ kind: 'progress' });
+    expect(await s.invoke(recipe)).toMatchObject({ kind: 'progress' });
+    expect(seenRefusals).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({
+      logicalCalls: 2, pendingCalls: 0, failedCalls: 1, unknownCalls: 0, blocked: true,
     });
   });
 

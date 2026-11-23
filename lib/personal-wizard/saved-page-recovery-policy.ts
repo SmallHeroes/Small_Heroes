@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const SAVED_PAGE_RECOVERY = 'saved-page-recovery/v1' as const;
 export const AUDITION_PIXEL_OUTPUT_LIMIT = 'audition_pixel_output_limit' as const;
+export const AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED = 'audition_page_recheck_budget_exhausted' as const;
 export const pageReviewRetrySlot = (step: string) => /^page_[0-8]_[01]_qa$/.test(step) ? step + '2' : undefined;
 export const SAVED_PAGE_HOLD_OUTPUT = 'saved_page_hold' as const;
 export const savedPageHoldSchema = z.object({
@@ -12,6 +13,7 @@ export const savedPageHoldSchema = z.object({
   candidateSha: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   rechecked: z.boolean(),
   reviewEndedAtOutputLimit: z.boolean(),
+  reviewBudgetExhausted: z.literal(true).optional(),
   requirements: z.array(z.string().regex(/^[a-z][a-z0-9_]*(?::[A-Za-z0-9_.-]+)*$/).max(160)).max(32),
 }).strict();
 export type SavedPageHold = z.infer<typeof savedPageHoldSchema>;

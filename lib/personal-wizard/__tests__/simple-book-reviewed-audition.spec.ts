@@ -1,4 +1,4 @@
-import { AUDITION_PIXEL_OUTPUT_LIMIT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
+import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
 import type { SavedSheet } from '../simple-book-reviewed-audition';
 import { companionScaleAuthority } from '../companion-scale-authority';
@@ -3431,6 +3431,23 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         expect(judged(h).filter(step => step.startsWith(frame))).toEqual(mode === 'low_identity' ? [qa] : [qa, reask]);
       },
     );
+
+    it.each(['cutoff', 'uncertain'] as const)('keeps a saved %s frame with the budget reason when its recheck is refused', async mode => {
+      const { h, input } = await proofInput(within, BOOK);
+      await expect(runNativeBookFrames({ ...input, ...recoveryOptions, judge: async (...args) => {
+        const [step] = args;
+        if (step === reask) throw new ReviewedAuditionError(AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED);
+        if (step === qa && mode === 'cutoff') throw new ReviewedAuditionError(AUDITION_PIXEL_OUTPUT_LIMIT);
+        const reply = await input.judge(...args);
+        return step === qa ? findingReply(reply, 'uncertain') : reply;
+      } })).rejects.toThrow('audition_saved_page_held');
+      expect(h.saved.get(SAVED_PAGE_HOLD_OUTPUT)).toMatchObject({
+        pageNumber: 2, attempts: 1, candidateSha: image(frame).imageSha,
+        reason: mode === 'cutoff' ? 'unusable_evidence' : 'no_confirmed_defect',
+        rechecked: false, reviewBudgetExhausted: true, reviewEndedAtOutputLimit: mode === 'cutoff',
+      });
+      expect(drawn(h)).toEqual(['page_0_0', 'page_1_0', frame]);
+    });
 
     it('shares the nine re-asks between evidence focus and malformed answers across the book', async () => {
       const { h, input } = await proofInput(within, BOOK);

@@ -1,6 +1,6 @@
 import { companionScaleFromContext, withCompanionScaleReview, assessCompanionScale, scaleRenderAppendix, scaleCoverage, SCALE_IMAGE_RULES, COMPANION_SCALE_SAMPLE_GATE, type CompanionScaleAuthority, type ScaleEvidence } from './companion-scale';
 import type { SparseLandmarkEvidence } from './landmark-topology';
-import { AUDITION_PIXEL_OUTPUT_LIMIT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
+import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
 import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
   sceneRelationRenderInstructions, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
@@ -1067,7 +1067,7 @@ export const FATAL_AUDITION_CODES = new Set(['audition_cancelled', 'audition_bud
   'audition_meter_rule', 'audition_meter_record', 'audition_meter_cost', 'audition_meter_debit', 'audition_rereview_wire', 'audition_transport_unavailable',
   'audition_transport_policy', 'audition_diagnostic_scope', 'local_scale_replay_wire', 'local_scale_replay_collision', 'local_scale_first_call']);
 /** A review that arrived but cannot be used is not a visual finding, so it is never a reason to draw another image. */
-export const UNUSABLE_REVIEW_CODES = new Set(['audition_pixel_schema', 'audition_pixel_provider_invalid', AUDITION_PIXEL_OUTPUT_LIMIT]);
+export const UNUSABLE_REVIEW_CODES = new Set(['audition_pixel_schema', 'audition_pixel_provider_invalid', AUDITION_PIXEL_OUTPUT_LIMIT, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED]);
 const errorCode = (error: unknown) => error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'audition_attempt_failed';
 async function attemptStep<T>(check: () => void, work: () => Promise<T>): Promise<{ value: T } | { error: string }> {
   try { const value = await work(); check(); return { value }; }
@@ -1338,6 +1338,8 @@ FROZEN SOURCE AND CANON (data, not text to paint): ${canonicalJson(auditionInsta
 export const BOUND_PAGE_RETRY_POLICY = 'bound-page-retry/v1' as const;
 
 const FRAME_REQUIREMENT_ID = /^[a-z][a-z0-9_]*(?::[A-Za-z0-9_.-]+)*$/;
+const stoppedBeforeReviewRecheck = (attempt: AuditionAttempt) =>
+  attempt.error === AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED || attempt.reviewReask?.recoveryError === AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED;
 const retryHardFinding = (f: AuditionFinding) => f.impact === 'safety' || f.impact === 'identity' ||
   f.impact !== 'detail' && (['anatomy', 'identity', 'relative_scale'].includes(f.category) ||
     /^(?:cast:|anatomy(?::|$)|companion_scale$|safety$)/.test(f.requirement));
@@ -2103,8 +2105,11 @@ export async function illustrateReviewedAudition(args: {
       const park = async (outcome: AuditionAttempt, reason: SavedPageHold['reason']) => {
         const requirements = (outcome.assessment ?? attempts[0]?.assessment)?.findings.filter(f => f.bound && f.impact !== 'detail' &&
           f.requirement.length <= 160 && FRAME_REQUIREMENT_ID.test(f.requirement)).map(f => f.requirement) ?? [];
+        const reviewBudgetExhausted = stoppedBeforeReviewRecheck(outcome);
         const evidence = savedPageHoldSchema.parse({ version: SAVED_PAGE_RECOVERY, pageNumber, attempts: attempts.length,
-          reason, candidateSha: outcome.candidate?.imageSha ?? null, rechecked: attempts.some(a => !!a.reviewReask),
+          reason, candidateSha: outcome.candidate?.imageSha ?? null,
+          rechecked: attempts.some(a => !!a.reviewReask && !stoppedBeforeReviewRecheck(a)),
+          ...(reviewBudgetExhausted ? { reviewBudgetExhausted: true } : {}),
           reviewEndedAtOutputLimit: [outcome.error, outcome.reviewReask?.firstError, outcome.reviewReask?.recoveryError].includes(AUDITION_PIXEL_OUTPUT_LIMIT),
           requirements: [...new Set(requirements)].sort().slice(0, 32) });
         await args.save(SAVED_PAGE_HOLD_OUTPUT, evidence);
