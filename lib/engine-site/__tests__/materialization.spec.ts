@@ -20,6 +20,8 @@ import { buildEngineBookPdf } from '../book-pdf';
 import { engineOperatorIds, loadEngineReaderBook } from '../reader';
 import { handleEngineBookRead, handleEngineBookStatus, type EngineReaderPorts } from '../reader-http';
 import { type EnginePrivateStorage } from '../private-storage';
+import { inspectEngineOrderMeter } from '../order-meter';
+import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT } from '../narration-retry-policy';
 const out = resolve('_review/engine-site-launch/m10-reader-materialization/synthetic-tmp');
 const policy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sourceRevision: 'a'.repeat(40), maximumMicroUsd: 10_000_000,
   maximumCalls: 200, approvalReference: 'SYNTHETIC_TEST_ONLY', approvedBy: 'synthetic_test', approvedAt: '2026-11-04T00:00:00.000Z', paidProviderActivation: 'owner_approved_live_personal_orders' };
@@ -34,10 +36,10 @@ beforeAll(async () => {
 });
 const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
 afterEach(async () => { vi.restoreAllMocks(); for (const s of stores.splice(0)) await s.pg.close(); });
-async function setup() {
+async function setup(spend: EngineSpendPolicy = policy) {
   const s = await engineTestDb(); stores.push(s); const objects = new Map<string, Buffer>();
   const storage: EnginePrivateStorage = { put: async (key, bytes) => { objects.set(key, Buffer.from(bytes)); }, read: async key => objects.get(key)!, sign: async () => { throw Error('no_signed_public_assets'); } };
-  await startEnginePersonalJob(s.db, 'synthetic_order', policy);
+  await startEnginePersonalJob(s.db, 'synthetic_order', spend);
   const snapshot = s.prepared.snapshot, title = 'הַסֵּפֶר שֶׁל סינתטי 123', text = 'סינתטי הביט סביבו. הוא שמע צליל קטן, לקח נשימה והמשיך ללכת בדרך. איזה יום יפה!';
   const pages = frames(manifest()).map((f, n) => ({ pageNumber: n, contextSha: canonicalHash(n), status: 'qa_supported', attempts: [],
     chosen: { ...f.attempt, attempt: 0, status: 'qa_supported', review: {}, candidate: { imageName: `page_${n}_0.png`, imageSha: assetBytesSha256(image) } } }));
@@ -60,6 +62,92 @@ async function setup() {
   const ports: EngineReaderPorts = { db: s.db, storage: () => storage, enabled: true, proxyBytes: true, parent: async () => ({ id: s.parent.id }) };
   return { ...s, storage, objects, pages, materialize, invoke, finish, fetchTts, ports, title, text };
 }
+describe('narration-retry/v1 through actual durable invocations and the SQL meter (synthetic TTS only)', () => {
+  const retryPolicy: EngineSpendPolicy = { ...policy, engineProfile: { version: 'customer-current-engine/v9',
+    imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
+    narrationRetryPolicy: NARRATION_RETRY_POLICY } };
+  const page = (init: any) => JSON.parse(init.body).text as string;
+  const tts = (failures: Map<number, number | 'timeout'>, bodies: string[]) => vi.fn(async (_url: unknown, init: any) => {
+    const text = page(init), call = bodies.push(text);
+    const failure = failures.get(call);
+    if (failure === 'timeout') throw Object.assign(Error('synthetic timeout'), { name: 'TimeoutError' });
+    if (failure) return new Response('{"detail":{"status":"system_busy"}}', { status: failure, headers: { 'content-type': 'application/json' } });
+    return new Response(new Uint8Array(audio), { headers: { 'content-type': 'audio/mpeg', 'request-id': 'synthetic-tts-' + call, 'character-cost': String(text.length) } });
+  });
+  const run = async (s: Awaited<ReturnType<typeof setup>>, fetchTts: ReturnType<typeof tts>) => {
+    const m = createEngineMaterializer({ db: s.db, storage: s.storage, snapshot: s.prepared.snapshot,
+      narration: { fetch: fetchTts as typeof fetch, key: () => 'SYNTHETIC_NOT_A_KEY' } });
+    const kinds: string[] = [];
+    for (let n = 0; n < 14; n++) {
+      const result = await s.invoke(m); kinds.push(result.kind);
+      const cp = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
+      if (cp.phase !== 'materialize' || result.kind !== 'progress') break;
+    }
+    return kinds;
+  };
+  const meterOf = async (s: Awaited<ReturnType<typeof setup>>) => {
+    const cp = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
+    return { cp, meter: await inspectEngineOrderMeter(s.db, cp.authority) };
+  };
+
+  it('a 503 on page 3 settles as a known failure, the single exact-wire retry narrates it, and the book reaches accept with nine clips', async () => {
+    const s = await setup(retryPolicy), bodies: string[] = [];
+    const fetchTts = tts(new Map([[4, 503]]), bodies);
+    await run(s, fetchTts);
+    const { cp, meter } = await meterOf(s);
+    expect(cp.phase).toBe('accept');
+    expect(fetchTts).toHaveBeenCalledTimes(10);
+    expect(bodies[3]).toBe(bodies[4]);
+    expect(cp.calls[NARRATION_RETRY_SLOT.id].wireSha256).toBe(cp.calls.narration_3.wireSha256);
+    expect(meter).toMatchObject({ blocked: false, failedCalls: 1, unknownCalls: 0, pendingCalls: 0 });
+    const c = await loadEngineReaderBook(s.db, s.storage, 'synthetic_order');
+    expect(c.book.pages).toHaveLength(9);
+    expect(c.book.pages.every(p => p.audio.sha256 === assetBytesSha256(audio))).toBe(true);
+    // Later invocations replay both receipts and never call the provider again.
+    await s.invoke(createEngineMaterializer({ db: s.db, storage: s.storage, snapshot: s.prepared.snapshot,
+      narration: { fetch: fetchTts as typeof fetch, key: () => 'SYNTHETIC_NOT_A_KEY' } }));
+    expect(fetchTts).toHaveBeenCalledTimes(10);
+  }, 180_000);
+
+  it.each([
+    ['a second transient page after the slot was used', new Map<number, number | 'timeout'>([[2, 429], [5, 503]])],
+    ['a retry that fails again', new Map<number, number | 'timeout'>([[4, 503], [5, 503]])],
+  ])('%s holds without a third provider attempt for that page', async (_label, failures) => {
+    const s = await setup(retryPolicy), bodies: string[] = [];
+    const fetchTts = tts(failures, bodies);
+    const kinds = await run(s, fetchTts);
+    expect(kinds.slice(-1)[0]).toBe('held');
+    const { cp, meter } = await meterOf(s);
+    expect(cp.outputs.materialized_book).toBeUndefined();
+    // Five provider calls: no third attempt for the failing page and no page after it.
+    expect(fetchTts).toHaveBeenCalledTimes(5);
+    expect(meter.blocked).toBe(true);
+    expect(Object.keys(cp.calls).filter(step => step.startsWith('narration'))).toHaveLength(5);
+  }, 180_000);
+
+  it('a timeout without a response keeps the full reserve as unknown and is never repeated, even with the opt-in', async () => {
+    const s = await setup(retryPolicy), bodies: string[] = [];
+    const fetchTts = tts(new Map([[2, 'timeout']]), bodies);
+    const kinds = await run(s, fetchTts);
+    expect(kinds.slice(-1)[0]).toBe('held');
+    const { cp, meter } = await meterOf(s);
+    expect(cp.calls[NARRATION_RETRY_SLOT.id]).toBeUndefined();
+    expect(meter).toMatchObject({ blocked: true, unknownCalls: 1 });
+    expect(fetchTts).toHaveBeenCalledTimes(2);
+  }, 180_000);
+
+  it('without the opt-in a 503 keeps the historical unknown-cost hold and no retry slot exists', async () => {
+    const s = await setup(), bodies: string[] = [];
+    const fetchTts = tts(new Map([[2, 503]]), bodies);
+    const kinds = await run(s, fetchTts);
+    expect(kinds.slice(-1)[0]).toBe('held');
+    const { cp, meter } = await meterOf(s);
+    expect(cp.authority.budget.steps.some(step => step.id === NARRATION_RETRY_SLOT.id)).toBe(false);
+    expect(meter).toMatchObject({ blocked: true, unknownCalls: 1 });
+    expect(fetchTts).toHaveBeenCalledTimes(2);
+  }, 180_000);
+});
+
 describe('private nine-scene book/narration/PDF materialization (synthetic providers only)', () => {
   it('R2-11 persists and settles billed audio before a free decode outage, then retries decode without repurchasing that page',async()=>{
     const s=await setup(),probe=vi.fn().mockRejectedValueOnce(Object.assign(Error('synthetic_missing_decoder'),{code:'ENOENT'})).mockResolvedValue(1.2);

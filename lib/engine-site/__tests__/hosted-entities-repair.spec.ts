@@ -20,6 +20,7 @@ import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_EDIT, HOSTED_ENTITIES_HELD,
 import { hostedEntitiesCorrection } from '../hosted-entities-repair';
 import { hostedSheetHoldReason } from '../hosted-sheet-repair';
 import { PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { NARRATION_RETRY_POLICY } from '../narration-retry-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { hash } from './fixtures';
 
@@ -297,6 +298,35 @@ describe('page redraw opt-in reaches the native page runner', () => {
       await expect(f.run()).rejects.toBe(handoffBoundary);
       expect(stages.pages.mock.calls.slice(-1)[0][0].pageRedraw).toBe(expected);
     }
+  });
+});
+
+describe('the proposed protected-Preview profile', () => {
+  it('the deployed 11/23 profile plus the three new opt-ins validates, adds exactly three slots and fits 121 calls / $12', () => {
+    // engineProfile of SPEND-POLICY.json deployed on e51ec04c (dpl_CTBZertfuedXDb1uYY95bpYWd6vm), verbatim.
+    const deployed = engineSpendPolicySchema.parse({ ...basePolicy, maximumMicroUsd: 12_000_000, maximumCalls: 121,
+      qaWorkerDispatch: ENGINE_QA_QUEUE_DISPATCH, engineProfile: { version: ENGINE_CURRENT_CUSTOMER_V9,
+        imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
+        hostedResponsesWaitPolicy: 'hosted-responses-wait/v1', hostedLocationsRepairPolicy: 'hosted-locations-repair/v1',
+        materialFunctionPolicy: 'entity-material-function/v2', storyComparisonPolicy: 'story-comparison-impact/v1',
+        storyboardRequirementShapePolicy: 'storyboard-requirement-shape/v1', storyboardRefusalRepairPolicy: 'storyboard-compile-refusal-repair/v1',
+        storyContentRepairPolicy: 'story-content-repair/v1', storyComparisonOutputRetryPolicy: 'story-comparison-output-retry/v1',
+        savedPageRecoveryPolicy: 'saved-page-recovery/v1' } });
+    const proposed = engineSpendPolicySchema.parse({ ...deployed, engineProfile: { ...deployed.engineProfile,
+      hostedSheetRepairPolicy: ENGINE_HOSTED_SHEET_REPAIR, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY,
+      narrationRetryPolicy: NARRATION_RETRY_POLICY } });
+    const before = engineOrderSteps(deployed), after = engineOrderSteps(proposed);
+    expect(after.filter(s => !before.some(p => p.id === s.id)).map(s => s.id)).toEqual(['sheet_entities_1', 'sheet_entities_1_qa', 'narration_retry']);
+    expect(after.length).toBe(before.length + 3);
+    expect(after.length).toBeLessThanOrEqual(121);
+    const env = { ...activate, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake', GENERATION_SECRET: 'synthetic-only',
+      VERCEL_DEPLOYMENT_ID: 'dpl_synthetic' };
+    expect(configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(proposed) })).toEqual(proposed);
+    const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), proposed);
+    expect(engineOrderAuthoritySchema.safeParse(authority).success).toBe(true);
+    expect(authority).toMatchObject({ hostedSheetRepairPolicy: ENGINE_HOSTED_SHEET_REPAIR, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY,
+      narrationRetryPolicy: NARRATION_RETRY_POLICY, budget: { maximumMicroUsd: 12_000_000, maximumCalls: 121 } });
+    console.log(`PROPOSED_PROFILE_SLOTS before=${before.length} after=${after.length}`);
   });
 });
 

@@ -10,6 +10,7 @@ import { locationSheetPolicySchema, LOCATION_SHEET_PROJECTION_V2 } from '@/lib/p
 import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, ENGINE_HOSTED_RESPONSES_WAIT_POLICY, usesBoundPageRetry, usesCorrectedLocationSpatialDirection } from './current-engine-policy';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_REPAIR_STEPS } from './hosted-locations-policy';
 import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_REPAIR_STEPS } from './hosted-entities-policy';
+import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT } from './narration-retry-policy';
 import { engineImageModelPolicySchema } from './image-model-policy';
 import {localAttemptExtensionPolicySchema} from './local-attempt-extension-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
@@ -100,6 +101,8 @@ export const engineOrderAuthoritySchema = z.object({
   savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: such holds park. */
   pageRedrawRecoveryPolicy: z.literal(PAGE_REDRAW_RECOVERY).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation. Absent: a failed narration page has no repeat. */
+  narrationRetryPolicy: z.literal(NARRATION_RETRY_POLICY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: the historical flat planner requirement wire. */
   storyboardRequirementShapePolicy: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: a refused planner answer stops for the operator. */
@@ -149,6 +152,11 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyComparisonOutputRetryPolicy'], message: 'story_comparison_retry_bundle_incomplete' });
   if (value.savedPageRecoveryPolicy && !usesBoundPageRetry(value))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['savedPageRecoveryPolicy'], message: 'saved_page_recovery_requires_bound_pages' });
+  const narrationRetrySlot = value.budget.steps.find(slot => slot.id === NARRATION_RETRY_SLOT.id);
+  if (value.narrationRetryPolicy
+    ? !current || value.budget.maximumCalls < value.budget.steps.length || narrationRetrySlot?.maximumMicroUsd !== NARRATION_RETRY_SLOT.maximumMicroUsd
+    : narrationRetrySlot !== undefined)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['narrationRetryPolicy'], message: 'narration_retry_bundle_incomplete' });
   if (value.pageRedrawRecoveryPolicy && value.savedPageRecoveryPolicy !== SAVED_PAGE_RECOVERY)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['pageRedrawRecoveryPolicy'], message: 'page_redraw_requires_saved_page_recovery' });
   if (value.storyboardRequirementShapePolicy !== undefined && !current)

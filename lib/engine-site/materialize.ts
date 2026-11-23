@@ -11,7 +11,7 @@ import { assetBytesSha256, loadEnginePrivateAsset, persistEnginePrivateAsset, re
 import type { EnginePrivateStorage } from './private-storage';
 import type { EngineRuntime } from './durable-worker';
 import {localEntitiesPreparedSource,localMediaRecovery,type LocalEntitiesPreparation} from './local-current-entities';
-import { prepareEngineNarration,validateEngineNarrationAudio, type EngineNarrationPorts } from './narration';
+import { callEngineNarration,validateEngineNarrationAudio, type EngineNarrationPorts } from './narration';
 import { buildEngineBookPdf } from './book-pdf';
 
 const assetRef = z.object({ assetId: z.string().uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
@@ -88,7 +88,7 @@ export function createEngineMaterializer(args: { db: PrismaClient; storage: Engi
       const generated = await runtime.result(step), output = z.object({ b64: z.string(), imageSha: z.literal(chosen.candidate.imageSha) }).parse(generated.output);
       const image = Buffer.from(output.b64, 'base64'); if (assetBytesSha256(image) !== output.imageSha) engineSiteFail('engine_materialization_image_changed');
       const imageRef = await persist(`reader_image_${n}`, 'page', 'image/png', image);
-      const narrated = await runtime.call(prepareEngineNarration(authority, plan.rows[n].wire, args.narration));
+      const narrated = await callEngineNarration(runtime, authority, plan.rows[n].wire, args.narration);
       const audio = z.object({ b64: z.string(), audioSha256: z.string().length(64) }).parse(narrated.output);
       const bytes = Buffer.from(audio.b64, 'base64'); if (assetBytesSha256(bytes) !== audio.audioSha256) engineSiteFail('engine_materialization_audio_changed');
       const audioRef = await persist(`reader_audio_${n}`, 'audio', 'audio/mpeg', bytes);

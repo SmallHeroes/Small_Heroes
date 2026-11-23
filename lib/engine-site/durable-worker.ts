@@ -14,6 +14,7 @@ import { engineFailureDiagnosis, engineFailureDiagnosisSchema } from './failure-
 import { createLogger } from '@/lib/logger';
 import { pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep } from './story-comparison-retry-policy';
+import { ENGINE_NARRATION_TRANSIENT, NARRATION_RETRY_POLICY, isNarrationPageStep } from './narration-retry-policy';
 
 const logger = createLogger({ subsystem: 'engine-site-worker' });
 
@@ -45,16 +46,22 @@ const checkpointSchema = z.object({
 }).strict();
 export type EngineCheckpoint = z.infer<typeof checkpointSchema>;
 export type EngineProviderResult = { output: unknown; raw: unknown; estimatedMicroUsd: number | null;
-  usage?: { inputTokens: number; outputTokens: number }; model?: string; usable?: boolean; responsesOutputLimit?: true };
+  usage?: { inputTokens: number; outputTokens: number }; model?: string; usable?: boolean; responsesOutputLimit?: true;
+  /** narration-retry/v1: a received transient HTTP status without audio (prepareEngineNarration). */
+  narrationTransient?: true };
 export function engineUnusableResult(code: 'engine_worker_provider_result_unusable' | 'engine_worker_saved_result_unusable',
   result: EngineProviderResult) {
   const error = new EngineSiteError(code);
+  if (result.narrationTransient) return Object.assign(error, { cause: new EngineSiteError(ENGINE_NARRATION_TRANSIENT) });
   return result.responsesOutputLimit ? Object.assign(error, { cause: new EngineSiteError(ENGINE_RESPONSES_OUTPUT_LIMIT) }) : error;
 }
 
 export function recoverableResponseFailure(authority: EngineOrderAuthority, step: string, completed: boolean, result: EngineProviderResult | undefined) {
-  if (completed || result?.usable !== false || result.responsesOutputLimit !== true ||
+  if (completed || result?.usable !== false ||
       typeof result.estimatedMicroUsd !== 'number' || !Number.isSafeInteger(result.estimatedMicroUsd) || result.estimatedMicroUsd < 0) return {};
+  if (result.narrationTransient === true)
+    return authority.narrationRetryPolicy === NARRATION_RETRY_POLICY && isNarrationPageStep(step) ? { narrationTransientFailure: true as const } : {};
+  if (result.responsesOutputLimit !== true) return {};
   if (authority.storyComparisonOutputRetryPolicy && isStoryComparisonStep(step)) return { comparisonOutputLimit: true as const };
   if (authority.savedPageRecoveryPolicy && pageReviewRetrySlot(step)) return { pageReviewOutputLimit: true as const };
   return {};

@@ -26,13 +26,15 @@ import { parseEngineCheckpoint, type EngineProviderResult } from '../durable-wor
 import { persistEnginePrivateAsset, assetBytesSha256 } from '../private-assets';
 import { reserveEngineCall, settleEngineCall } from '../order-meter';
 import { prepareEngineNarration } from '../narration';
+import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT } from '../narration-retry-policy';
 const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
 afterEach(async () => { producer.observe = undefined; for (const s of stores.splice(0)) await s.pg.close(); });
-async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutoff?: 'comparison' | 'page') {
+async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutoff?: 'comparison' | 'page', narrationFailure?: { page: number; retried: boolean }) {
   const policy = JSON.parse(syntheticEngineActivationEnv().ENGINE_SITE_SPEND_POLICY!);
-  if (cutoff) policy.engineProfile = { version: ENGINE_CURRENT_CUSTOMER_V9, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
+  if (cutoff || narrationFailure) policy.engineProfile = { version: ENGINE_CURRENT_CUSTOMER_V9, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
     imageModelPolicy: { version: ENGINE_IMAGE26_POLICY, model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
-    storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1, storyComparisonOutputRetryPolicy: STORY_COMPARISON_OUTPUT_RETRY_POLICY };
+    storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1, storyComparisonOutputRetryPolicy: STORY_COMPARISON_OUTPUT_RETRY_POLICY,
+    ...(narrationFailure ? { narrationRetryPolicy: NARRATION_RETRY_POLICY } : {}) };
   const s = await engineTestDb(); stores.push(s); await startEnginePersonalJob(s.db, 'synthetic_order', policy);
   const cp = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
   const objects = new Map<string, Buffer>(), storage = { put: async (k: string,b: Buffer) => { objects.set(k,b); }, read: async (k: string) => objects.get(k)!, sign: async () => '' };
@@ -40,14 +42,15 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
   const save = async (value: unknown) => { const id = (await persistEnginePrivateAsset(s.db, storage, { ownerId: cp.ownerId, draftId: cp.draftId,
     orderId: 'synthetic_order', kind: 'receipt', contentType: 'application/json' }, Buffer.from(JSON.stringify(value)))).assetId;
     jsonRecords.set(id,structuredClone(value));return id; };
-  const record = async (step: string, result: EngineProviderResult, wire: unknown = { step }, stopped?: typeof cutoff) => {
+  const record = async (step: string, result: EngineProviderResult, wire: unknown = { step }, stopped?: typeof cutoff | 'narration') => {
     resultRecords.set(step,structuredClone(result));
     const wireSha256 = canonicalHash(wire), call = { step, wireSha256, maximumMicroUsd: cp.authority.budget.steps.find(s => s.id === step)!.maximumMicroUsd };
     await reserveEngineCall(s.db, { authority: cp.authority, call });
     const saved = { wireSha256, completed: result.usable !== false, result }, id = await save(saved);
     await settleEngineCall(s.db, { authority: cp.authority, step, wireSha256, receiptSha256: canonicalHash(saved), completed: saved.completed,
       estimatedMicroUsd: result.estimatedMicroUsd, privateResultAssetId: id,
-      ...(stopped === 'page' ? { pageReviewOutputLimit: true as const } : stopped === 'comparison' ? { comparisonOutputLimit: true as const } : {}) });
+      ...(stopped === 'page' ? { pageReviewOutputLimit: true as const } : stopped === 'comparison' ? { comparisonOutputLimit: true as const }
+        : stopped === 'narration' ? { narrationTransientFailure: true as const } : {}) });
     cp.calls[step] = { wireSha256, requestAssetId: await save({ authoritySha256: canonicalHash(cp.authority), call, wire }), resultAssetId: id, settled: true, polls: 0, deadlineAt: Date.now() + 60_000 };
   };
   const truncated = { usable: false, output: null, responsesOutputLimit: true as const,
@@ -100,8 +103,15 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
     const plan = prepareEngineNarration(cp.authority, prepareNarrationWire(n, texts[n], voice), { key: () => { throw Error('forbidden'); }, fetch: async () => { throw Error('forbidden'); } });
     const audio = Buffer.from('synthetic admitted audio bytes'), audioSha256 = assetBytesSha256(audio), characters = (plan.wire as any).narration.body.text.length;
     const cost = narrationCostMicroUsd((plan.wire as any).narration, characters);
-    await record(`narration_${n}`, { output: { b64: audio.toString('base64'), audioSha256 }, raw: { wireSha256: canonicalHash(plan.wire),
-      receipt: { requestId: `synthetic_${n}`, audioSha256, characterCost: characters, estimatedMicroUsd: cost } }, estimatedMicroUsd: cost }, plan.wire);
+    const narrated = { output: { b64: audio.toString('base64'), audioSha256 }, raw: { wireSha256: canonicalHash(plan.wire),
+      receipt: { requestId: `synthetic_${n}`, audioSha256, characterCost: characters, estimatedMicroUsd: cost } }, estimatedMicroUsd: cost };
+    if (narrationFailure?.page === n) {
+      // The page's first narration received a 503 without audio; the book's single retry slot repeated the exact wire.
+      await record(`narration_${n}`, { output: null, usable: false, narrationTransient: true, estimatedMicroUsd: cost,
+        raw: { receipt: { status: 503, characterCost: null, requestId: null, contentType: 'application/json', bytes: null, audioSha256: null,
+          estimatedMicroUsd: null }, failed: true, transientHttp: true } }, plan.wire, 'narration');
+      if (narrationFailure.retried) await record(NARRATION_RETRY_SLOT.id, narrated, plan.wire);
+    } else await record(`narration_${n}`, narrated, plan.wire);
     bookPages.push({ text, image: { sha256: imageSha }, audio: { sha256: audioSha256 } });
   }
   cp.outputs.native_book = await save({ pages }); cp.outputs.prepared_source = await save({ childB64: b64, source: { manuscript: { title: text, pages: texts.slice(1).map(text => ({text})) } } });
@@ -147,6 +157,13 @@ describe('Q5/Q11 actual raw-evidence admission (producer/compiler boundary isola
     expect(admitSaved).toHaveBeenCalledTimes(1);
     expect(execute).not.toHaveBeenCalled();
   });
+
+  it('readmits a book whose page-4 narration failed transiently and was narrated by the single exact-wire retry', async () => {
+    const s = await fixture(false, false, undefined, { page: 4, retried: true });
+    await expect(admitEngineBookEvidence(s.db, s.storage, s.context)).resolves.toHaveLength(9);
+    // Without the repeat the failure is uncovered: the real meter refuses every later page's claim.
+    await expect(fixture(false, false, undefined, { page: 4, retried: false })).rejects.toThrow('engine_previous_call_unresolved_or_failed');
+  }, 120_000);
 
   it('R2 P3 derives the identity exception from verified raw review rather than a saved safety flag',async()=>{
     const s=await fixture(false,false),asset=await import('../private-assets').then(m=>m.loadEnginePrivateAsset(s.db,s.cp.outputs.native_book));

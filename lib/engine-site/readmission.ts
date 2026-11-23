@@ -18,7 +18,7 @@ import type { EngineReaderContext } from './reader';
 import { engineResponseText } from './provider-plans';
 import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
 import { evaluatePageChildResemblanceVision, planPageChildResemblanceVisionRequest, PAGE_CHILD_RESEMBLANCE_MIN_THRESHOLD } from '@/lib/generation-pipeline/page-child-resemblance-vision';
-import { prepareEngineNarration } from './narration';
+import { callEngineNarration } from './narration';
 import { narrationVoice, prepareNarrationWire } from '@/scripts/personal-book-narration';
 import { assetBytesSha256 } from './private-assets';
 import type {AdmittedEngineInitialPreparation} from './story-preparation';
@@ -39,7 +39,7 @@ export async function admitEngineBookEvidence(db: PrismaClient, storage: EngineP
   };
   const result = async (step: string): Promise<EngineProviderResult> => {
     const r = await readEngineCallResult(db, checkpoint.authority, step), c = checkpoint.calls[step];
-    if (!r || (!r.completed && !r.comparisonOutputLimit && !r.pageReviewOutputLimit) || r.estimatedMicroUsd === null ||
+    if (!r || (!r.completed && !r.comparisonOutputLimit && !r.pageReviewOutputLimit && !r.narrationTransientFailure) || r.estimatedMicroUsd === null ||
         !r.privateResultAssetId || !c?.settled || c.wireSha256 !== r.wireSha256 || c.resultAssetId !== r.privateResultAssetId)
       engineSiteFail('engine_readmission_call_missing');
     const saved = await readJson(r.privateResultAssetId);
@@ -47,7 +47,8 @@ export async function admitEngineBookEvidence(db: PrismaClient, storage: EngineP
         saved.result.estimatedMicroUsd !== r.estimatedMicroUsd) engineSiteFail('engine_readmission_receipt_changed');
     if (!r.completed) {
       const cutoff = recoverableResponseFailure(checkpoint.authority, step, false, saved.result);
-      if (cutoff.comparisonOutputLimit !== r.comparisonOutputLimit || cutoff.pageReviewOutputLimit !== r.pageReviewOutputLimit)
+      if (cutoff.comparisonOutputLimit !== r.comparisonOutputLimit || cutoff.pageReviewOutputLimit !== r.pageReviewOutputLimit ||
+          cutoff.narrationTransientFailure !== r.narrationTransientFailure)
         engineSiteFail('engine_readmission_receipt_changed');
     }
     return saved.result;
@@ -94,7 +95,7 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
         engineSiteFail('engine_readmission_wire_changed');
       const answer = await result(plan.call.step);
       const cutoff = recoverableResponseFailure(checkpoint.authority, plan.call.step, answer.usable !== false, answer);
-      if (cutoff.comparisonOutputLimit || cutoff.pageReviewOutputLimit)
+      if (cutoff.comparisonOutputLimit || cutoff.pageReviewOutputLimit || cutoff.narrationTransientFailure)
         throw engineUnusableResult('engine_worker_saved_result_unusable', answer);
       await plan.admitSaved(answer);
       return answer;
@@ -189,8 +190,8 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
           auditionUsageCost({ input_tokens: raw.usage?.prompt_tokens, output_tokens: raw.usage?.completion_tokens }, 'identity') !== measured.estimatedMicroUsd)
         engineSiteFail('engine_readmission_identity_changed');
     }
-    const narration = prepareEngineNarration(checkpoint.authority, prepareNarrationWire(page.pageNumber, texts[page.pageNumber], voice), { key: denied, fetch: denied });
-    const answer = await runtime.call(narration), output = answer.output as any;
+    const answer = await callEngineNarration(runtime, checkpoint.authority,
+      prepareNarrationWire(page.pageNumber, texts[page.pageNumber], voice), { key: denied, fetch: denied }), output = answer.output as any;
     if (output.audioSha256 !== context.book.pages[page.pageNumber].audio.sha256) engineSiteFail('engine_readmission_audio_changed');
   }
   return final as SavedPage[];

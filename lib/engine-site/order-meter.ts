@@ -14,6 +14,7 @@ import {
 } from './contract';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted } from './qa-order-policy';
 import { isStoryComparisonStep, STORY_COMPARISON_RETRY_SLOT, STORY_COMPARISON_STEPS } from './story-comparison-retry-policy';
+import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT, isNarrationPageStep } from './narration-retry-policy';
 
 const KINDS = {
   authority: 'engine_site_authority_v1', claim: 'engine_site_call_claim_v1', result: 'engine_site_call_result_v1',
@@ -39,6 +40,7 @@ const resultSchema = z.object({
   privateResultAssetId: z.string().uuid().optional(),
   comparisonOutputLimit: z.literal(true).optional(),
   pageReviewOutputLimit: z.literal(true).optional(),
+  narrationTransientFailure: z.literal(true).optional(),
 }).strict();
 export type EngineCallResult = z.infer<typeof resultSchema>;
 const unwrap = <T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> => z.object({ value: schema }).strict().parse(input).value;
@@ -156,6 +158,20 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
       engineSiteFail('engine_story_comparison_retry_unbound');
     comparisonRecovered = retryResult?.completed === true && retryResult.estimatedMicroUsd !== null && !!retryResult.privateResultAssetId;
   }
+  // narration-retry/v1: the single retry slot repeats exactly one page's failed wire after a known transient HTTP failure.
+  const nextNarrationRetry = nextCall?.step === NARRATION_RETRY_SLOT.id ? nextCall : undefined;
+  const narrationRetry = claims.get(NARRATION_RETRY_SLOT.id) ?? nextNarrationRetry;
+  let narrationRecovered = false;
+  if (narrationRetry) {
+    const parents = [...claims.values()].filter(claim => isNarrationPageStep(claim.step) && claim.wireSha256 === narrationRetry.wireSha256);
+    const original = parents.length === 1 ? results.get(parents[0].step) : undefined;
+    if (authority.narrationRetryPolicy !== NARRATION_RETRY_POLICY || !original?.narrationTransientFailure || original.completed ||
+        original.estimatedMicroUsd === null || !original.privateResultAssetId)
+      engineSiteFail('engine_narration_retry_unbound');
+    const outcome = results.get(NARRATION_RETRY_SLOT.id);
+    narrationRecovered = !!nextNarrationRetry ||
+      (outcome?.completed === true && outcome.estimatedMicroUsd !== null && !!outcome.privateResultAssetId);
+  }
   let accountedMicroUsd = 0, knownEstimateMicroUsd = 0, pendingCalls = 0, unknownCalls = 0, failedCalls = 0, overReservedCalls = 0;
   for (const claim of claims.values()) {
     const result = results.get(claim.step);
@@ -170,7 +186,7 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
     if (!result.completed) failedCalls++;
   }
   // Keep all failures in accounting. A confirmed output cutoff can authorize only its one exact-wire successor.
-  let coveredFailures = comparisonRecovered || nextComparisonRetry ? 1 : 0;
+  let coveredFailures = (comparisonRecovered || nextComparisonRetry ? 1 : 0) + (narrationRecovered ? 1 : 0);
   if (authority.savedPageRecoveryPolicy) for (const result of results.values()) {
     if (!result.pageReviewOutputLimit) continue;
     const slot = pageReviewRetrySlot(result.step);
@@ -238,6 +254,7 @@ export async function settleEngineCall(db: PrismaClient, input: {
   privateResultAssetId?: string;
   comparisonOutputLimit?: true;
   pageReviewOutputLimit?: true;
+  narrationTransientFailure?: true;
 }, deps?: AtomicOperationDeps) {
   const authority = engineOrderAuthoritySchema.parse(input.authority);
   const result = resultSchema.parse({ step: input.step, wireSha256: input.wireSha256,
@@ -245,7 +262,11 @@ export async function settleEngineCall(db: PrismaClient, input: {
     completed: input.completed, estimatedMicroUsd: input.estimatedMicroUsd,
     ...(input.comparisonOutputLimit ? { comparisonOutputLimit: input.comparisonOutputLimit } : {}),
     ...(input.pageReviewOutputLimit ? { pageReviewOutputLimit: input.pageReviewOutputLimit } : {}),
+    ...(input.narrationTransientFailure ? { narrationTransientFailure: input.narrationTransientFailure } : {}),
     ...(input.privateResultAssetId ? { privateResultAssetId: input.privateResultAssetId } : {}) });
+  if (result.narrationTransientFailure && (authority.narrationRetryPolicy !== NARRATION_RETRY_POLICY || !isNarrationPageStep(result.step) ||
+      result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId))
+    engineSiteFail('engine_narration_retry_evidence_invalid');
   if (result.comparisonOutputLimit && (!authority.storyComparisonOutputRetryPolicy || !isStoryComparisonStep(result.step) ||
       result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId))
     engineSiteFail('engine_story_comparison_retry_evidence_invalid');
