@@ -144,7 +144,9 @@ describe('the momentum book policy carries the Dad narration inside the same cap
     expect(body).toContain('if(apiSpent+1_400_000+narrationReserve>BOOK_E2E_TRIAL.apiCapMicroUsd||');
     expect(body).toContain('momentum&&apiSpent+max.snapshot().accountedMicroUsd+1_400_000+narrationReserve>MOMENTUM_BOOK_TRIAL.cycleCapMicroUsd)break;');
     expect(body).toContain('transport:createNarrationTransport({key:elevenLabsKeyReader(config.keyFile)})');
-    expect(body).toContain("return finish('full_book_diagnostic',{...(momentum?{narration,readerPreview}:{}),");
+    const fullBook = body.split("return finish('full_book_diagnostic',{"); expect(fullBook).toHaveLength(2);
+    const fullBookEnd = fullBook[1].indexOf('});'); expect(fullBookEnd).toBeGreaterThan(0);
+    expect(fullBook[1].slice(0, fullBookEnd)).toContain('...(momentum?{narration,readerPreview}:{}),');
     expect(body.match(/narrateBook\(/g)).toHaveLength(1);
   });
 });
