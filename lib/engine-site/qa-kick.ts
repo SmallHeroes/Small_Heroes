@@ -3,11 +3,15 @@ import type { PrismaClient } from '@prisma/client';
 import { ENGINE_SITE_PROTOCOL } from './contract';
 import { engineSiteCheckoutEnabled } from './offer';
 import { startEnginePersonalJob } from './personal-jobs';
-import { configuredEngineSpendPolicy } from './platform-policy';
+import { configuredEngineSpendPolicy, engineQaQueueBinding, type EngineSpendPolicy } from './platform-policy';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope, isEngineQaOrder } from './qa-order-policy';
 
 const TERMINAL = new Set(['done', 'failed', 'engine_site_accept', 'engine_site_review', 'engine_site_operator', 'engine_site_terminal']);
 const STALE_MS = 90_000;
+/** Queue mode: no live lease and no job update for this long means the chain stopped (longer than every scheduled delay and redelivery). */
+export const ENGINE_QA_QUEUE_STALE_MS = 15 * 60_000;
+/** Queue mode: a committed simulated payment whose first wake never created a job. */
+export const ENGINE_QA_QUEUE_NO_JOB_MS = 60_000;
 
 /**
  * QA Preview stand-in for the production crons (Vercel runs crons on Production only). When the QA parent's own
@@ -18,7 +22,8 @@ export async function kickEngineQaOrder(db: PrismaClient, orderId: string, userI
   const qa = engineQaScope();
   if (!qa || userId !== qa.parentId) return 'not_qa' as const;
   const policy = (() => { try { return configuredEngineSpendPolicy(); } catch { return null; } })();
-  if (!policy || policy.qaWorkerDispatch) return 'idle' as const;
+  if (!policy) return 'idle' as const;
+  if (policy.qaWorkerDispatch) return restartStalledQaQueue(db, orderId, qa, policy, now);
   const order = await db.order.findUnique({ where: { id: orderId }, select: {
     id: true, frozenProductVersion: true, userId: true, selectedVoice: true, status: true,
     paymentProvider: true, paymentId: true, paymeTransactionId: true,
@@ -41,4 +46,40 @@ export async function kickEngineQaOrder(db: PrismaClient, orderId: string, userI
   if (leased || now - job.updatedAt.getTime() < STALE_MS) return 'running' as const;
   wake(orderId);
   return 'woken' as const;
+}
+
+/**
+ * Queue mode has no Preview cron. A runnable order whose chain stopped (a lost first wake, a dropped successor) gets one new wake per
+ * stalled state: its epoch is the stalled row's last update, so repeated polls of the same stall share one idempotency key. The wake
+ * passes every ordinary queue fence (deployment, policy digest, payment binding, lease, meter); only the existing worker calls providers.
+ */
+async function restartStalledQaQueue(db: PrismaClient, orderId: string, qa: NonNullable<ReturnType<typeof engineQaScope>>,
+  policy: EngineSpendPolicy, now: number) {
+  const binding = engineQaQueueBinding(policy);
+  if (!binding) return 'idle' as const;
+  const order = await db.order.findUnique({ where: { id: orderId }, select: {
+    id: true, frozenProductVersion: true, userId: true, selectedVoice: true, status: true,
+    paymentProvider: true, paymentId: true, paymeTransactionId: true,
+    deliveryHoldReason: true, manualReviewRequired: true, wizardSession: { select: { sessionId: true } }, generationJob: true } });
+  const sessionId = order?.wizardSession?.sessionId;
+  if (order?.frozenProductVersion !== ENGINE_SITE_PROTOCOL || !isEngineQaOrder(qa, order, sessionId)) return 'not_qa' as const;
+  if (!['paid', 'generating'].includes(order.status) || order.deliveryHoldReason !== null || order.manualReviewRequired ||
+      order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER || !engineOrderPaymentAccepted(order, sessionId)) return 'idle' as const;
+  const job = order.generationJob;
+  let epoch: number;
+  if (!job) {
+    // The queue-bound payment receipt is the moment its first wake was due.
+    const paid = await db.atomicOperationReceipt.findFirst({ where: { orderId, kind: 'engine_site_qa_queue_payment_v1' } });
+    const paidAt = paid?.createdAt?.getTime();
+    if (order.status !== 'paid' || !paidAt || now - paidAt < ENGINE_QA_QUEUE_NO_JOB_MS) return 'running' as const;
+    epoch = paidAt;
+  } else {
+    if (!['pending', 'running'].includes(job.status) || TERMINAL.has(job.currentStage ?? '')) return 'idle' as const;
+    const leased = job.lockedBy !== null && job.leaseExpiresAt !== null && job.leaseExpiresAt.getTime() > now;
+    if (leased || now - job.updatedAt.getTime() < ENGINE_QA_QUEUE_STALE_MS) return 'running' as const;
+    epoch = job.updatedAt.getTime();
+  }
+  const { enqueueEngineQaOrder } = await import('./qa-queue');
+  await enqueueEngineQaOrder(orderId, binding, epoch);
+  return 'enqueued' as const;
 }

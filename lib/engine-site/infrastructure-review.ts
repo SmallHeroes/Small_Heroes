@@ -8,7 +8,7 @@ import { lockEngineOrder,inspectEngineOrderMeter } from './order-meter';
 import { parseEngineCheckpoint } from './durable-worker';
 import { assertEnginePrivateDatabase } from './private-assets';
 import { ENGINE_INFRA_SCOPE } from './failure-policy';
-import { assertEnginePolicyCurrent } from './platform-policy';
+import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineQaQueueBinding } from './platform-policy';
 import { failEngineOrder } from './fulfillment';
 import { engineAbsoluteDeadlineExpired } from './execution-deadlines';
 
@@ -95,5 +95,22 @@ export async function decideEngineInfrastructure(db:PrismaClient,orderId:string,
       return audit;
     }});
   if(action.action==='fail')await failEngineOrder(db,orderId,'engine_operator_failed_infrastructure');
-  return {status:action.action==='resume'?'resumed' as const:'failed' as const,action};
+  const queued=action.action==='resume'?await restartResumedQaQueue(db,orderId,Date.parse(action.decidedAt)):undefined;
+  return {status:action.action==='resume'?'resumed' as const:'failed' as const,action,...(queued===undefined?{}:{queued})};
+}
+/**
+ * A resumed order on the hosted QA queue needs a wake: queue mode has no Preview cron. The epoch is the recorded decision time, so a
+ * replay of the same decision publishes the same idempotency key. The wake passes every ordinary queue fence before any worker runs.
+ */
+async function restartResumedQaQueue(db:PrismaClient,orderId:string,epoch:number) {
+  try {
+    const binding=engineQaQueueBinding(configuredEngineSpendPolicy());
+    if(!binding||!Number.isInteger(epoch)||epoch<=0)return false;
+    const job=await db.generationJob.findUnique({where:{orderId}});
+    const checkpoint=job?parseEngineCheckpoint(job.pipelineCache):null;
+    if(checkpoint&&checkpoint.authority.policySha256!==binding.policySha256)return false;
+    const {enqueueEngineQaOrder}=await import('./qa-queue');
+    await enqueueEngineQaOrder(orderId,binding,epoch);
+    return true;
+  } catch { return false; }
 }

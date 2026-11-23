@@ -28,6 +28,8 @@ const wakeSchema = z.object({
   policySha256: z.string().regex(/^[a-f0-9]{64}$/),
   orderId: z.string().regex(/^[A-Za-z0-9_-]{1,120}$/),
   hop: z.number().int().min(0).max(MAX_SECONDS),
+  /** A restart of a stopped chain (operator resume or a stalled-order kick): a distinct idempotency key, the same order fences. */
+  epoch: z.number().int().positive().optional(),
 }).strict();
 type Wake = z.infer<typeof wakeSchema>;
 const signedWakeSchema = z.object({ wake: wakeSchema, mac: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
@@ -42,8 +44,8 @@ async function publish(wake: Wake, delaySeconds: number) {
   });
 }
 
-export function enqueueEngineQaOrder(orderId: string, binding: EngineQaQueueBinding) {
-  return publish(wakeSchema.parse({ ...binding, orderId, hop: 0 }), 0);
+export function enqueueEngineQaOrder(orderId: string, binding: EngineQaQueueBinding, epoch?: number) {
+  return publish(wakeSchema.parse({ ...binding, orderId, hop: 0, ...(epoch !== undefined ? { epoch } : {}) }), 0);
 }
 
 async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy, binding: EngineQaQueueBinding): Promise<number | null> {

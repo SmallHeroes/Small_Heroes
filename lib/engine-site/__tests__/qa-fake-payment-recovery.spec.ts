@@ -241,7 +241,9 @@ describe('deployment-bound hosted QA queue', () => {
     expect(receipts).toHaveLength(1);
     expect(receipts[0]).toMatchObject({ kind: 'engine_site_qa_queue_payment_v1',
       result: { version: ENGINE_QA_QUEUE_DISPATCH, deploymentId: 'dpl_syntheticQARun' } });
-    expect(await kick()).toBe('idle');
+    // Inside the first minute the poll waits for the Wizard's retry (the restart case is covered below).
+    expect(await kick()).toBe('running');
+    expect(route.send).toHaveBeenCalledTimes(1);
     expect(await db.generationJob.findUnique({ where: { orderId } })).toBeNull();
     vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_foreignQA');
     expect((await payment()).status).toBe(409);
@@ -503,6 +505,107 @@ describe('deployment-bound hosted QA queue', () => {
     expect(limitSeconds * 1000).toBeLessThan(ENGINE_QA_QUEUE_BUDGET_MS + 120_000);
     expect(ENGINE_QA_QUEUE_BUDGET_MS + 120_000).toBeLessThan(visibilitySeconds * 1000);
     expect(visibilitySeconds).toBeLessThanOrEqual(3600);
+  });
+
+  it('restarts a lost first wake from the QA parent\'s status poll, once per stalled state', async () => {
+    const { parent } = await setup();
+    const pending = queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const binding = engineQaQueueBinding(configuredEngineSpendPolicy())!;
+    await confirmEngineQaFakePayment(db(), orderId, parent.id, binding);
+    // Production's createdAt column defaults to now(); the reduced test table has no default.
+    await db().atomicOperationReceipt.updateMany({ where: { orderId, kind: 'engine_site_qa_queue_payment_v1' }, data: { createdAt: new Date() } });
+    // The first wake was never published (the 503 case), so nothing would ever run this paid order.
+    const later = Date.now() + 61_000;
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, Date.now())).toBe('running');
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, later)).toBe('enqueued');
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, later)).toBe('enqueued');
+    expect(pending.size).toBe(1);
+    const [restart] = [...pending.values()] as { wake: { hop: number; epoch?: number } }[];
+    const paid = await db().atomicOperationReceipt.findFirst({ where: { orderId, kind: 'engine_site_qa_queue_payment_v1' } });
+    expect(restart.wake).toMatchObject({ hop: 0, epoch: paid!.createdAt!.getTime() });
+    await handleEngineQaQueueWake(db(), restart);
+    expect(await db().generationJob.findUnique({ where: { orderId } })).not.toBeNull();
+    // The successor keeps the restart's epoch, so it never collides with the original chain's keys.
+    expect(([...pending.values()][1] as { wake: { hop: number; epoch?: number } }).wake).toMatchObject({ hop: 1, epoch: restart.wake.epoch });
+    expect(route.wake).not.toHaveBeenCalled();
+  });
+
+  it('restarts a stalled job chain without re-dispatching its unresolved paid call', async () => {
+    const { parent } = await setup();
+    const pending = queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const { enqueueEngineQaOrder } = await import('../qa-queue');
+    const binding = engineQaQueueBinding(configuredEngineSpendPolicy())!;
+    const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue({ kind: 'pending', id: 'synthetic-paid-call', raw: {} });
+    route.recipe = async runtime => { await runtime.call(fakeProviderCall(execute)); };
+    await confirmEngineQaFakePayment(db(), orderId, parent.id, binding);
+    await enqueueEngineQaOrder(orderId, binding);
+    await handleEngineQaQueueWake(db(), [...pending.values()][0]);
+    await handleEngineQaQueueWake(db(), [...pending.values()][1]);
+    expect(execute.mock.calls.map(([prior]) => prior)).toEqual([undefined]);
+    // The successor (hop 2) is lost. Before the stale window nothing happens; after it one restart is published.
+    expect(pending.size).toBe(3);
+    const job = await db().generationJob.findUnique({ where: { orderId } });
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, Date.now() + 60_000)).toBe('running');
+    const stale = job!.updatedAt.getTime() + 15 * 60_000 + 1;
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, stale)).toBe('enqueued');
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, stale + 60_000)).toBe('enqueued');
+    expect(pending.size).toBe(4);
+    const restart = [...pending.values()][3] as { wake: { hop: number; epoch?: number } };
+    expect(restart.wake).toMatchObject({ hop: 0, epoch: job!.updatedAt.getTime() });
+    await handleEngineQaQueueWake(db(), restart);
+    // The same claim is polled by its saved provider id: no second dispatch, the reservation is unchanged.
+    expect(execute.mock.calls.map(([prior]) => prior)).toEqual([undefined, 'synthetic-paid-call']);
+    const cp = parseEngineCheckpoint((await db().generationJob.findUnique({ where: { orderId } }))?.pipelineCache);
+    expect(await inspectEngineOrderMeter(db(), cp.authority)).toMatchObject({ logicalCalls: 1, pendingCalls: 1 });
+  });
+
+  it('a held or terminal order is never restarted by a status poll', async () => {
+    const { parent } = await setup();
+    queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const binding = engineQaQueueBinding(configuredEngineSpendPolicy())!;
+    await confirmEngineQaFakePayment(db(), orderId, parent.id, binding);
+    await db().order.update({ where: { id: orderId }, data: { status: 'needs_human_qa', manualReviewRequired: true,
+      deliveryHoldReason: 'engine_site_hold:infrastructure' } });
+    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, Date.now() + 3_600_000)).toBe('idle');
+    expect(await kickEngineQaOrder(db(), orderId, 'foreign_parent', route.wake, Date.now() + 3_600_000)).toBe('not_qa');
+    expect(route.send).not.toHaveBeenCalled();
+  });
+
+  it('an operator resume of an infrastructure park publishes a fresh wake that runs the order again', async () => {
+    const { parent } = await setup();
+    const pending = queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const { enqueueEngineQaOrder } = await import('../qa-queue');
+    const { recordEngineInfrastructureFault } = await import('../failure-policy');
+    const { readEngineInfrastructureReview, decideEngineInfrastructure } = await import('../infrastructure-review');
+    const binding = engineQaQueueBinding(configuredEngineSpendPolicy())!;
+    route.recipe = async () => {};
+    await confirmEngineQaFakePayment(db(), orderId, parent.id, binding);
+    await enqueueEngineQaOrder(orderId, binding);
+    await handleEngineQaQueueWake(db(), [...pending.values()][0]);
+    for (const delta of [-900_000, -720_000, 0])
+      await recordEngineInfrastructureFault(db(), orderId, 'native', Error('synthetic_offline_fault'), Date.now() + delta);
+    expect(await db().order.findUnique({ where: { id: orderId } })).toMatchObject({ status: 'needs_human_qa',
+      deliveryHoldReason: 'engine_site_hold:infrastructure' });
+    const before = pending.size;
+    const view = (await readEngineInfrastructureReview(db(), orderId))!;
+    expect(view.canResume).toBe(true);
+    const decision = { action: 'resume' as const, expectedHoldSha256: view.holdSha256, idempotencyKey: 'synthetic_resume', reason: 'Synthetic fixed fault' };
+    const resumed = await decideEngineInfrastructure(db(), orderId, decision, parent.id);
+    expect(resumed).toMatchObject({ status: 'resumed', queued: true });
+    expect(pending.size).toBe(before + 1);
+    const restart = [...pending.values()][before] as { wake: { hop: number; epoch?: number } };
+    expect(restart.wake).toMatchObject({ hop: 0, epoch: Date.parse(resumed.action.decidedAt) });
+    // A replay of the same decision publishes the same key.
+    expect(await decideEngineInfrastructure(db(), orderId, decision, parent.id)).toMatchObject({ status: 'resumed', queued: true });
+    expect(pending.size).toBe(before + 1);
+    let ran = 0;
+    route.recipe = async () => { ran++; };
+    await handleEngineQaQueueWake(db(), restart);
+    expect(ran).toBe(1);
   });
 
   it.each(['production', 'development'])('rejects queue configuration on %s outside the protected Preview', async mode => {
