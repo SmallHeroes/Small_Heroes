@@ -5,7 +5,7 @@ import { createHash } from 'crypto';
 import sharp from 'sharp';
 import { z } from 'zod';
 import { holdHostedLocations, repairHostedLocations } from './hosted-locations-repair';
-import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW } from './hosted-locations-policy';
+import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW, LOCATIONS_SHEET_DIRECTION } from './hosted-locations-policy';
 import { HOSTED_ENTITIES_EDIT, HOSTED_ENTITIES_REVIEW } from './hosted-entities-policy';
 import { HOSTED_ENTITIES_SPEC, holdHostedEntities, hostedEntitiesCorrection } from './hosted-entities-repair';
 import { repairHostedSheet } from './hosted-sheet-repair';
@@ -47,7 +47,7 @@ import type { EnginePrivateStorage } from './private-storage';
 import type { PrismaClient } from '@prisma/client';
 import { engineImageDataUrl } from './image-data-url';
 import { ENGINE_CURRENT_CUSTOMER_V3, enginePictureBookReview, isCurrentCustomerEngine, usesBoundPageRetry, usesCorrectedLocationSpatialDirection, usesLocationSpatialDirection, usesTypedCustomerCorrections } from './current-engine-policy';
-import { PICTURE_BOOK_DRAWING_DIRECTION, PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, PICTURE_BOOK_SPATIAL_STAGING, PICTURE_BOOK_READABLE_INSTANT, pictureBookLocationCorrection, pictureBookLocationPrompt } from '@/lib/personal-wizard/picture-book-direction';
+import { PICTURE_BOOK_DRAWING_DIRECTION, PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, PICTURE_BOOK_SPATIAL_STAGING, PICTURE_BOOK_READABLE_INSTANT, locationsSheetDirection, pictureBookLocationCorrection, pictureBookLocationPrompt } from '@/lib/personal-wizard/picture-book-direction';
 import { blockedRouteDrawing, initialBlockedRoutesOnPage, locationSpatialDirection } from '@/lib/personal-wizard/location-spatial-direction';
 import {scaleCoverage} from '@/lib/personal-wizard/companion-scale';
 import { LOCATION_GUIDE_LEGEND, locationSpatialGuide } from '@/lib/personal-wizard/location-spatial-guide';
@@ -382,6 +382,10 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         const hostedRepair = role === 'locations' && authority.hostedLocationsRepairPolicy === ENGINE_HOSTED_LOCATIONS_REPAIR;
         if (hostedRepair && (repair || !spatial || !sheets.entities))
           engineSiteFail('engine_hosted_locations_repair_scope');
+        // locations-sheet-direction/v1: the hosted locations sheet and its focused edit name each landmark's one owning view and draw a
+        // source-unspecified material as a plain surface (both derived from this book's own data).
+        const sheetDirection = hostedRepair && authority.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION;
+        const ownership = sheetDirection ? locationsSheetDirection(designs.locations, spatial!.placements) : '';
         const hostedEntities = role === 'entities' && HOSTED_ENTITIES_SPEC.enabled(authority);
         if (hostedEntities && (repair || locationCap || args.currentLocationsRepair))
           engineSiteFail('engine_hosted_entities_repair_scope');
@@ -405,7 +409,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         const roles: BookDesignReferenceRole[] = reuseTarget ? ['rejected_edit_target', 'child_design_authority', 'companion_design_authority']
           : ['child_design_authority', 'companion_design_authority'];
         if (spatial && role === 'locations') {
-          direction += spatialCues;
+          direction += spatialCues + ownership;
           if(spatialCorrection)direction += '\n' + pictureBookLocationCorrection(designs.locations, designs.entities, repairRequirements!, spatial.placements);
           const guide = spatialCorrection ? null : await locationSpatialGuide(spatial.routes);
           checkRepair();
@@ -454,8 +458,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
             sourceDigest: book.sourceDigest, storyboardDigest: book.storyboardDigest,
             child, companion, acceptedEntities: sheets.entities.chosen.candidate,
             edit: requirements => render(HOSTED_LOCATIONS_EDIT,
-              pictureBookLocationPrompt(designs.locations, designs.entities, requirements) + spatialCues + '\n' +
-                pictureBookLocationCorrection(designs.locations, designs.entities, requirements, spatial!.placements),
+              pictureBookLocationPrompt(designs.locations, designs.entities, requirements) + spatialCues + ownership + '\n' +
+                pictureBookLocationCorrection(designs.locations, designs.entities, requirements, spatial!.placements,
+                  sheetDirection ? LOCATIONS_SHEET_DIRECTION : undefined),
               [candidate, child, companion], 'book_design',
               ['rejected_edit_target', 'child_design_authority', 'companion_design_authority']),
             review: edited => reviewSheet(HOSTED_LOCATIONS_REVIEW, edited, 1),

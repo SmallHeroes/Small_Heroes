@@ -71,6 +71,9 @@ export async function GET() {
       ...(policy.engineProfile?.hostedLocationsRepairPolicy ? {
         hostedLocationsRepairPolicy: policy.engineProfile.hostedLocationsRepairPolicy,
       } : {}),
+      ...(policy.engineProfile?.locationsSheetDirectionPolicy ? {
+        locationsSheetDirectionPolicy: policy.engineProfile.locationsSheetDirectionPolicy,
+      } : {}),
       ...(policy.engineProfile?.hostedSheetRepairPolicy ? {
         hostedSheetRepairPolicy: policy.engineProfile.hostedSheetRepairPolicy,
       } : {}),

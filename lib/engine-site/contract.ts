@@ -8,7 +8,7 @@ import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
 import { ENGINE_STORYBOARD_BINDING } from './storyboard-binding-policy';
 import { locationSheetPolicySchema, LOCATION_SHEET_PROJECTION_V2 } from '@/lib/personal-wizard/location-sheet-projection';
 import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, ENGINE_HOSTED_RESPONSES_WAIT_POLICY, usesBoundPageRetry, usesCorrectedLocationSpatialDirection } from './current-engine-policy';
-import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_REPAIR_STEPS } from './hosted-locations-policy';
+import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_REPAIR_STEPS, LOCATIONS_SHEET_DIRECTION } from './hosted-locations-policy';
 import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_REPAIR_STEPS } from './hosted-entities-policy';
 import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT } from './narration-retry-policy';
 import { engineImageModelPolicySchema } from './image-model-policy';
@@ -90,6 +90,8 @@ export const engineOrderAuthoritySchema = z.object({
   /** Explicitly selected by the hosted QA spend policy at order creation. */
   hostedResponsesWaitPolicy: z.literal(ENGINE_HOSTED_RESPONSES_WAIT_POLICY).optional(),
   hostedLocationsRepairPolicy: z.literal(ENGINE_HOSTED_LOCATIONS_REPAIR).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation. Absent: the historical locations-sheet prompt and correction. */
+  locationsSheetDirectionPolicy: z.literal(LOCATIONS_SHEET_DIRECTION).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: one props/supporting-cast sheet attempt. */
   hostedSheetRepairPolicy: z.literal(ENGINE_HOSTED_SHEET_REPAIR).optional(),
   materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(),
@@ -169,6 +171,9 @@ export const engineOrderAuthoritySchema = z.object({
       HOSTED_LOCATIONS_REPAIR_STEPS.some(step => !value.budget.steps.some(slot =>
         slot.id === step.id && slot.maximumMicroUsd === step.maximumMicroUsd))))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['hostedLocationsRepairPolicy'], message: 'hosted_locations_repair_bundle_incomplete' });
+  // Ownership shapes the hosted locations sheet and its one focused edit; it never applies without that bundle.
+  if (value.locationsSheetDirectionPolicy && !value.hostedLocationsRepairPolicy)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['locationsSheetDirectionPolicy'], message: 'locations_sheet_direction_requires_hosted_locations_repair' });
   if (value.hostedSheetRepairPolicy && (!current || value.budget.maximumCalls < value.budget.steps.length ||
       HOSTED_ENTITIES_REPAIR_STEPS.some(step => !value.budget.steps.some(slot =>
         slot.id === step.id && slot.maximumMicroUsd === step.maximumMicroUsd))))

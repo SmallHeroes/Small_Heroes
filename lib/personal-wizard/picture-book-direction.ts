@@ -3,6 +3,7 @@ import { STYLE_01_SHARED } from '../style01-prompt-core';
 import { locationExclusionDescriptions } from './location-sheet-projection';
 import { materialFunctionFromContext, materialRenderPolicy } from './storyboard-material-function';
 import type { auditionSheetDesigns } from './simple-book-reviewed-audition';
+import { LOCATIONS_SHEET_DIRECTION_VERSION } from './locations-sheet-direction-policy';
 
 export const PICTURE_BOOK_REVIEW = 'picture-book-materiality/v1' as const;
 export const PICTURE_BOOK_SCALE_REVIEW = 'picture-book-materiality/v2' as const;
@@ -32,6 +33,61 @@ Judge whether a child can follow the action and recognise the characters and imp
 Reserve story, identity and continuity findings for material problems. Cite the exact requirement and the visible contradiction, or explain why a required cue cannot be read. Check whether a cause and its effect are both understandable at the depicted instant. A different camera angle or a softly drawn edge alone is detail. Preserve the existing safety, visible anatomy, child identity, scale evidence and topology checks. Record uncertainty about incidental presentation as detail and keep uncertainty about required action, identity or physical state actionable.`;
 
 type SheetDesigns = ReturnType<typeof auditionSheetDesigns>;
+type Placement = { entityId: string; relation: string; targetId: string };
+
+/**
+ * One owning view per unique landmark, from the source-bound placements (the same derivation the focused correction already used): the
+ * placed location, or the single other view the design says is reached by/via the landmark. `partial` are the other views the design
+ * connects to it (its placed location or a reached-by view), which may keep only the small required opening or endpoint.
+ */
+export function locationLandmarkOwnership(design: SheetDesigns['locations'], placements: readonly Placement[]) {
+  return design.landmarks.map(landmark => {
+    const base = placements.find(row => row.entityId === landmark.id && (row.relation === 'at' || row.relation === 'inside') &&
+      design.locations.some(l => l.id === row.targetId))?.targetId;
+    const label = landmark.id.replace(/_/g, ' ');
+    const connector = new RegExp(`\\breached (?:by|via) the ${label}\\b`, 'i');
+    const reached = design.locations.filter(row => base && row.id !== base && connector.test(row.design)).map(row => row.id);
+    const owner = reached.length === 1 ? reached[0] : base;
+    const partial = owner ? [...new Set([base, ...reached])].filter((id): id is string => !!id && id !== owner) : [];
+    const absent = owner ? design.locations.map(l => l.id).filter(id => id !== owner && !partial.includes(id)) : [];
+    return { landmarkId: landmark.id, owner, partial, absent };
+  });
+}
+
+/** The ownership block of the first draw (locations-sheet-direction/v1). */
+export function locationLandmarkOwnershipDirection(design: SheetDesigns['locations'], placements: readonly Placement[]) {
+  const rows = locationLandmarkOwnership(design, placements).filter(row => row.owner);
+  if (!rows.length) return '';
+  return '\nLANDMARK OWNERSHIP\nEach listed landmark belongs to one view. Draw it there once, complete and readable. Leave it out of every other view: no second copy, ' +
+    'no cropped, partial or background copy and no look-alike of the same kind. When another view\'s description places it nearby (behind, beside or ' +
+    'near that view\'s own feature), frame that view so the landmark stays just outside the picture and keep that view\'s own features and terrain.\n' +
+    rows.map(row => `- ${row.landmarkId}: only in ${row.owner}` +
+      (row.absent.length ? `; not in ${row.absent.join(', ')}` : '') +
+      (row.partial.length ? `; in ${row.partial.join(', ')} only the small opening or endpoint its description requires` : '') + '.').join('\n');
+}
+
+const NEUTRAL_CONSTRUCTION = 'strands, twigs, weave, braid, planks, bricks, stitches or other construction lines';
+/** This sheet's landmarks and props whose material and makeup the source leaves open (entity-material-function/v2 `unspecified`). */
+export function locationNeutralSurfaceIds(design: SheetDesigns['locations']) {
+  const material = materialFunctionFromContext(design);
+  // Only the v2 contract names source-unspecified makeup; v1 (and no contract) leaves every material to the drawing data.
+  if (!material || !('unspecified' in material)) return [];
+  const owned = new Set([...design.landmarks, ...design.props].map(row => row.id));
+  return material.unspecified.filter((id: string) => owned.has(id));
+}
+
+/** The neutral-surface block of the first draw (locations-sheet-direction/v1); empty when the source specifies every material. */
+export function locationNeutralSurfaceDirection(design: SheetDesigns['locations']) {
+  const ids = locationNeutralSurfaceIds(design);
+  if (!ids.length) return '';
+  return '\nNEUTRAL SURFACES\nThe source leaves the material and makeup of these open. Draw each with its specified shape, size and placement, ' +
+    `as a smooth plain form with soft even shading only: no visible ${NEUTRAL_CONSTRUCTION}.\n` + ids.map((id: string) => `- ${id}`).join('\n');
+}
+
+/** The first-draw blocks of locations-sheet-direction/v1: landmark ownership and neutral surfaces. */
+export function locationsSheetDirection(design: SheetDesigns['locations'], placements: readonly Placement[]) {
+  return locationLandmarkOwnershipDirection(design, placements) + locationNeutralSurfaceDirection(design);
+}
 
 /** Source-owned landmarks and page-zero attributes are the drawing inventory. The full design remains with the reviewer. */
 export function pictureBookLocationPrompt(
@@ -60,8 +116,11 @@ export function pictureBookLocationCorrection(
   entityDesign: SheetDesigns['entities'],
   requirements: readonly string[],
   placements: readonly { entityId: string; relation: string; targetId: string }[],
+  ownership?: typeof LOCATIONS_SHEET_DIRECTION_VERSION,
 ) {
   const ids = [...new Set(requirements)];
+  const owned = ownership === LOCATIONS_SHEET_DIRECTION_VERSION ? locationLandmarkOwnership(design, placements) : null;
+  const neutral = new Set(ownership === LOCATIONS_SHEET_DIRECTION_VERSION ? locationNeutralSurfaceIds(design) : []);
   const exclusions = locationExclusionDescriptions(design, entityDesign);
   const lines = ids.map(id => {
     if (id === 'sheet_scope') {
@@ -72,7 +131,18 @@ export function pictureBookLocationCorrection(
     if (kind === 'design' && location) {
       return `In ${location.id}, restore the missing fixed spatial cues in this location description: ${location.design} When the design calls for a view through an opening, show the prescribed visible feature inside the opening in its initial form. Use the same existing feature seen through the opening.`;
     }
+    if (kind === 'design' && neutral.has(name)) {
+      // The source leaves its makeup open: the correction removes drawn construction instead of a generic re-check.
+      return `Repaint ${name} as a smooth plain form with soft even shading only. Remove every visible ${NEUTRAL_CONSTRUCTION}; keep its shape, size and placement.`;
+    }
     const landmark = design.landmarks.find(row => row.id === name);
+    const rule = kind === 'landmark_unique' && landmark ? owned?.find(row => row.landmarkId === landmark.id && row.owner) : undefined;
+    if (rule) {
+      // Ownership: the partial view is granted only where the design connects the view to this landmark, never in general terms.
+      return `Draw ${rule.landmarkId} only in ${rule.owner}, once and complete.` +
+        (rule.absent.length ? ` Remove every other depiction of it from ${rule.absent.join(', ')}, including cropped, partial and background copies and look-alikes of the same kind; reframe each of those views so it stays just outside the picture and paint that view's own terrain there.` : '') +
+        (rule.partial.length ? ` In ${rule.partial.join(', ')} keep only the small opening or endpoint of this same feature that its description requires.` : '');
+    }
     if (kind === 'landmark_unique' && landmark) {
       const bases = placements.filter(row => row.entityId === name &&
         (row.relation === 'at' || row.relation === 'inside') && design.locations.some(l => l.id === row.targetId));

@@ -14,7 +14,8 @@ import { engineCustomerAuthority } from '../personal-jobs';
 import { ENGINE_SITE_LAUNCH_OFFER } from '../offer-definition';
 import { assetBytesSha256 } from '../private-assets';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_HELD, HOSTED_LOCATIONS_REPAIR_PARENT,
-  HOSTED_LOCATIONS_REVIEW, HOSTED_LOCATIONS_REPAIR_STEPS } from '../hosted-locations-policy';
+  HOSTED_LOCATIONS_REVIEW, HOSTED_LOCATIONS_REPAIR_STEPS, LOCATIONS_SHEET_DIRECTION } from '../hosted-locations-policy';
+import { assertEnginePolicyCurrent, engineProfileAuthority } from '../platform-policy';
 import { ENGINE_HOSTED_SHEET_REPAIR } from '../hosted-entities-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { hash } from './fixtures';
@@ -69,7 +70,7 @@ vi.mock('../order-meter', async load => ({
   ...await load<typeof import('../order-meter')>(), inspectEngineOrderMeter: stages.meter,
 }));
 
-type ReviewCase = 'pass' | 'detail' | 'material' | 'uncertain' | 'unbound' | 'safety' | 'wrong_candidate';
+type ReviewCase = 'pass' | 'detail' | 'material' | 'uncertain' | 'unbound' | 'safety' | 'wrong_candidate' | 'duplicate_landmark';
 const denied = () => { throw Error('provider_or_database_forbidden'); };
 const handoffBoundary = Error('synthetic_pages_boundary');
 const invocationBoundary = Error('synthetic_invocation_boundary');
@@ -83,12 +84,15 @@ const oldPolicy = engineSpendPolicySchema.parse({
 const newPolicy = engineSpendPolicySchema.parse({ ...oldPolicy, engineProfile: {
   ...oldPolicy.engineProfile, hostedLocationsRepairPolicy: ENGINE_HOSTED_LOCATIONS_REPAIR,
 } });
+const ownershipPolicy = engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: {
+  ...newPolicy.engineProfile, locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION,
+} });
 
 async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
-  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; materialV2?: boolean; sheetV2?: boolean } = {}) {
+  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; materialV2?: boolean; sheetV2?: boolean; ownership?: boolean } = {}) {
   const policy = options.materialV2 ? { ...newPolicy, engineProfile: { ...newPolicy.engineProfile!,
     materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 } } : options.sheetV2 ? { ...newPolicy, engineProfile: { ...newPolicy.engineProfile!,
-    hostedSheetRepairPolicy: ENGINE_HOSTED_SHEET_REPAIR } } : options.legacy ? oldPolicy : newPolicy;
+    hostedSheetRepairPolicy: ENGINE_HOSTED_SHEET_REPAIR } } : options.ownership ? ownershipPolicy : options.legacy ? oldPolicy : newPolicy;
   const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
   const [entities, locations, correction, child, companion] = await Promise.all(['green', 'red', 'yellow', 'blue', 'purple'].map(background =>
     sharp({ create: { width: 1024, height: 1024, channels: 3, background } }).png().toBuffer()));
@@ -131,7 +135,8 @@ async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
             return { category, observation: 'synthetic observation', correction: applies ? 'UNTRUSTED_DIRECTION_SENTINEL' : '',
               verdict: applies ? verdict === 'uncertain' ? 'uncertain' : 'defect' : 'pass',
               issues: applies ? [{ impact: verdict === 'detail' ? 'detail' : verdict === 'safety' ? 'safety' : 'continuity',
-                requirement: verdict === 'unbound' ? 'design:different_yard' : verdict === 'safety' ? 'safety' : 'design:yard',
+                requirement: verdict === 'unbound' ? 'design:different_yard' : verdict === 'safety' ? 'safety' :
+                  verdict === 'duplicate_landmark' ? 'landmark_unique:bridge' : 'design:yard',
                 note: 'UNTRUSTED_NOTE_SENTINEL' }] : [] };
           }),
         };
@@ -273,5 +278,56 @@ describe('hosted sheet correction in the actual native recipe', () => {
     expect(() => configuredEngineSpendPolicy({ ...env,
       ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...newPolicy, qaWorkerDispatch: undefined }) })).toThrow('engine_hosted_locations_repair_scope');
     expect(() => configuredEngineSpendPolicy({ ...env, VERCEL_ENV: 'production' })).toThrow('engine_qa_order_scope_required');
+  });
+});
+
+// locations-sheet-direction/v1 (cmwv1j7h hold): the hosted locations sheet names each unique landmark's one owning view, and the focused
+// edit no longer grants a partial view in general terms. Absent, the first draw and the edit are byte-identical.
+describe('location landmark ownership in the actual native recipe', () => {
+  const prompt = (plan: PreparedEngineCall) => (plan.wire as { body: { prompt: string } }).body.prompt;
+  it('adds the ownership block to the first draw and nothing else changes', async () => {
+    const plain = await fixture('pass'), owned = await fixture('pass', 'pass', { ownership: true });
+    await expect(plain.run()).rejects.toBe(handoffBoundary);
+    await expect(owned.run()).rejects.toBe(handoffBoundary);
+    const [before, after] = [plain, owned].map(f => prompt(f.fresh[2]));
+    expect(before).not.toContain('LANDMARK OWNERSHIP');
+    expect(after).toContain('\nLANDMARK OWNERSHIP\n');
+    expect(after).toContain('- bridge: only in yard.');
+    expect(after.replace(/\nLANDMARK OWNERSHIP\n[\s\S]*$/, '')).toBe(before);
+    // The entities sheet and every other wire are untouched by the locations-only policy (besides the authority digest).
+    expect(prompt(owned.fresh[0])).toBe(prompt(plain.fresh[0]));
+  });
+
+  it('the focused edit of a duplicate landmark names its owner instead of granting a general partial view', async () => {
+    const owned = await fixture('duplicate_landmark', 'pass', { ownership: true });
+    await expect(owned.run()).rejects.toBe(handoffBoundary);
+    expect(steps(owned.fresh)).toEqual([...initial, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW]);
+    const edit = prompt(owned.fresh[4]);
+    expect(edit).toContain('Draw bridge only in yard, once and complete.');
+    expect(edit).not.toContain('Preserve a source-required opening or endpoint as a small partial view');
+    expect(edit).toContain('\nLANDMARK OWNERSHIP\n');
+    const plain = await fixture('duplicate_landmark');
+    await expect(plain.run()).rejects.toBe(handoffBoundary);
+    const before = prompt(plain.fresh[4]);
+    expect(before).toContain('Show one readable main depiction of bridge in yard.');
+    expect(before).toContain('Preserve a source-required opening or endpoint as a small partial view');
+    expect(before).not.toContain('LANDMARK OWNERSHIP');
+  });
+
+  it('is a QA-scoped opt-in that requires the hosted locations bundle and binds the order authority', () => {
+    const env = { ...activate, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake', GENERATION_SECRET: 'synthetic-only',
+      VERCEL_DEPLOYMENT_ID: 'dpl_synthetic', ENGINE_SITE_SPEND_POLICY: JSON.stringify(ownershipPolicy) };
+    expect(configuredEngineSpendPolicy(env)).toEqual(ownershipPolicy);
+    expect(engineOrderSteps(ownershipPolicy)).toEqual(engineOrderSteps(newPolicy));
+    expect(engineProfileAuthority(ownershipPolicy)).toMatchObject({ locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION });
+    const unbundled = { ...oldPolicy, engineProfile: { ...oldPolicy.engineProfile!, locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION } };
+    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(unbundled) })).toThrow('engine_locations_sheet_direction_scope');
+    const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), ownershipPolicy);
+    expect(a.locationsSheetDirectionPolicy).toBe(LOCATIONS_SHEET_DIRECTION);
+    expect(engineOrderAuthoritySchema.safeParse({ ...a, hostedLocationsRepairPolicy: undefined }).success).toBe(false);
+    // An order created under the ownership policy refuses to run under a profile without it, and vice versa.
+    expect(() => assertEnginePolicyCurrent(a, { ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(newPolicy) })).toThrow('engine_runtime_policy_changed');
+    const plainAuthority = engineCustomerAuthority('synthetic_order', opts, hash('d'), newPolicy);
+    expect(() => assertEnginePolicyCurrent(plainAuthority, env)).toThrow('engine_runtime_policy_changed');
   });
 });
