@@ -35,10 +35,61 @@ Reserve story, identity and continuity findings for material problems. Cite the 
 type SheetDesigns = ReturnType<typeof auditionSheetDesigns>;
 type Placement = { entityId: string; relation: string; targetId: string };
 
+/** How one view's own description relates to a landmark another view owns. */
+type ViewRelation = 'required_view' | 'off_frame' | 'unresolved' | 'unstated' | 'unmentioned';
+// Read only after the landmark's own name is removed, so a name such as "cave entrance" never supplies its own cue.
+const OFF_FRAME = /\b(?:out of (?:view|sight|frame|the picture)|off[- ]?(?:screen|frame)|not (?:visible|seen|shown|in view)|unseen|hidden from view)\b/gi;
+const NEGATION = /\b(?:not|never|no|without|cannot|can't|isn't|aren't|doesn't|don't)\b/i;
+const REQUIRED_VIEW = new RegExp('\\b(?:reached|reach(?:es)?|through|via|openings?|entrances?|entry|exits?|doorway|gateway|archway|endpoint|' +
+  'visible|seen|sees?|shown|shows?|showing|glimpsed?|framed|leads?|leading|enter(?:s|ing)?|cross(?:es|ing)?|across(?! from)|' +
+  'under|beneath|underneath|below|above|over|atop|inside|within)\\b', 'i');
+const ADJACENT = /\b(?:behind|beside|near|nearby|next to|close to|beyond|past|away from|separates?|separated|separating|apart from|opposite|across from)\b/i;
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const labelPattern = (id: string) => new RegExp(`\\b${escapeRegExp(id.split('_').join(' '))}\\b`, 'gi');
+
+/**
+ * The view's sentences that name the landmark: its label, or its head noun (with the other landmarks' own labels removed). A sentence
+ * requires a view when it names a passage, opening, visibility or a spanning position for the landmark; it places the landmark off frame
+ * when it states only adjacency or that it is out of view. Negation, a head noun another landmark shares with a required view, or a
+ * sentence with no stated relation leaves the view unresolved (`unstated` stays unresolved unless another sentence of the same view
+ * states the relation).
+ */
+function viewRelation(viewDesign: string, landmarkId: string, landmarks: readonly { id: string }[]): ViewRelation {
+  const label = labelPattern(landmarkId);
+  const words = landmarkId.split('_'), head = words[words.length - 1];
+  const headNoun = head.length < 3 ? null : new RegExp(`\\b${escapeRegExp(head)}\\b`, 'gi');
+  const headShared = landmarks.some(other => other.id !== landmarkId && other.id.split('_').includes(head));
+  const otherLabels = landmarks.filter(other => other.id !== landmarkId).map(other => labelPattern(other.id));
+  const classes = viewDesign.split(/(?<=[.;!?])\s+/).flatMap(original => {
+    const sentence = otherLabels.reduce((text, other) => text.replace(other, ' '), original);
+    const named = label.test(sentence); label.lastIndex = 0;
+    const byHead = !named && !!headNoun && headNoun.test(sentence); if (headNoun) headNoun.lastIndex = 0;
+    if (!named && !byHead) return [];
+    const rest = sentence.replace(label, ' ').replace(headNoun ?? /$^/, ' ');
+    const offFrame = OFF_FRAME.test(rest); OFF_FRAME.lastIndex = 0;
+    const remainder = rest.replace(OFF_FRAME, ' ');
+    if (NEGATION.test(remainder)) return ['unresolved' as const];
+    // A shared head noun cannot tell which landmark the required view is of.
+    if (REQUIRED_VIEW.test(remainder)) return [byHead && headShared ? 'unresolved' as const : 'required_view' as const];
+    if (offFrame || ADJACENT.test(remainder)) return ['off_frame' as const];
+    return ['unstated' as const];
+  });
+  if (!classes.length) return 'unmentioned';
+  if (classes.includes('required_view')) return 'required_view';
+  if (classes.includes('unresolved')) return 'unresolved';
+  return classes.includes('off_frame') ? 'off_frame' : 'unstated';
+}
+
 /**
  * One owning view per unique landmark, from the source-bound placements (the same derivation the focused correction already used): the
- * placed location, or the single other view the design says is reached by/via the landmark. `partial` are the other views the design
- * connects to it (its placed location or a reached-by view), which may keep only the small required opening or endpoint.
+ * placed location, or the single other view the design says is reached by/via the landmark. Every other view needs an affirmative
+ * basis from its own description:
+ * - `partial`: the placed location when another view owns the landmark, and every view whose description requires a view of it (a
+ *   passage, opening, entrance, visibility or a spanning position). These keep only the small required opening or endpoint.
+ * - `absent`: views that do not name the landmark, or name it only as adjacent or out of view. These frame it just outside the picture.
+ * A view whose relation is negated or never stated leaves the whole landmark unresolved: no owner, so the first draw omits it and the
+ * focused edit keeps the historical instruction for it.
  */
 export function locationLandmarkOwnership(design: SheetDesigns['locations'], placements: readonly Placement[]) {
   return design.landmarks.map(landmark => {
@@ -48,8 +99,14 @@ export function locationLandmarkOwnership(design: SheetDesigns['locations'], pla
     const connector = new RegExp(`\\breached (?:by|via) the ${label}\\b`, 'i');
     const reached = design.locations.filter(row => base && row.id !== base && connector.test(row.design)).map(row => row.id);
     const owner = reached.length === 1 ? reached[0] : base;
-    const partial = owner ? [...new Set([base, ...reached])].filter((id): id is string => !!id && id !== owner) : [];
-    const absent = owner ? design.locations.map(l => l.id).filter(id => id !== owner && !partial.includes(id)) : [];
+    if (!owner) return { landmarkId: landmark.id, owner, partial: [], absent: [] };
+    const others = design.locations.filter(row => row.id !== owner);
+    const relation = new Map(others.map(row => [row.id, row.id === base || reached.includes(row.id) ? 'required_view' as const
+      : viewRelation(row.design, landmark.id, design.landmarks)]));
+    const unresolved = others.map(row => row.id).filter(id => relation.get(id) === 'unresolved' || relation.get(id) === 'unstated');
+    if (unresolved.length) return { landmarkId: landmark.id, owner: undefined, partial: [], absent: [], unresolved };
+    const partial = others.map(row => row.id).filter(id => relation.get(id) === 'required_view');
+    const absent = others.map(row => row.id).filter(id => !partial.includes(id));
     return { landmarkId: landmark.id, owner, partial, absent };
   });
 }

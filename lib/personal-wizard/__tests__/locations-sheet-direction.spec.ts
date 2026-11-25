@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { locationLandmarkOwnership, locationLandmarkOwnershipDirection, locationNeutralSurfaceDirection, locationsSheetDirection,
   pictureBookLocationCorrection } from '../picture-book-direction';
 import { LOCATIONS_SHEET_DIRECTION_VERSION } from '../locations-sheet-direction-policy';
@@ -61,6 +62,118 @@ describe('location landmark ownership (locations-sheet-direction/v1)', () => {
     // A landmark without a placement keeps the historical instruction under the policy too.
     expect(after).toContain('Show one readable main depiction of unplaced_stone. Remove other full depictions from the other tiles.');
     expect(after.split('\n')[0]).toBe('FOCUSED SHEET EDIT');
+  });
+});
+
+// C10-F1 (Codex): a view whose own description requires an opening of a landmark placed elsewhere must keep that small view, an incidental
+// mention stays off frame, and an unresolved relation keeps the historical instruction. Codex's verified fixture: the stone bridge is placed
+// on the south bank, the mill yard is entered through its opening and the orchard is merely near it.
+describe('source-required views of a landmark owned elsewhere (C10-F1)', () => {
+  type Extra = { id: string; kind: 'landmark'; invariants: never[] };
+  const scopeFor = (extra: readonly Extra[]) => ({ version: 'disjoint-reference-ownership/v1', assignments: [
+    { entityId: 'toy_box', kind: 'prop', role: 'entities' },
+    ...['stone_bridge', ...extra.map(row => row.id)].map(entityId => ({ entityId, kind: 'landmark', role: 'locations' })),
+  ] });
+  const entitiesFor = (extra: readonly Extra[] = []) => ({ ...entities as object, referenceOwnership: scopeFor(extra) }) as never;
+  const bridgeEntities = entitiesFor();
+  const THROUGH = 'Enter the mill yard through the stone bridge opening.';
+  const VISIBLE = 'The stone bridge opening must be visible in the mill yard view because it is the only entrance.';
+  const ORCHARD = 'An orchard near the stone bridge, with the route out of view.';
+  const ROPE: Extra[] = [{ id: 'rope_bridge', kind: 'landmark', invariants: [] }];
+  const bridgeDesign = (yard: string, orchard = ORCHARD, bank = 'The south bank beside the stone bridge.', extra: readonly Extra[] = []) => ({
+    ...design as object, referenceOwnership: scopeFor(extra),
+    locations: [{ id: 'south_bank', design: bank }, { id: 'mill_yard', design: yard }, { id: 'orchard', design: orchard }],
+    landmarks: [{ id: 'stone_bridge', kind: 'landmark', invariants: [{ attribute: 'design', value: 'One bridge with a distinctive opening.' }] }, ...extra],
+  }) as never;
+  const placed = [{ entityId: 'stone_bridge', relation: 'at', targetId: 'south_bank' }];
+  const findings = ['design:mill_yard', 'landmark_unique:stone_bridge'];
+  const HISTORICAL = 'Show one readable main depiction of stone_bridge in south_bank. Remove other full depictions from the other tiles. Preserve a source-required opening or endpoint as a small partial view of this same connected feature.';
+
+  it.each([
+    ['Codex\'s two-sentence description', `${THROUGH} ${VISIBLE}`],
+    ['the "through" phrasing alone', THROUGH],
+    ['the "must be visible" phrasing alone', VISIBLE],
+    ['the head noun alone ("the bridge opening")', 'The only way in is through the bridge opening.'],
+    ['a spanning position', 'The mill yard lies under the stone bridge.'],
+  ])('keeps the required opening for %s, in the first draw and in the edit', (_name, yard) => {
+    const value = bridgeDesign(yard);
+    expect(locationLandmarkOwnership(value, placed)).toEqual([{ landmarkId: 'stone_bridge', owner: 'south_bank', partial: ['mill_yard'], absent: ['orchard'] }]);
+    expect(locationLandmarkOwnershipDirection(value, placed).split('\n').pop())
+      .toBe('- stone_bridge: only in south_bank; not in orchard; in mill_yard only the small opening or endpoint its description requires.');
+    const edit = pictureBookLocationCorrection(value, bridgeEntities, findings, placed, LOCATIONS_SHEET_DIRECTION_VERSION);
+    expect(edit).toContain(`In mill_yard, restore the missing fixed spatial cues in this location description: ${yard}`);
+    expect(edit).toContain('Draw stone_bridge only in south_bank, once and complete. Remove every other depiction of it from orchard, including cropped');
+    expect(edit).toContain('In mill_yard keep only the small opening or endpoint of this same feature that its description requires.');
+    expect(edit).not.toMatch(/Remove every other depiction of it from [^.]*mill_yard/);
+  });
+
+  it('keeps the existing explicit reached-via connector (Codex\'s positive control)', () => {
+    const value = bridgeDesign('The yard is reached via the stone bridge.', ORCHARD, 'The south bank with the entrance of the stone bridge.');
+    expect(locationLandmarkOwnership(value, placed)).toEqual([
+      { landmarkId: 'stone_bridge', owner: 'mill_yard', partial: ['south_bank'], absent: ['orchard'] },
+    ]);
+  });
+
+  it.each([
+    ['adjacency', 'An orchard near the stone bridge, with the route out of view.'],
+    ['an explicit out-of-view statement', 'The stone bridge is not visible from the orchard rows.'],
+    ['no mention at all', 'Apple trees in tidy rows.'],
+    ['a different bridge named by its own label', 'Apple trees beside the rope bridge, which leads to the hills.'],
+  ])('frames the landmark out of a view that names it only by %s', (_name, orchard) => {
+    const row = locationLandmarkOwnership(bridgeDesign(THROUGH, orchard, undefined, orchard.includes('rope bridge') ? ROPE : []), placed)[0];
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: 'south_bank', partial: ['mill_yard'], absent: ['orchard'] });
+  });
+
+  it.each([
+    ['a negated relation', 'No path leads from the mill yard to the stone bridge.'],
+    ['a relation the description never states', 'The mill yard keeps the stone bridge in its story.'],
+    ['a required view through a head noun two landmarks share', 'Enter the mill yard through the bridge.'],
+  ])('leaves %s on the historical instruction instead of emitting a contradiction', (_name, yard) => {
+    const extra = yard.endsWith('through the bridge.') ? ROPE : [];
+    const value = bridgeDesign(yard, ORCHARD, undefined, extra);
+    const stone = locationLandmarkOwnership(value, placed).find(row => row.landmarkId === 'stone_bridge');
+    expect(stone).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'] });
+    expect(locationLandmarkOwnershipDirection(value, placed)).toBe('');
+    const edit = pictureBookLocationCorrection(value, entitiesFor(extra), findings, placed, LOCATIONS_SHEET_DIRECTION_VERSION);
+    expect(edit).toContain(HISTORICAL);
+    expect(edit).not.toContain('Draw stone_bridge only');
+  });
+
+  it('without the policy the edit is the historical text for every case', () => {
+    for (const yard of [THROUGH, VISIBLE, 'The yard is reached via the stone bridge.']) {
+      const value = bridgeDesign(yard);
+      const before = pictureBookLocationCorrection(value, bridgeEntities, findings, placed);
+      expect(before).not.toContain('Draw stone_bridge only');
+      expect(before).toMatch(/Show one readable main depiction of stone_bridge in (?:south_bank|mill_yard)\. Remove other full depictions/);
+    }
+  });
+
+  // cmwv1j7h's own locations design (its saved first-draw prompt). The first-draw blocks must stay byte-identical to the e48dba08 blocks
+  // the passing sheet proof used: the bush is named only as adjacent ("behind the same screening bush") and its later "nest and bush
+  // relationship" sentence refers back to that stated relation.
+  it('keeps order cmwv1j7h\'s first-draw blocks byte-identical to the blocks its passing proof used', () => {
+    const order = {
+      ...design as object, props: [],
+      locations: [
+        { id: 'forest_edge', design: 'Oak woodland at the opening play area in Odem Forest. The fork-topped screening bush separates this view from the nest-side space. Uneven natural ground and scattered oak leaves complete the setting without adding obstacles.' },
+        { id: 'nest_site', design: 'Ground-nest space behind the same screening bush. A low oval nest rests directly on the ground among oaks and fallen oak leaves. The small moss clearing is nearby; no barrier or long route separates them. Preserve the nest and bush relationship on every visit.' },
+        { id: 'moss_clearing', design: 'A small clearing near the nest, surrounded by oak trees, with the single low green moss mound as its fixed focal object. Keep a shared open viewing and play space around the mound; do not turn it into an artificial trampoline.' },
+      ],
+      landmarks: [
+        { id: 'screening_bush', kind: 'landmark', invariants: [{ attribute: 'kind', value: 'shrub' }, { attribute: 'form', value: 'Rounded foliage with a shallow fork in its upper silhouette' }] },
+        { id: 'ground_nest', kind: 'landmark', invariants: [{ attribute: 'kind', value: 'nest' }, { attribute: 'form', value: 'Low shallow oval resting directly on the ground; visually neutral surface without a specified component inventory' }] },
+        { id: 'moss_mound', kind: 'landmark', invariants: [{ attribute: 'kind', value: 'mound' }, { attribute: 'form', value: 'Low rounded green moss surface, broad enough for the depicted individual jumps' }] },
+      ],
+      materialFunction: { entities: [], unspecified: ['ground_nest'], version: 'entity-material-function/v2' },
+    } as never;
+    const orderPlacements = [
+      { entityId: 'screening_bush', relation: 'at', targetId: 'forest_edge' },
+      { entityId: 'ground_nest', relation: 'at', targetId: 'nest_site' },
+      { entityId: 'moss_mound', relation: 'at', targetId: 'moss_clearing' },
+    ];
+    const block = locationsSheetDirection(order, orderPlacements);
+    expect(createHash('sha256').update(block).digest('hex')).toBe('2a0cdd10964647e7d9f59941e78d97ee7181aab949d0d4c7e99f9aea9a46b2f4');
+    expect(block).toContain('- screening_bush: only in forest_edge; not in nest_site, moss_clearing.\n- ground_nest: only in nest_site; not in forest_edge, moss_clearing.\n- moss_mound: only in moss_clearing; not in forest_edge, nest_site.\n');
   });
 });
 
