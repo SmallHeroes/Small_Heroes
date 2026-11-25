@@ -79,7 +79,7 @@ const landmarkKind = (landmark: SheetLandmark) => {
 };
 
 /** The sentence's tokens with the landmark's mentions, the other landmarks' labels and off-frame phrases replaced by markers. */
-function markedTokens(sentence: string, landmark: SheetLandmark, landmarks: readonly SheetLandmark[]) {
+function markedTokens(sentence: string, landmark: SheetLandmark, landmarks: readonly SheetLandmark[]): string[] {
   const words = landmark.id.split('_'), head = words[words.length - 1];
   const headShared = landmarks.some(other => other.id !== landmark.id && (other.id.split('_').includes(head) || landmarkKind(other) === head));
   let text = sentence;
@@ -203,31 +203,52 @@ function viewRelation(viewDesign: string, landmark: SheetLandmark, landmarks: re
 }
 
 /**
- * One owning view per unique landmark, from the source-bound placements (the same derivation the focused correction already used): the
- * placed location, or the single other view the design says is reached by/via the landmark. Every other view needs an affirmative
- * basis from its own description, read from cues bound to the landmark's own mention (`sentenceRelation`):
- * - `partial`: the placed location when another view owns the landmark, and every view whose description requires a view of it (a
- *   passage, opening, entrance, visibility or a spanning position). These keep only the small required opening or endpoint.
+ * Whether a view's own description puts the landmark out of the picture: a sentence that mentions it (plainly or ambiguously) with an
+ * off-frame phrase, or with a negated visibility ("can never be seen"). Adjacency alone does not: the placed location of a landmark often
+ * describes it beside or separating its own features.
+ */
+function statesOffFrame(viewDesign: string, landmark: SheetLandmark, landmarks: readonly SheetLandmark[]) {
+  return viewDesign.split(/(?<=[.;!?])\s+/).map(sentence => markedTokens(sentence, landmark, landmarks)).some(t =>
+    (t.includes(LANDMARK) || t.includes(AMBIGUOUS)) &&
+    (t.includes(OFF) || (t.some(token => NEGATION.has(token)) && t.some(token => VIS.has(token) || IN_VIEW.has(token)))));
+}
+
+/**
+ * One ownership decision per unique landmark, used by the first draw and by the focused edit alike. Every view that would show the landmark
+ * is checked against its own description first:
+ * - The candidate owner is the placed location (source-bound placements), or the single other view the design says is reached by/via the
+ *   landmark. A reached view qualifies only when its own description requires a view of the landmark (`required_view`): a negated route
+ *   ("cannot be reached via") or a route whose view keeps the landmark out of frame does not. The placed location qualifies unless its
+ *   own description puts the landmark out of the picture (`statesOffFrame`).
+ * - `partial`: the placed location when the reached view owns the landmark, and every other view whose description requires a view of it.
+ *   These keep only the small required opening or endpoint.
  * - `absent`: views that do not mention the landmark, or name it only as adjacent or out of view. These frame it just outside the picture.
- * A view whose relation is ambiguous, negated, contested, present in full or never stated leaves the whole landmark unresolved: no owner,
- * so the first draw omits it and the focused edit keeps the historical instruction for it.
+ * A view that fails its check, or whose relation is ambiguous, negated, contested, present in full or never stated, leaves the whole
+ * landmark unresolved: no owner, so the first draw omits it. The focused edit then keeps the historical instruction and names `main`, the
+ * view the decision supports for the main depiction (the qualified route, else the qualified placed location, else none), never a view
+ * that failed its check.
  */
 export function locationLandmarkOwnership(design: SheetDesigns['locations'], placements: readonly Placement[]) {
   return design.landmarks.map(landmark => {
     const base = placements.find(row => row.entityId === landmark.id && (row.relation === 'at' || row.relation === 'inside') &&
       design.locations.some(l => l.id === row.targetId))?.targetId;
+    if (!base) return { landmarkId: landmark.id, owner: base, partial: [], absent: [] };
     const label = landmark.id.replace(/_/g, ' ');
     const connector = new RegExp(`\\breached (?:by|via) the ${label}\\b`, 'i');
-    const reached = design.locations.filter(row => base && row.id !== base && connector.test(row.design)).map(row => row.id);
-    const owner = reached.length === 1 ? reached[0] : base;
-    if (!owner) return { landmarkId: landmark.id, owner, partial: [], absent: [] };
-    const others = design.locations.filter(row => row.id !== owner);
-    const relation = new Map(others.map(row => [row.id, row.id === base || reached.includes(row.id) ? 'required_view' as const
+    const reached = design.locations.filter(row => row.id !== base && connector.test(row.design)).map(row => row.id);
+    const relation = new Map(design.locations.map(row => [row.id, row.id === base
+      ? (statesOffFrame(row.design, landmark, design.landmarks) ? 'unresolved' as const : 'required_view' as const)
       : viewRelation(row.design, landmark, design.landmarks)]));
-    const unresolved = others.map(row => row.id).filter(id => relation.get(id) === 'unresolved' || relation.get(id) === 'unstated');
-    if (unresolved.length) return { landmarkId: landmark.id, owner: undefined, partial: [], absent: [], unresolved };
-    const partial = others.map(row => row.id).filter(id => relation.get(id) === 'required_view');
-    const absent = others.map(row => row.id).filter(id => !partial.includes(id));
+    const owner = reached.length === 1 ? reached[0] : base;
+    const route = reached.length === 1 && relation.get(reached[0]) === 'required_view' ? reached[0] : undefined;
+    const main = route ?? (relation.get(base) === 'required_view' ? base : undefined);
+    const views = design.locations.map(row => row.id);
+    const unresolved = views.filter(id => relation.get(id) === 'unresolved' || relation.get(id) === 'unstated' ||
+      (reached.includes(id) && relation.get(id) !== 'required_view'));
+    if (unresolved.length) return { landmarkId: landmark.id, owner: undefined, partial: [], absent: [], unresolved, main };
+    const others = views.filter(id => id !== owner);
+    const partial = others.filter(id => relation.get(id) === 'required_view');
+    const absent = others.filter(id => !partial.includes(id));
     return { landmarkId: landmark.id, owner, partial, absent };
   });
 }
@@ -288,6 +309,17 @@ INITIAL DRAWING DATA: ${canonicalJson({ locations, landmarks, props, initialAttr
 EXCLUSIONS FOR RECOGNITION ONLY: ${canonicalJson(excludedEntities)}`;
 }
 
+/** The main view of the historical (no-policy) instruction: the single view reached by/via the landmark, else its placed location. */
+function historicalMainView(design: SheetDesigns['locations'], placements: readonly Placement[], landmarkId: string) {
+  const bases = placements.filter(row => row.entityId === landmarkId &&
+    (row.relation === 'at' || row.relation === 'inside') && design.locations.some(l => l.id === row.targetId));
+  const base = bases[0]?.targetId;
+  const label = landmarkId.replace(/_/g, ' ');
+  const connector = new RegExp(`\\breached (?:by|via) the ${label}\\b`, 'i');
+  const views = design.locations.filter(row => base && row.id !== base && connector.test(row.design));
+  return views.length === 1 ? views[0].id : base;
+}
+
 /** Convert known review targets into drawing obligations from the original scoped design. */
 export function pictureBookLocationCorrection(
   design: SheetDesigns['locations'],
@@ -314,21 +346,16 @@ export function pictureBookLocationCorrection(
       return `Repaint ${name} as a smooth plain form with soft even shading only. Remove every visible ${NEUTRAL_CONSTRUCTION}; keep its shape, size and placement.`;
     }
     const landmark = design.landmarks.find(row => row.id === name);
-    const rule = kind === 'landmark_unique' && landmark ? owned?.find(row => row.landmarkId === landmark.id && row.owner) : undefined;
-    if (rule) {
+    // Under the policy the edit uses the same ownership decision as the first draw; it never re-derives an owner of its own.
+    const decision = kind === 'landmark_unique' && landmark ? owned?.find(row => row.landmarkId === landmark.id) : undefined;
+    if (decision?.owner) {
       // Ownership: the partial view is granted only where the design connects the view to this landmark, never in general terms.
-      return `Draw ${rule.landmarkId} only in ${rule.owner}, once and complete.` +
-        (rule.absent.length ? ` Remove every other depiction of it from ${rule.absent.join(', ')}, including cropped, partial and background copies and look-alikes of the same kind; reframe each of those views so it stays just outside the picture and paint that view's own terrain there.` : '') +
-        (rule.partial.length ? ` In ${rule.partial.join(', ')} keep only the small opening or endpoint of this same feature that its description requires.` : '');
+      return `Draw ${decision.landmarkId} only in ${decision.owner}, once and complete.` +
+        (decision.absent.length ? ` Remove every other depiction of it from ${decision.absent.join(', ')}, including cropped, partial and background copies and look-alikes of the same kind; reframe each of those views so it stays just outside the picture and paint that view's own terrain there.` : '') +
+        (decision.partial.length ? ` In ${decision.partial.join(', ')} keep only the small opening or endpoint of this same feature that its description requires.` : '');
     }
     if (kind === 'landmark_unique' && landmark) {
-      const bases = placements.filter(row => row.entityId === name &&
-        (row.relation === 'at' || row.relation === 'inside') && design.locations.some(l => l.id === row.targetId));
-      const base = bases[0]?.targetId;
-      const label = landmark.id.replace(/_/g, ' ');
-      const connector = new RegExp(`\\breached (?:by|via) the ${label}\\b`, 'i');
-      const views = design.locations.filter(row => base && row.id !== base && connector.test(row.design));
-      const keep = views.length === 1 ? views[0].id : base;
+      const keep = owned ? (decision && 'main' in decision ? decision.main : undefined) : historicalMainView(design, placements, landmark.id);
       return `Show one readable main depiction of ${landmark.id}${keep ? ` in ${keep}` : ''}. Remove other full depictions from the other tiles. Preserve a source-required opening or endpoint as a small partial view of this same connected feature.`;
     }
     return `Correct ${id} against the fixed drawing data. Preserve all other designs.`;

@@ -132,7 +132,7 @@ describe('source-required views of a landmark owned elsewhere (C10-F1)', () => {
     const extra = yard.endsWith('through the bridge.') ? ROPE : [];
     const value = bridgeDesign(yard, ORCHARD, undefined, extra);
     const stone = locationLandmarkOwnership(value, placed).find(row => row.landmarkId === 'stone_bridge');
-    expect(stone).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'] });
+    expect(stone).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'], main: 'south_bank' });
     expect(locationLandmarkOwnershipDirection(value, placed)).toBe('');
     const edit = pictureBookLocationCorrection(value, entitiesFor(extra), findings, placed, LOCATIONS_SHEET_DIRECTION_VERSION);
     expect(edit).toContain(HISTORICAL);
@@ -163,8 +163,8 @@ describe('source-required views of a landmark owned elsewhere (C10-F1)', () => {
       { id: 'mill_yard', design: yard }] } as never;
     const rows = [...placed, { entityId: 'timber_bridge', relation: 'at', targetId: 'north_bank' }];
     expect(locationLandmarkOwnership(value, rows)).toEqual([
-      { landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'] },
-      { landmarkId: 'timber_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'] },
+      { landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'], main: 'south_bank' },
+      { landmarkId: 'timber_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'], main: 'north_bank' },
     ]);
     expect(locationLandmarkOwnershipDirection(value, rows)).toBe('');
     const edit = pictureBookLocationCorrection(value, entitiesFor([timber]), ['design:mill_yard', 'landmark_unique:stone_bridge', 'landmark_unique:timber_bridge'],
@@ -189,7 +189,7 @@ describe('source-required views of a landmark owned elsewhere (C10-F1)', () => {
     ['the landmark in the background', 'The stone bridge is in the background.'],
   ])('leaves %s on the historical instruction, in the first draw and in the edit', (_name, yard) => {
     const value = bridgeDesign(yard);
-    expect(locationLandmarkOwnership(value, placed)).toEqual([{ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'] }]);
+    expect(locationLandmarkOwnership(value, placed)).toEqual([{ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'], main: 'south_bank' }]);
     expect(locationLandmarkOwnershipDirection(value, placed)).toBe('');
     const edit = pictureBookLocationCorrection(value, bridgeEntities, findings, placed, LOCATIONS_SHEET_DIRECTION_VERSION);
     expect(edit).toContain(yard);
@@ -211,10 +211,75 @@ describe('source-required views of a landmark owned elsewhere (C10-F1)', () => {
       locations: [{ id: 'south_bank', design: 'The south bank with the stone arch.' }, { id: 'mill_yard', design: 'Enter the yard through the stone arch.' },
         { id: 'orchard', design: 'Willows near a small bridge.' }] } as never;
     const arch = [{ entityId: 'stone_arch', relation: 'at', targetId: 'south_bank' }];
-    expect(locationLandmarkOwnership(value, arch)).toEqual([{ landmarkId: 'stone_arch', owner: undefined, partial: [], absent: [], unresolved: ['orchard'] }]);
+    expect(locationLandmarkOwnership(value, arch)).toEqual([{ landmarkId: 'stone_arch', owner: undefined, partial: [], absent: [], unresolved: ['orchard'], main: 'south_bank' }]);
     const plain = { ...(value as object), locations: [{ id: 'south_bank', design: 'The south bank with the stone arch.' },
       { id: 'mill_yard', design: 'Enter the yard through the stone arch.' }, { id: 'orchard', design: 'Willows in tidy rows.' }] } as never;
     expect(locationLandmarkOwnership(plain, arch)).toEqual([{ landmarkId: 'stone_arch', owner: 'south_bank', partial: ['mill_yard'], absent: ['orchard'] }]);
+  });
+
+  // C12-F1 (Codex): every view that would show the landmark is checked against its own description before it gets the depiction. The
+  // first draw and the edit share that one decision; the edit never re-derives an owner the decision refused.
+  const ROUTE = 'The mill yard is reached via the stone bridge.';
+  const decisionFor = (value: never) => ({
+    row: locationLandmarkOwnership(value, placed)[0],
+    firstDraw: locationLandmarkOwnershipDirection(value, placed),
+    edit: pictureBookLocationCorrection(value, bridgeEntities, findings, placed, LOCATIONS_SHEET_DIRECTION_VERSION),
+  });
+
+  it('keeps the affirmative reached-via owner (Codex C12 positive control)', () => {
+    const { row, firstDraw, edit } = decisionFor(bridgeDesign(ROUTE, 'An orchard near the stone bridge.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: 'mill_yard', partial: ['south_bank'], absent: ['orchard'] });
+    expect(firstDraw.split('\n').pop()).toBe('- stone_bridge: only in mill_yard; not in orchard; in south_bank only the small opening or endpoint its description requires.');
+    expect(ownLine(edit, 'stone_bridge')).toBe('Draw stone_bridge only in mill_yard, once and complete. Remove every other depiction of it from orchard, including cropped, partial and background copies and look-alikes of the same kind; reframe each of those views so it stays just outside the picture and paint that view\'s own terrain there. In south_bank keep only the small opening or endpoint of this same feature that its description requires.');
+  });
+
+  it.each([
+    ['negated access', 'The mill yard cannot be reached via the stone bridge. The stone bridge is out of view from the yard.'],
+    ['a route followed by its camera constraint', 'The mill yard is reached via the stone bridge. The stone bridge must stay out of view from the yard.'],
+    ['a route whose view never sees the landmark', 'The mill yard is reached via the stone bridge, which can never be seen from the yard.'],
+  ])('never gives the reached view the landmark for %s (Codex C12), in the first draw and in the edit', (_name, yard) => {
+    const { row, firstDraw, edit } = decisionFor(bridgeDesign(yard, 'An orchard near the stone bridge.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'], main: 'south_bank' });
+    expect(firstDraw).toBe('');
+    expect(edit).toContain(yard);
+    expect(ownLine(edit, 'stone_bridge')).toBe(HISTORICAL);
+    expect(edit).not.toMatch(/stone_bridge (?:only )?in mill_yard/);
+  });
+
+  it.each([
+    ['an off-frame statement', 'The south bank, where the stone bridge is out of view.'],
+    ['a negated visibility', 'The stone bridge can never be seen from the south bank.'],
+  ])('never gives the placed location the landmark when its own description makes %s', (_name, bank) => {
+    const { row, firstDraw, edit } = decisionFor(bridgeDesign(THROUGH, 'An orchard near the stone bridge.', bank));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['south_bank'], main: undefined });
+    expect(firstDraw).toBe('');
+    expect(ownLine(edit, 'stone_bridge')).toBe('Show one readable main depiction of stone_bridge. Remove other full depictions from the other tiles. Preserve a source-required opening or endpoint as a small partial view of this same connected feature.');
+    // A reached view's endpoint cannot stay at a placed location that puts it out of view either.
+    const routed = decisionFor(bridgeDesign(ROUTE, 'An orchard near the stone bridge.', bank));
+    expect(routed.row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['south_bank'], main: 'mill_yard' });
+    expect(ownLine(routed.edit, 'stone_bridge')).toBe('Show one readable main depiction of stone_bridge in mill_yard. Remove other full depictions from the other tiles. Preserve a source-required opening or endpoint as a small partial view of this same connected feature.');
+  });
+
+  it('names the qualified route as the main view when another view leaves the landmark unresolved', () => {
+    const { row, edit } = decisionFor(bridgeDesign(ROUTE, 'No path leads to the stone bridge.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['orchard'], main: 'mill_yard' });
+    expect(ownLine(edit, 'stone_bridge')).toBe('Show one readable main depiction of stone_bridge in mill_yard. Remove other full depictions from the other tiles. Preserve a source-required opening or endpoint as a small partial view of this same connected feature.');
+  });
+
+  it('checks every reached view when two views are reached via the landmark', () => {
+    const both = bridgeDesign(ROUTE, 'The orchard is reached via the stone bridge.');
+    expect(locationLandmarkOwnership(both, placed)).toEqual([{ landmarkId: 'stone_bridge', owner: 'south_bank', partial: ['mill_yard', 'orchard'], absent: [] }]);
+    const { row, edit } = decisionFor(bridgeDesign(ROUTE, 'The orchard is reached via the stone bridge. The stone bridge stays out of view from the orchard.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['orchard'], main: 'south_bank' });
+    expect(ownLine(edit, 'stone_bridge')).toBe(HISTORICAL);
+  });
+
+  it('keeps the historical route-derived text without the policy (Codex C12 cases)', () => {
+    for (const yard of [ROUTE, 'The mill yard cannot be reached via the stone bridge. The stone bridge is out of view from the yard.',
+      'The mill yard is reached via the stone bridge. The stone bridge must stay out of view from the yard.']) {
+      const before = pictureBookLocationCorrection(bridgeDesign(yard), bridgeEntities, findings, placed);
+      expect(ownLine(before, 'stone_bridge')).toBe('Show one readable main depiction of stone_bridge in mill_yard. Remove other full depictions from the other tiles. Preserve a source-required opening or endpoint as a small partial view of this same connected feature.');
+    }
   });
 
   it('without the policy the edit is the historical text for every case', () => {
