@@ -23,6 +23,9 @@ vi.mock('../native-recipe', () => ({ createEngineNativeRecipe: () => async (runt
   if (!selected.recipe) throw new Error('synthetic recipe was not set');
   await selected.recipe(runtime);
 } }));
+// The fixed ledger root, redirected to a fresh temporary root per harness so tests never touch the machine's real ledger.
+const ledger = vi.hoisted(() => ({ root: '' }));
+vi.mock('../locations-proof-ledger', () => ({ locationsProofLedgerRoot: () => ledger.root }));
 
 const policy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sourceRevision: 'a'.repeat(40), maximumMicroUsd: 10_000_000,
   maximumCalls: 200, approvalReference: 'SYNTHETIC_TEST_ONLY', approvedBy: 'synthetic_test', approvedAt: '2026-11-04T00:00:00.000Z',
@@ -73,24 +76,28 @@ async function harness() {
   const o = await settledOrder();
   const reservation = (step: string) => o.budget.find(slot => slot.id === step)!.maximumMicroUsd;
   const execute = vi.fn<PreparedEngineCall['execute']>(async () => completed());
-  const plan = (runtime: EngineRuntime, step: string): PreparedEngineCall => {
-    const wire = { synthetic: true, step, authoritySha256: authorityDigest(runtime.checkpoint.authority) };
+  const plan = (runtime: EngineRuntime, step: string, extra: Record<string, unknown>): PreparedEngineCall => {
+    const wire = { synthetic: true, step, authoritySha256: authorityDigest(runtime.checkpoint.authority), ...extra };
     return { wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: reservation(step) }, requiredMs: 20_000, execute };
   };
-  const recipeFor = (steps: readonly string[]) => { selected.recipe = async runtime => { for (const step of steps) await runtime.call(plan(runtime, step)); }; };
+  const recipeFor = (steps: readonly string[], extra: Record<string, unknown> = {}) => {
+    selected.recipe = async runtime => { for (const step of steps) await runtime.call(plan(runtime, step, extra)); };
+  };
   const source = Buffer.from(JSON.stringify({ synthetic: true }));
-  const ledgerDir = mkdtempSync(join(tmpdir(), 'c11-proof-ledger-'));
+  ledger.root = mkdtempSync(join(tmpdir(), 'c12-proof-ledger-root-'));
+  const ledgerDir = join(ledger.root, 'synthetic_order');
   const settings = (live: Partial<NonNullable<LocationsProofInput['live']>> & Record<string, unknown> = {}): LocationsProofInput => ({
     evidence: o.evidence, mode: 'proof', profile: { locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION },
     prepared: { assetId: 'synthetic-prepared', bytesSha256: createHash('sha256').update(source).digest('hex'), bytes: source.length, read: async () => source },
     orderTotals: { logicalCalls: 2, accountedMicroUsd: 40 },
     live: { ports: { fetch: (async () => { throw Error('network_forbidden'); }) as typeof fetch, openAIKey: () => { throw Error('key_forbidden'); },
       anthropicKey: () => { throw Error('key_forbidden'); } },
-      capMicroUsd: LOCATIONS_PROOF_MAX_CAP_MICRO_USD, steps: ['sheet_locations_0', 'sheet_locations_0_qa'], ledgerDir,
-      outDir: mkdtempSync(join(tmpdir(), 'c11-proof-out-')), pollMs: 1, pendingDeadlineMs: 2_000, ...live } as never,
+      capMicroUsd: LOCATIONS_PROOF_MAX_CAP_MICRO_USD, steps: ['sheet_locations_0', 'sheet_locations_0_qa'],
+      outDir: mkdtempSync(join(tmpdir(), 'c12-proof-out-')), pollMs: 1, pendingDeadlineMs: 2_000, ...live } as never,
   });
-  const claims = () => readdirSync(ledgerDir).filter(name => name.endsWith('.claim.json'));
-  return { ...o, reservation, execute, recipeFor, settings, ledgerDir, claims };
+  const files = () => existsSync(ledgerDir) ? readdirSync(ledgerDir).sort() : [];
+  const claims = () => files().filter(name => name.endsWith('.claim.json'));
+  return { ...o, reservation, execute, recipeFor, settings, ledgerDir, files, claims };
 }
 
 describe('locations-sheet proof boundary (C10-F2)', () => {
@@ -106,11 +113,14 @@ describe('locations-sheet proof boundary (C10-F2)', () => {
     const claim = locationsProofClaimSha256({ orderId: 'synthetic_order', authoritySha256: outcome.authoritySha256!, step: 'sheet_locations_0',
       wireSha256: outcome.attempts![0].wireSha256 });
     expect(outcome.attempts![0].claimSha256).toBe(claim);
-    expect(readdirSync(h.ledgerDir).sort()).toEqual([`${claim}.claim.json`, `${claim}.settled.json`]);
-    const freshLedger = mkdtempSync(join(tmpdir(), 'c11-proof-ledger-'));
-    expect(await runLocationsSheetProof(h.settings({ capMicroUsd: r0 - 1, ledgerDir: freshLedger }))).toMatchObject({ status: 'stopped',
+    // The ledger is the order's directory under the fixed root, never an input path.
+    expect(outcome.ledgerDir).toBe(h.ledgerDir);
+    expect(h.files()).toEqual([`${claim}.claim.json`, `${claim}.settled.json`]);
+    // A different wire is a new claim; one microUSD under its reservation is refused before the claim is written.
+    h.recipeFor(['sheet_locations_0'], { variant: 2 });
+    expect(await runLocationsSheetProof(h.settings({ capMicroUsd: r0 - 1 }))).toMatchObject({ status: 'stopped',
       stop: { at: 'cap', step: 'sheet_locations_0' }, spentMicroUsd: 0, liveSteps: [], attempts: [] });
-    expect(h.execute).toHaveBeenCalledTimes(1); expect(readdirSync(freshLedger)).toEqual([]);
+    expect(h.execute).toHaveBeenCalledTimes(1); expect(h.files()).toEqual([`${claim}.claim.json`, `${claim}.settled.json`]);
   }, 60_000);
 
   it('counts known costs against the cap before the next step', async () => {
@@ -126,7 +136,7 @@ describe('locations-sheet proof boundary (C10-F2)', () => {
     ['a cap given as text', { capMicroUsd: '1500000' }, 'proof_input:live.capMicroUsd'],
     ['a cap above the runner maximum', { capMicroUsd: LOCATIONS_PROOF_MAX_CAP_MICRO_USD + 1 }, 'proof_input:live.capMicroUsd'],
     ['a repeated step', { steps: ['sheet_locations_0', 'sheet_locations_0'] }, 'proof_input:live.steps'],
-    ['a relative ledger', { ledgerDir: 'claims' }, 'proof_input:live.ledgerDir'],
+    ['a claim ledger chosen by the input', { ledgerDir: join(tmpdir(), 'c12-chosen-ledger') }, 'proof_input:live'],
     ['an unknown live field', { record: () => {} }, 'proof_input:'],
   ])('refuses %s at the entry point, before evidence, recipe or provider', async (_name, live, code) => {
     const h = await harness(); h.recipeFor(['sheet_locations_0', 'page_0_0']);
@@ -150,15 +160,15 @@ describe('locations-sheet proof boundary (C10-F2)', () => {
     const h = await harness(); h.recipeFor(['sheet_locations_0']);
     const first = h.settings();
     expect(await runLocationsSheetProof(first)).toMatchObject({ spentMicroUsd: 20, liveSteps: ['sheet_locations_0'] });
-    // Same claim ledger, a new output directory: the canonical claim is already used.
+    // A new output directory: the canonical claim is already used.
     expect(await runLocationsSheetProof(h.settings())).toMatchObject({ status: 'stopped', stop: { at: 'claim_used', step: 'sheet_locations_0' }, spentMicroUsd: 0, liveSteps: [] });
-    // A new ledger, the same output directory: the result slot is already used.
-    const sameSlot = { ...first, live: { ...first.live!, ledgerDir: mkdtempSync(join(tmpdir(), 'c11-proof-ledger-')) } };
-    expect(await runLocationsSheetProof(sameSlot)).toMatchObject({ status: 'stopped', stop: { at: 'output_slot_used', step: 'sheet_locations_0' }, spentMicroUsd: 0 });
-    // An output directory that already holds an outcome is refused at the entry point.
+    // A new claim (a different wire) into the same output directory: the result slot is already used.
+    h.recipeFor(['sheet_locations_0'], { variant: 2 });
+    expect(await runLocationsSheetProof(first)).toMatchObject({ status: 'stopped', stop: { at: 'output_slot_used', step: 'sheet_locations_0' }, spentMicroUsd: 0 });
+    // An output directory that already holds an outcome is refused at the entry point, and so is one inside the ledger root.
     writeFileSync(join(first.live!.outDir, 'OUTCOME.json'), '{}');
-    expect(await runLocationsSheetProof({ ...first, live: { ...first.live!, ledgerDir: mkdtempSync(join(tmpdir(), 'c11-proof-ledger-')) } }))
-      .toMatchObject({ status: 'evidence_refused', code: 'output_slot_used' });
+    expect(await runLocationsSheetProof(first)).toMatchObject({ status: 'evidence_refused', code: 'output_slot_used' });
+    expect(await runLocationsSheetProof(h.settings({ outDir: join(h.ledgerDir, 'run') }))).toMatchObject({ status: 'evidence_refused', code: 'output_in_ledger' });
     expect(h.execute).toHaveBeenCalledTimes(1); expect(h.claims()).toHaveLength(1);
     expect(JSON.parse(readFileSync(join(first.live!.outDir, 'sheet_locations_0.result.json'), 'utf8')).result.estimatedMicroUsd).toBe(20);
   }, 60_000);
@@ -224,5 +234,39 @@ describe('locations-sheet proof boundary (C10-F2)', () => {
     expect(planned.authoritySha256).toMatch(/^[a-f0-9]{64}$/);
     expect(planned.authoritySha256).not.toBe(h.evidence.expected.authoritySha256);
     expect(h.execute).not.toHaveBeenCalled(); expect(h.claims()).toEqual([]);
+  }, 60_000);
+});
+
+// C11-F2 (Codex): the claim namespace is bound to the order, not to any run path. A copied input with fresh folders finds the original
+// claim before any provider or credential port, both after a known cost and with an unknown cost's reservation still held.
+describe('locations-proof claim ledger bound to the order (C11-F2)', () => {
+  it.each([[20], [null]])('refuses a copied run input with fresh folders before dispatch (first estimate %s)', async estimate => {
+    const h = await harness(); h.recipeFor(['sheet_locations_0']);
+    h.execute.mockImplementation(async () => completed(estimate));
+    const first = await runLocationsSheetProof(h.settings());
+    expect(first).toMatchObject({ liveSteps: ['sheet_locations_0'], attempts: [{ status: estimate === null ? 'cost_unknown' : 'settled' }] });
+    const before = h.files().map(name => [name, readFileSync(join(h.ledgerDir, name), 'utf8')]);
+    // The copy keeps the admitted order, authority, step, wire and cap; only its output folder is new.
+    const touched: string[] = [];
+    const copied = h.settings({ outDir: mkdtempSync(join(tmpdir(), 'c12-copied-out-')), ports: {
+      fetch: (async () => { touched.push('fetch'); throw Error('network_forbidden'); }) as typeof fetch,
+      openAIKey: () => { touched.push('openAIKey'); throw Error('key_forbidden'); }, anthropicKey: () => { touched.push('anthropicKey'); throw Error('key_forbidden'); } } });
+    expect(await runLocationsSheetProof(copied)).toMatchObject({ status: 'stopped', stop: { at: 'claim_used', step: 'sheet_locations_0' },
+      liveSteps: [], attempts: [], spentMicroUsd: 0, ledgerDir: h.ledgerDir });
+    // A copy that names its own fresh ledger is refused at the entry point.
+    const chosen = mkdtempSync(join(tmpdir(), 'c12-chosen-ledger-'));
+    expect(await runLocationsSheetProof(h.settings({ outDir: mkdtempSync(join(tmpdir(), 'c12-copied-out-')), ledgerDir: chosen })))
+      .toMatchObject({ status: 'evidence_refused', code: 'proof_input:live', liveSteps: [] });
+    expect(h.execute).toHaveBeenCalledTimes(1); expect(touched).toEqual([]); expect(readdirSync(chosen)).toEqual([]);
+    expect(readdirSync(copied.live!.outDir)).toEqual([]);
+    expect(h.files().map(name => [name, readFileSync(join(h.ledgerDir, name), 'utf8')])).toEqual(before);
+  }, 60_000);
+
+  it('claims once under concurrent invocations of the same order', async () => {
+    const h = await harness(); h.recipeFor(['sheet_locations_0']);
+    const results = await Promise.all([runLocationsSheetProof(h.settings()), runLocationsSheetProof(h.settings())]);
+    expect(results.filter(result => result.stop?.at === 'claim_used')).toHaveLength(1);
+    expect(results.flatMap(result => result.liveSteps)).toEqual(['sheet_locations_0']);
+    expect(h.execute).toHaveBeenCalledTimes(1); expect(h.claims()).toHaveLength(1);
   }, 60_000);
 });

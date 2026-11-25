@@ -37,59 +37,180 @@ type Placement = { entityId: string; relation: string; targetId: string };
 
 /** How one view's own description relates to a landmark another view owns. */
 type ViewRelation = 'required_view' | 'off_frame' | 'unresolved' | 'unstated' | 'unmentioned';
-// Read only after the landmark's own name is removed, so a name such as "cave entrance" never supplies its own cue.
-const OFF_FRAME = /\b(?:out of (?:view|sight|frame|the picture)|off[- ]?(?:screen|frame)|not (?:visible|seen|shown|in view)|unseen|hidden from view)\b/gi;
-const NEGATION = /\b(?:not|never|no|without|cannot|can't|isn't|aren't|doesn't|don't)\b/i;
-const REQUIRED_VIEW = new RegExp('\\b(?:reached|reach(?:es)?|through|via|openings?|entrances?|entry|exits?|doorway|gateway|archway|endpoint|' +
-  'visible|seen|sees?|shown|shows?|showing|glimpsed?|framed|leads?|leading|enter(?:s|ing)?|cross(?:es|ing)?|across(?! from)|' +
-  'under|beneath|underneath|below|above|over|atop|inside|within)\\b', 'i');
-const ADJACENT = /\b(?:behind|beside|near|nearby|next to|close to|beyond|past|away from|separates?|separated|separating|apart from|opposite|across from)\b/i;
-const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+type SheetLandmark = { id: string; invariants?: readonly { attribute: string; value: unknown }[] };
 
-const labelPattern = (id: string) => new RegExp(`\\b${escapeRegExp(id.split('_').join(' '))}\\b`, 'gi');
+// Each sentence is read as tokens after its mentions are replaced by markers: the landmark (an unambiguous mention), an ambiguous mention
+// of it (plural, by a head noun another landmark shares, or by its kind alone), another landmark's label, and an off-frame phrase.
+const LANDMARK = '\u0001l', AMBIGUOUS = '\u0001a', OTHER = '\u0001o', OFF = '\u0001f';
+const OFF_FRAME = /\b(?:out of (?:view|sight|frame|shot|the (?:picture|frame|view))|off[- ]?(?:screen|frame|camera)|outside (?:the )?(?:frame|view|picture)|not (?:visible|seen|shown|in view)|unseen|hidden from view)\b/gi;
+const set = (text: string) => new Set(text.split(' '));
+const NEGATION = set("not never no without cannot can't isn't aren't doesn't don't won't neither nor none nothing");
+const DET = set('the a an this that its their his her our your one same only single very');
+const POSSESSIVE_DET = set('its their his her');
+const JOINT = set('both either neither each every any another other all several some many few two three');
+const PRONOUN = set('it itself they them themselves theirs these those which there');
+const PART = set('opening openings entrance entrances entry entries exit exits doorway doorways gateway gateways archway archways endpoint endpoints end ends mouth mouths');
+const AUX = set('is are was were be been being must should can could will would may might has have had to need needs stays stay remains remain appears appear keeps keep kept also still just clearly fully partly partially always plainly easily directly right well');
+const VIS = set('visible seen shown showing glimpsed framed viewable revealed');
+const IN_VIEW = set('view sight frame shot picture');
+const BACKDROP = set('background distance foreground middle centre center');
+const REQ_GOV = set('through via under beneath underneath below above over atop across inside within into onto enter enters entering entered cross crosses crossing crossed see sees seeing saw show shows showing reveal reveals revealing glimpse glimpses toward towards reach reaches reaching reached');
+const REQ_GOV2 = new Set(['reached by', 'reached via', 'view of', 'views of', 'glimpse of', 'framed by']);
+const ADJ_GOV = set('behind beside near nearby beyond past opposite outside alongside');
+const ADJ_GOV2 = new Set(['next to', 'close to', 'away from', 'apart from', 'across from', 'far from']);
+const ADJACENT = new Set([...ADJ_GOV, ...set('separates separate separated separating')]);
+const PRESENCE_GOV = set('with has have having holds holding contains containing features featuring includes including around among amid amidst between at on upon in');
+const PRESENCE_VERB = set('stands stand standing sits sit sitting rises rise rising looms loom looming towers tower towering dominates dominating fills filling occupies occupying grows grow growing rests rest resting lies lie lying sprawls sprawling');
+const PRESENCE_LOC = set('in at on upon among amid amidst inside within here there');
+const REQ_SUBJ = set('leads lead leading opens open spans span spanning crosses crossing arches arching overhangs overhanging connects connecting links linking enters entering frames framing passes passing');
+const CLAUSE = set('but while whereas although though yet because so where when which whose');
+// Words that end a noun phrase. The subject verbs (`REQ_SUBJ`) stay readable as modifiers ("the open sky").
+const STOP = new Set([...NEGATION, ...PRONOUN, ...AUX, ...VIS, ...REQ_GOV, ...ADJACENT, ...PRESENCE_GOV, ...PRESENCE_VERB, ...CLAUSE,
+  ...set('and or of to from by for as than then')]);
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** A term as written: words joined by spaces or hyphens, with an optional possessive or plural ending. */
+const termPattern = (term: string) => new RegExp(`\\b${term.split(/[\s_]+/).map(escapeRegExp).join('[\\s-]+')}(?<suffix>['’]s|s['’]|es|s)?\\b`, 'gi');
+const plural = (suffix?: string) => !!suffix && !/^['’]s$/.test(suffix);
+const isWord = (token?: string) => !!token && /^[a-z]/.test(token);
+const possessive = (token?: string) => !!token && /['’]s$/.test(token);
+const landmarkKind = (landmark: SheetLandmark) => {
+  const value = landmark.invariants?.find(row => row.attribute === 'kind')?.value;
+  return typeof value === 'string' && /^[a-z]+(?: [a-z]+){0,2}$/i.test(value.trim()) ? value.trim().toLowerCase() : null;
+};
+
+/** The sentence's tokens with the landmark's mentions, the other landmarks' labels and off-frame phrases replaced by markers. */
+function markedTokens(sentence: string, landmark: SheetLandmark, landmarks: readonly SheetLandmark[]) {
+  const words = landmark.id.split('_'), head = words[words.length - 1];
+  const headShared = landmarks.some(other => other.id !== landmark.id && (other.id.split('_').includes(head) || landmarkKind(other) === head));
+  let text = sentence;
+  // Longest labels first, so a label inside another landmark's label is never read as a mention of the shorter one.
+  for (const row of [...landmarks].sort((a, b) => b.id.length - a.id.length)) {
+    text = text.replace(termPattern(row.id), (...match) => {
+      const suffix = (match[match.length - 1] as { suffix?: string }).suffix;
+      return ` ${row.id !== landmark.id ? OTHER : plural(suffix) ? AMBIGUOUS : LANDMARK} `;
+    });
+  }
+  if (head.length >= 3) text = text.replace(termPattern(head), (...match) =>
+    ` ${plural((match[match.length - 1] as { suffix?: string }).suffix) || headShared ? AMBIGUOUS : LANDMARK} `);
+  const kind = landmarkKind(landmark);
+  // A mention by kind alone ("a shrub") cannot tell this landmark from a look-alike the view itself describes.
+  if (kind && kind !== head && kind !== words.join(' ')) text = text.replace(termPattern(kind), ` ${AMBIGUOUS} `);
+  return text.replace(OFF_FRAME, ` ${OFF} `).toLowerCase().match(/\u0001[laof]|[a-z]+(?:['’][a-z]+)?|[,;:]/g) ?? [];
+}
 
 /**
- * The view's sentences that name the landmark: its label, or its head noun (with the other landmarks' own labels removed). A sentence
- * requires a view when it names a passage, opening, visibility or a spanning position for the landmark; it places the landmark off frame
- * when it states only adjacency or that it is out of view. Negation, a head noun another landmark shares with a required view, or a
- * sentence with no stated relation leaves the view unresolved (`unstated` stays unresolved unless another sentence of the same view
- * states the relation).
+ * One sentence's relation to the landmark. Only cues bound to the landmark's own mention count: a preposition or verb governing it
+ * ("through the stone bridge", "near the nest"), an opening or endpoint attached to it ("the stone bridge opening", "the endpoints of
+ * the stone bridge"), or a predicate it is the subject of ("the stone bridge opening must be visible", "the stone bridge leads into").
+ * - `required_view`: a bound required-view cue, with no off-frame or adjacency cue anywhere in the sentence.
+ * - `off_frame`: adjacency or an off-frame phrase, no bound required view, and no required-view cue that could refer to the landmark
+ *   (a pronoun, a bare opening without an owner) or that stands in the landmark's own clause.
+ * - `unresolved`: an ambiguous or joint mention, a negation, the landmark present in the view ("with the stone bridge", "the stone bridge
+ *   stands in"), a bound required view next to an off-frame or adjacency cue, or a competing required-view cue as above.
+ * - `unstated`: a mention with no cue at all (a back-reference such as "the nest and bush relationship").
  */
-function viewRelation(viewDesign: string, landmarkId: string, landmarks: readonly { id: string }[]): ViewRelation {
-  const label = labelPattern(landmarkId);
-  const words = landmarkId.split('_'), head = words[words.length - 1];
-  const headNoun = head.length < 3 ? null : new RegExp(`\\b${escapeRegExp(head)}\\b`, 'gi');
-  const headShared = landmarks.some(other => other.id !== landmarkId && other.id.split('_').includes(head));
-  const otherLabels = landmarks.filter(other => other.id !== landmarkId).map(other => labelPattern(other.id));
-  const classes = viewDesign.split(/(?<=[.;!?])\s+/).flatMap(original => {
-    const sentence = otherLabels.reduce((text, other) => text.replace(other, ' '), original);
-    const named = label.test(sentence); label.lastIndex = 0;
-    const byHead = !named && !!headNoun && headNoun.test(sentence); if (headNoun) headNoun.lastIndex = 0;
-    if (!named && !byHead) return [];
-    const rest = sentence.replace(label, ' ').replace(headNoun ?? /$^/, ' ');
-    const offFrame = OFF_FRAME.test(rest); OFF_FRAME.lastIndex = 0;
-    const remainder = rest.replace(OFF_FRAME, ' ');
-    if (NEGATION.test(remainder)) return ['unresolved' as const];
-    // A shared head noun cannot tell which landmark the required view is of.
-    if (REQUIRED_VIEW.test(remainder)) return [byHead && headShared ? 'unresolved' as const : 'required_view' as const];
-    if (offFrame || ADJACENT.test(remainder)) return ['off_frame' as const];
-    return ['unstated' as const];
+function sentenceRelation(t: readonly string[]): ViewRelation | null {
+  if (!t.includes(AMBIGUOUS) && !t.includes(LANDMARK)) return null;
+  if (t.includes(AMBIGUOUS) || t.some(token => NEGATION.has(token))) return 'unresolved';
+  const clauseOf: number[] = [];
+  t.forEach((token, i) => { clauseOf[i] = (clauseOf[i - 1] ?? 0) + (/^[,;:]$/.test(token) || CLAUSE.has(token) ? 1 : 0); });
+  const consumed = new Set<number>(), landmarkClauses = new Set<number>();
+  let required = false, unresolved = false;
+  t.forEach((token, i) => {
+    if (token !== LANDMARK) return;
+    landmarkClauses.add(clauseOf[i]);
+    // The noun phrase: determiners and modifiers before the mention, "the <opening> of" before them, and an attached opening after it.
+    let a = i;
+    const walk = () => { for (let n = 0; n < 4 && a > 0 && (DET.has(t[a - 1]) || (isWord(t[a - 1]) && !STOP.has(t[a - 1]))); n += 1) a -= 1; };
+    walk();
+    let part = false;
+    if (t[a - 1] === 'of' && PART.has(t[a - 2])) { a -= 2; part = true; walk(); }
+    if (t.slice(a, i).some(word => JOINT.has(word))) unresolved = true;
+    let b = i + 1;
+    if (PART.has(t[b])) { part = true; b += 1; }
+    for (let k = a; k < b; k += 1) consumed.add(k);
+    const pair = a >= 2 ? `${t[a - 2]} ${t[a - 1]}` : '';
+    if (ADJ_GOV2.has(pair) || REQ_GOV2.has(pair)) { consumed.add(a - 2); consumed.add(a - 1); }
+    else if (ADJ_GOV.has(t[a - 1]) || REQ_GOV.has(t[a - 1]) || PRESENCE_GOV.has(t[a - 1])) consumed.add(a - 1);
+    const governor = ADJ_GOV2.has(pair) || ADJ_GOV.has(t[a - 1]) ? 'adjacent' : REQ_GOV2.has(pair) || REQ_GOV.has(t[a - 1]) ? 'required'
+      : PRESENCE_GOV.has(t[a - 1]) ? 'presence' : null;
+    // The predicate the landmark is the subject of.
+    let k = b; const verbStart = k;
+    while (k < t.length && k - verbStart < 6 && AUX.has(t[k])) consumed.add(k++);
+    const linked = k > verbStart, w = t[k];
+    let after: 'required' | 'presence' | 'off' | null = null;
+    if (VIS.has(w) || (w === 'in' && (IN_VIEW.has(t[k + 1]) || (t[k + 1] === 'the' && IN_VIEW.has(t[k + 2]))))) after = 'required';
+    else if (w === 'in' && t[k + 1] === 'the' && BACKDROP.has(t[k + 2])) after = 'presence';
+    else if (w === OFF) after = 'off';
+    else if (REQ_SUBJ.has(w)) after = 'required';
+    else if (PRESENCE_VERB.has(w)) {
+      let m = k + 1; while (AUX.has(t[m])) m += 1;
+      after = ADJ_GOV.has(t[m]) || ADJ_GOV2.has(`${t[m]} ${t[m + 1]}`) || t[m] === OFF ? 'off' : 'presence';
+    } else if (linked && (PRESENCE_LOC.has(w) || REQ_GOV.has(w))) after = 'presence';
+    if (after) consumed.add(k);
+    if (after === 'presence' || (governor === 'presence' && !part)) unresolved = true;
+    if (part || governor === 'required' || after === 'required') required = true;
   });
+  const offFrame = t.some((token, i) => token === OFF || ADJACENT.has(token) || ADJ_GOV2.has(`${token} ${t[i + 1]}`));
+  if (unresolved) return 'unresolved';
+  if (required) return offFrame ? 'unresolved' : 'required_view';
+  // Required-view cues not bound to the landmark: `contested` when they could refer to it, `foreign` when they name something else.
+  const owned = (j: number) => possessive(t[j - 1]) || t[j - 1] === OTHER || (t[j + 1] === 'of' && governed(j + 2) === 'foreign');
+  function governed(j: number): 'contested' | 'foreign' {
+    let k = j, own = false;
+    for (; k < j + 3 && DET.has(t[k]); k += 1) own = own || POSSESSIVE_DET.has(t[k]);
+    const start = k;
+    while (k < t.length && k - start < 4 && isWord(t[k]) && !STOP.has(t[k])) k += 1;
+    if (k === start) return t[k] === OTHER ? 'foreign' : 'contested';
+    if (own || t[k] === LANDMARK) return 'contested';
+    if (!PART.has(t[k - 1]) || t.slice(start, k - 1).some(possessive)) return 'foreign';
+    // An opening is foreign only when its owner is named: "the doorway of the mill", not "the opening" or "the opening of it".
+    return t[k] === 'of' ? governed(k + 1) : 'contested';
+  }
+  function subject(j: number): 'contested' | 'foreign' {
+    let k = j - 1; while (k >= 0 && AUX.has(t[k])) k -= 1;
+    const s = t[k];
+    if (s === OTHER || s === OFF) return 'foreign';
+    if (!isWord(s) || PRONOUN.has(s) || DET.has(s) || STOP.has(s)) return 'contested';
+    return PART.has(s) && !owned(k) ? 'contested' : 'foreign';
+  }
+  for (let j = 0; j < t.length; j += 1) {
+    if (consumed.has(j)) continue;
+    const token = t[j], cues: ('contested' | 'foreign')[] = [];
+    if (REQ_GOV2.has(`${token} ${t[j + 1]}`)) cues.push(governed(j + 2));
+    else if (REQ_GOV.has(token) && !ADJ_GOV2.has(`${token} ${t[j + 1]}`)) cues.push(governed(j + 1));
+    // After a determiner the cue modifies the noun that follows ("the visible opening", "the open sky"); otherwise it has a subject.
+    if (VIS.has(token) || REQ_SUBJ.has(token)) cues.push(DET.has(t[j - 1]) ? governed(j + 1) : subject(j));
+    else if (token === 'in' && IN_VIEW.has(t[j + 1])) cues.push(subject(j));
+    if (PART.has(token)) cues.push(owned(j) ? 'foreign' : 'contested');
+    if (cues.includes('contested') || (cues.includes('foreign') && landmarkClauses.has(clauseOf[j]))) return 'unresolved';
+  }
+  return offFrame ? 'off_frame' : 'unstated';
+}
+
+/**
+ * The view's relation to the landmark, from its sentences that mention it (by its label, its head noun or its kind; the other landmarks'
+ * labels are read as theirs, longest first). An unresolved sentence, or a required view in one sentence and an off-frame placement in
+ * another, leaves the view unresolved; an `unstated` mention takes the relation another sentence of the same view states.
+ */
+function viewRelation(viewDesign: string, landmark: SheetLandmark, landmarks: readonly SheetLandmark[]): ViewRelation {
+  const classes = viewDesign.split(/(?<=[.;!?])\s+/).map(sentence => sentenceRelation(markedTokens(sentence, landmark, landmarks)))
+    .filter((value): value is ViewRelation => value !== null);
   if (!classes.length) return 'unmentioned';
+  if (classes.includes('unresolved') || (classes.includes('required_view') && classes.includes('off_frame'))) return 'unresolved';
   if (classes.includes('required_view')) return 'required_view';
-  if (classes.includes('unresolved')) return 'unresolved';
   return classes.includes('off_frame') ? 'off_frame' : 'unstated';
 }
 
 /**
  * One owning view per unique landmark, from the source-bound placements (the same derivation the focused correction already used): the
  * placed location, or the single other view the design says is reached by/via the landmark. Every other view needs an affirmative
- * basis from its own description:
+ * basis from its own description, read from cues bound to the landmark's own mention (`sentenceRelation`):
  * - `partial`: the placed location when another view owns the landmark, and every view whose description requires a view of it (a
  *   passage, opening, entrance, visibility or a spanning position). These keep only the small required opening or endpoint.
- * - `absent`: views that do not name the landmark, or name it only as adjacent or out of view. These frame it just outside the picture.
- * A view whose relation is negated or never stated leaves the whole landmark unresolved: no owner, so the first draw omits it and the
- * focused edit keeps the historical instruction for it.
+ * - `absent`: views that do not mention the landmark, or name it only as adjacent or out of view. These frame it just outside the picture.
+ * A view whose relation is ambiguous, negated, contested, present in full or never stated leaves the whole landmark unresolved: no owner,
+ * so the first draw omits it and the focused edit keeps the historical instruction for it.
  */
 export function locationLandmarkOwnership(design: SheetDesigns['locations'], placements: readonly Placement[]) {
   return design.landmarks.map(landmark => {
@@ -102,7 +223,7 @@ export function locationLandmarkOwnership(design: SheetDesigns['locations'], pla
     if (!owner) return { landmarkId: landmark.id, owner, partial: [], absent: [] };
     const others = design.locations.filter(row => row.id !== owner);
     const relation = new Map(others.map(row => [row.id, row.id === base || reached.includes(row.id) ? 'required_view' as const
-      : viewRelation(row.design, landmark.id, design.landmarks)]));
+      : viewRelation(row.design, landmark, design.landmarks)]));
     const unresolved = others.map(row => row.id).filter(id => relation.get(id) === 'unresolved' || relation.get(id) === 'unstated');
     if (unresolved.length) return { landmarkId: landmark.id, owner: undefined, partial: [], absent: [], unresolved };
     const partial = others.map(row => row.id).filter(id => relation.get(id) === 'required_view');

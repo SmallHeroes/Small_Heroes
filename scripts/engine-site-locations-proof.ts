@@ -8,12 +8,13 @@
  *   manifest: [{ step, asset_id, wire_sha, receipt_sha, bytes_sha, bytes }], prepared: { asset_id, bytes_sha, bytes },
  *   savedParent?: { name, bytes_sha, bytes }, objectsDir, outDir, mode: 'fidelity'|'plan'|'proof',
  *   orderTotals: { logicalCalls, accountedMicroUsd }, priorCalls?: [{ step, wireSha256, resultAssetId }],
- *   profile?: { locationsSheetDirectionPolicy }, live?: { capMicroUsd, steps, ledgerDir, keyEnvFile, pollMs?, pendingDeadlineMs? } }
+ *   profile?: { locationsSheetDirectionPolicy }, live?: { capMicroUsd, steps, keyEnvFile, pollMs?, pendingDeadlineMs? } }
  * - orderCoreFile: the exported order fields and its wizard data without `options`; the options are the engine's own resolved options,
  *   and the order's own hashes (inputSha256, requestSha256, optionsSha256) must accept the rebuilt data.
  * - objectsDir: private-bucket objects named by their bytes sha256 (optionally + .json).
  * - outDir: a new directory for this run; an existing one is refused before anything runs. OUTCOME.json is written exclusively.
- * - live.ledgerDir: the order's claim ledger, shared by every proof run of the order (a claim is used once).
+ * - The claim ledger is not an input: the runner uses the order's directory under the machine's fixed ledger root
+ *   (lib/engine-site/locations-proof-ledger.ts), shared by every proof run of the order (a claim is used once).
  * Proof mode reads OPENAI_API_KEY from keyEnvFile only when a claimed live call dispatches. Per live step the runner writes
  * <step>.result.json (+ <step>.png for an image) into outDir.
  */
@@ -46,7 +47,7 @@ const inputSchema = z.object({
   live: z.object({
     capMicroUsd: z.number().int().positive().max(LOCATIONS_PROOF_MAX_CAP_MICRO_USD),
     steps: z.array(z.enum(LOCATIONS_PROOF_STEPS)).min(1).max(LOCATIONS_PROOF_STEPS.length),
-    ledgerDir: file, keyEnvFile: file,
+    keyEnvFile: file,
     pollMs: z.number().int().positive().optional(), pendingDeadlineMs: z.number().int().positive().optional(),
   }).strict().optional(),
 }).strict();
@@ -77,7 +78,7 @@ async function main() {
     ...(input.savedParent && parentBytes ? { savedParent: { name: input.savedParent.name, value: JSON.parse(parentBytes.toString('utf8')) } } : {}),
     mode: input.mode, orderTotals: input.orderTotals, ...(input.priorCalls ? { priorCalls: input.priorCalls } : {}),
     ...(input.profile ? { profile: input.profile } : {}),
-    ...(input.live ? { live: { capMicroUsd: input.live.capMicroUsd, steps: input.live.steps, ledgerDir: at(input.live.ledgerDir), outDir: out,
+    ...(input.live ? { live: { capMicroUsd: input.live.capMicroUsd, steps: input.live.steps, outDir: out,
       ...(input.live.pollMs ? { pollMs: input.live.pollMs } : {}),
       ...(input.live.pendingDeadlineMs ? { pendingDeadlineMs: input.live.pendingDeadlineMs } : {}),
       ports: { fetch, openAIKey: keyReader(at(input.live.keyEnvFile)), anthropicKey: () => { throw Error('anthropic_not_in_scope'); } } } } : {}),

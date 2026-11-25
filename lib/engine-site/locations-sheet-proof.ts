@@ -9,6 +9,7 @@ import { authorityDigest, engineOrderAuthoritySchema, type EngineOrderAuthority 
 import { engineUnusableResult, type EngineCheckpoint, type EngineProviderResult, type EngineRuntime, type PreparedEngineCall } from './durable-worker';
 import { engineErrorCode } from './failure-policy';
 import { HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW, LOCATIONS_SHEET_DIRECTION } from './hosted-locations-policy';
+import { locationsProofLedgerRoot } from './locations-proof-ledger';
 import { createEngineNativeRecipe, type EngineNativeSheetObservation } from './native-recipe';
 import type { EnginePrivateStorage } from './private-storage';
 import type { EngineProviderPorts } from './provider-plans';
@@ -25,7 +26,9 @@ import { admitReplayEvidence, ReplayEvidenceRefused, type ReplayEvidence, type R
  *   wire except for the authority digest. Only the fixed locations-sheet steps can dispatch (one render and review, then the existing
  *   authorized edit and re-review), and only those the input lists. Before any provider call the runner verifies the step's scope, that the
  *   cap covers the step's full reservation on top of everything already committed, that the step's canonical one-use claim is unused in the
- *   ledger, and that its output slot is unused; it then writes the claim exclusively. Every attempted dispatch keeps its reservation until a
+ *   order's ledger, and that its output slot is unused; it then writes the claim exclusively. The ledger is never an input: it is the order's
+ *   directory under the machine's one fixed ledger root (`locationsProofLedgerRoot`), so a copied input with fresh folders finds every
+ *   earlier claim of the same order, authority, step and wire. Every attempted dispatch keeps its reservation until a
  *   known cost replaces it; an ambiguous answer, an unknown cost, a pending deadline or a failed result write keeps the reservation, leaves
  *   the claim in the ledger (a repeat of that claim is refused before dispatch) and is reported in `attempts`. The order meter's
  *   pre-check of the one focused edit sees the order's real totals at that point plus everything this harness committed (`orderTotals`).
@@ -47,9 +50,7 @@ export type LocationsProofLive = {
   ports: EngineProviderPorts;
   capMicroUsd: number;
   steps: readonly (typeof LOCATIONS_PROOF_STEPS)[number][];
-  /** Absolute directory of the canonical one-use claims; shared by every proof of the order. */
-  ledgerDir: string;
-  /** Absolute directory of this run's result slots (`<step>.result.json`, `<step>.png`). */
+  /** Absolute directory of this run's result slots (`<step>.result.json`, `<step>.png`). Never the claim ledger. */
   outDir: string;
   pollMs?: number;
   pendingDeadlineMs?: number;
@@ -84,6 +85,8 @@ export type LocationsProofOutcome = {
   spentMicroUsd: number;
   /** Plan and proof: the digest of the proof authority (the order's plus the profile), carried by every claim. */
   authoritySha256?: string;
+  /** Proof: the order's claim ledger, derived from the fixed root and the order. */
+  ledgerDir?: string;
   attempts?: LocationsProofAttempt[];
   locationsSheetHold?: unknown; sheets: { role: string; attempt: number; status: string; findings: unknown; imageSha?: string }[];
   savedParentMatches?: boolean;
@@ -109,7 +112,7 @@ const scopeSchema = z.object({
     capMicroUsd: z.number().int().positive().max(LOCATIONS_PROOF_MAX_CAP_MICRO_USD),
     steps: z.array(z.enum(LOCATIONS_PROOF_STEPS)).min(1).max(LOCATIONS_PROOF_STEPS.length)
       .refine(steps => new Set(steps).size === steps.length, 'unique steps'),
-    ledgerDir: absolute, outDir: absolute,
+    outDir: absolute,
     pollMs: z.number().int().positive().max(MAX_POLL_MS).optional(),
     pendingDeadlineMs: z.number().int().positive().max(MAX_PENDING_DEADLINE_MS).optional(),
   }).strict().optional(),
@@ -123,6 +126,13 @@ const scopeSchema = z.object({
   if (value.mode === 'proof' && (!value.live || !value.profile)) issue('proof_scope');
 });
 
+/** The order's claim ledger: `<fixed root>/<orderId>`, independent of every path the input supplies. */
+function orderLedgerDir(orderId: string) {
+  const root = locationsProofLedgerRoot();
+  if (!path.isAbsolute(root) || !/^[A-Za-z0-9_-]{1,100}$/.test(orderId)) refuse('ledger_root');
+  return path.join(root, orderId);
+}
+
 function admitScope(input: LocationsProofInput) {
   const scope = scopeSchema.safeParse({ mode: input.mode, profile: input.profile, live: input.live, orderTotals: input.orderTotals,
     priorCalls: input.priorCalls });
@@ -130,8 +140,14 @@ function admitScope(input: LocationsProofInput) {
     const first = scope.error.issues[0];
     refuse(first.code === z.ZodIssueCode.custom && /_scope$/.test(first.message) ? first.message : `proof_input:${first.path.join('.') || first.message}`);
   }
-  // A run's output directory is one slot: a directory that already holds an outcome is never reused.
-  if (input.live && existsSync(path.join(input.live.outDir, 'OUTCOME.json'))) refuse('output_slot_used');
+  // A run's output directory is one slot: a directory that already holds an outcome is never reused. It is never inside the ledger root.
+  if (input.live) {
+    if (existsSync(path.join(input.live.outDir, 'OUTCOME.json'))) refuse('output_slot_used');
+    const fromRoot = path.relative(locationsProofLedgerRoot(), input.live.outDir);
+    if (!fromRoot || (!fromRoot.startsWith('..') && !path.isAbsolute(fromRoot))) refuse('output_in_ledger');
+    return orderLedgerDir(input.evidence.orderId);
+  }
+  return undefined;
 }
 
 export async function runLocationsSheetProof(input: LocationsProofInput): Promise<LocationsProofOutcome> {
@@ -139,9 +155,9 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
   const attempts: LocationsProofAttempt[] = [];
   let committed = 0, savedParentMatches: boolean | undefined;
   const base = { mode: input.mode, replayedSteps, liveSteps, sheets } as const;
-  let admitted: ReturnType<typeof admitReplayEvidence>, prepared: unknown;
+  let admitted: ReturnType<typeof admitReplayEvidence>, prepared: unknown, ledgerDir: string | undefined;
   try {
-    admitScope(input);
+    ledgerDir = admitScope(input);
     admitted = admitReplayEvidence(input.evidence);
     const preparedBytes = await input.prepared.read();
     if (preparedBytes.length !== input.prepared.bytes || sha256(preparedBytes) !== input.prepared.bytesSha256) refuse('prepared_bytes');
@@ -167,18 +183,18 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
   const signal = new AbortController().signal;
 
   /** One dispatch of an allowed locations step, inside the claim, the cap and the result slot. */
-  async function dispatch(live: LocationsProofLive, plan: PreparedEngineCall) {
+  async function dispatch(live: LocationsProofLive, ledger: string, plan: PreparedEngineCall) {
     const step = plan.call.step, wireSha256 = plan.call.wireSha256, reservation = plan.call.maximumMicroUsd;
     if (!(LOCATIONS_PROOF_STEPS as readonly string[]).includes(step) || !(live.steps as readonly string[]).includes(step))
       throw new ProofStop({ at: 'unsettled_call', step, wireSha256 });
     if (!Number.isSafeInteger(reservation) || reservation <= 0) throw new ProofStop({ at: 'reservation_invalid', step });
     if (committed + reservation > live.capMicroUsd) throw new ProofStop({ at: 'cap', step });
     const claimSha256 = locationsProofClaimSha256({ orderId: input.evidence.orderId, authoritySha256: proofDigest, step, wireSha256 });
-    const claimFile = path.join(live.ledgerDir, `${claimSha256}.claim.json`);
+    const claimFile = path.join(ledger, `${claimSha256}.claim.json`);
     const resultFile = path.join(live.outDir, `${step}.result.json`), imageFile = path.join(live.outDir, `${step}.png`);
     if (existsSync(claimFile)) throw new ProofStop({ at: 'claim_used', step, wireSha256 });
     if (existsSync(resultFile) || existsSync(imageFile)) throw new ProofStop({ at: 'output_slot_used', step });
-    try { mkdirSync(live.ledgerDir, { recursive: true }); mkdirSync(live.outDir, { recursive: true }); }
+    try { mkdirSync(ledger, { recursive: true }); mkdirSync(live.outDir, { recursive: true }); }
     catch { throw new ProofStop({ at: 'ledger_unavailable', step }); }
     try {
       writeFileSync(claimFile, JSON.stringify({ version: LOCATIONS_PROOF_CLAIM, orderId: input.evidence.orderId, authoritySha256: proofDigest,
@@ -227,7 +243,7 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
     // A known cost replaces the reservation; one above the reservation counts in full.
     committed += known - reservation; attempt.status = 'settled';
     try {
-      writeFileSync(path.join(live.ledgerDir, `${claimSha256}.settled.json`), JSON.stringify({ claimSha256, step, estimatedMicroUsd: known,
+      writeFileSync(path.join(ledger, `${claimSha256}.settled.json`), JSON.stringify({ claimSha256, step, estimatedMicroUsd: known,
         usable: result.usable !== false, settledAt: new Date().toISOString() }, null, 2) + '\n', { flag: 'wx' });
     } catch (error) {
       attempt.status = 'record_failed'; attempt.code = engineErrorCode(error);
@@ -261,8 +277,8 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
         replayedSteps.push(step);
         return record.result;
       }
-      if (input.mode !== 'proof' || !input.live) throw new ProofStop({ at: 'unsettled_call', step, wireSha256: plan.call.wireSha256 });
-      return dispatch(input.live, plan);
+      if (input.mode !== 'proof' || !input.live || !ledgerDir) throw new ProofStop({ at: 'unsettled_call', step, wireSha256: plan.call.wireSha256 });
+      return dispatch(input.live, ledgerDir, plan);
     },
     async load(name) {
       if (name === 'prepared_source') return structuredClone(prepared);
@@ -287,7 +303,7 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
       findings: value.attempt.assessment?.findings.filter(f => f.impact !== 'detail').map(f => ({ requirement: f.requirement, impact: f.impact, note: f.note })) }) });
   // Plan and proof name the authority their claims carry; fidelity runs the order's own authority and keeps its historical outcome shape.
   const done = () => ({ spentMicroUsd: committed, ...(input.mode !== 'fidelity' ? { authoritySha256: proofDigest } : {}),
-    ...(input.mode === 'proof' ? { attempts } : {}),
+    ...(input.mode === 'proof' ? { ledgerDir, attempts } : {}),
     ...(savedParentMatches !== undefined ? { savedParentMatches } : {}) });
   try {
     await recipe(runtime);

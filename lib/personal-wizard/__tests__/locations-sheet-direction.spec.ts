@@ -139,6 +139,84 @@ describe('source-required views of a landmark owned elsewhere (C10-F1)', () => {
     expect(edit).not.toContain('Draw stone_bridge only');
   });
 
+  // C11-F1 (Codex): a visibility or off-frame cue counts only when it refers to this landmark, and an ambiguous joint reference stays off
+  // the categorical paths. Each case is checked in the first draw and the focused edit.
+  const firstDrawLine = (value: never, rows: typeof placed) => locationLandmarkOwnershipDirection(value, rows).split('\n').pop();
+  const ownLine = (edit: string, id: string) => edit.split('\n').find(line => line.startsWith(`Draw ${id} only`) || line.startsWith(`Show one readable main depiction of ${id}`));
+
+  it('keeps an expressly off-frame bridge out of the yard although the yard\'s own doorway is visible (Codex C11 case 1)', () => {
+    const yard = "The stone bridge is out of view, but the mill yard's doorway is visible.";
+    const value = bridgeDesign(yard, 'An orchard near the stone bridge.', 'The south bank with the stone bridge.');
+    expect(locationLandmarkOwnership(value, placed)).toEqual([{ landmarkId: 'stone_bridge', owner: 'south_bank', partial: [], absent: ['mill_yard', 'orchard'] }]);
+    expect(firstDrawLine(value, placed)).toBe('- stone_bridge: only in south_bank; not in mill_yard, orchard.');
+    const edit = pictureBookLocationCorrection(value, bridgeEntities, findings, placed, LOCATIONS_SHEET_DIRECTION_VERSION);
+    expect(edit).toContain(yard);
+    expect(ownLine(edit, 'stone_bridge')).toBe('Draw stone_bridge only in south_bank, once and complete. Remove every other depiction of it from mill_yard, orchard, including cropped, partial and background copies and look-alikes of the same kind; reframe each of those views so it stays just outside the picture and paint that view\'s own terrain there.');
+    expect(edit).not.toContain('keep only the small opening or endpoint');
+  });
+
+  it('never excludes the endpoints a view requires of both bridges together (Codex C11 case 2)', () => {
+    const yard = 'The endpoints of both bridges must be visible from this yard.';
+    const timber: Extra = { id: 'timber_bridge', kind: 'landmark', invariants: [] };
+    const value = { ...(bridgeDesign(yard, undefined, 'The south bank with the stone bridge.', [timber]) as object), locations: [
+      { id: 'south_bank', design: 'The south bank with the stone bridge.' }, { id: 'north_bank', design: 'A hill with the timber bridge.' },
+      { id: 'mill_yard', design: yard }] } as never;
+    const rows = [...placed, { entityId: 'timber_bridge', relation: 'at', targetId: 'north_bank' }];
+    expect(locationLandmarkOwnership(value, rows)).toEqual([
+      { landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'] },
+      { landmarkId: 'timber_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'] },
+    ]);
+    expect(locationLandmarkOwnershipDirection(value, rows)).toBe('');
+    const edit = pictureBookLocationCorrection(value, entitiesFor([timber]), ['design:mill_yard', 'landmark_unique:stone_bridge', 'landmark_unique:timber_bridge'],
+      rows, LOCATIONS_SHEET_DIRECTION_VERSION);
+    expect(edit).toContain(yard);
+    expect(ownLine(edit, 'stone_bridge')).toBe(HISTORICAL);
+    expect(ownLine(edit, 'timber_bridge')).toBe('Show one readable main depiction of timber_bridge in north_bank. Remove other full depictions from the other tiles. Preserve a source-required opening or endpoint as a small partial view of this same connected feature.');
+    expect(edit).not.toMatch(/Remove every other depiction/);
+  });
+
+  it.each([
+    ['a pronoun that may carry the visibility', 'The stone bridge is out of view, but its opening is visible.'],
+    ['a bare opening without an owner', 'The stone bridge is out of view, but the opening is visible.'],
+    ['an opening owned by a pronoun', 'The stone bridge is out of view, but we pass through the opening of it.'],
+    ['an owned doorway visible in the landmark\'s own clause', "The mill yard's doorway is visible beside the stone bridge."],
+    ['an attached opening said to be out of view', 'The stone bridge opening is out of view.'],
+    ['a required preposition governing a pronoun', 'The stone bridge is nearby, and the path runs under it.'],
+    ['a joint singular reference', 'The endpoint of either bridge is visible.'],
+    ['a plural of the landmark\'s own label', 'Both stone bridges are visible from the yard.'],
+    ['the landmark present in full', 'The stone bridge stands in the yard, near the mill.'],
+    ['the landmark held by the view', 'A busy yard with the stone bridge.'],
+    ['the landmark in the background', 'The stone bridge is in the background.'],
+  ])('leaves %s on the historical instruction, in the first draw and in the edit', (_name, yard) => {
+    const value = bridgeDesign(yard);
+    expect(locationLandmarkOwnership(value, placed)).toEqual([{ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'] }]);
+    expect(locationLandmarkOwnershipDirection(value, placed)).toBe('');
+    const edit = pictureBookLocationCorrection(value, bridgeEntities, findings, placed, LOCATIONS_SHEET_DIRECTION_VERSION);
+    expect(edit).toContain(yard);
+    expect(ownLine(edit, 'stone_bridge')).toBe(HISTORICAL);
+  });
+
+  it.each([
+    ['a required cue that names another object in another clause', 'Apple trees under the open sky, near the stone bridge.'],
+    ['another landmark\'s visible opening in another clause', 'The rope bridge opening is visible, while the stone bridge lies beyond the hedge.'],
+  ])('still frames the landmark out for %s', (_name, orchard) => {
+    const extra = orchard.includes('rope bridge') ? ROPE : [];
+    const row = locationLandmarkOwnership(bridgeDesign(THROUGH, orchard, undefined, extra), placed).find(r => r.landmarkId === 'stone_bridge');
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: 'south_bank', partial: ['mill_yard'], absent: ['orchard'] });
+  });
+
+  it('reads a mention by kind alone as ambiguous: the view may describe its own look-alike', () => {
+    const value = { ...(bridgeDesign(THROUGH, 'Willows near a small bridge.') as object),
+      landmarks: [{ id: 'stone_arch', kind: 'landmark', invariants: [{ attribute: 'kind', value: 'bridge' }] }],
+      locations: [{ id: 'south_bank', design: 'The south bank with the stone arch.' }, { id: 'mill_yard', design: 'Enter the yard through the stone arch.' },
+        { id: 'orchard', design: 'Willows near a small bridge.' }] } as never;
+    const arch = [{ entityId: 'stone_arch', relation: 'at', targetId: 'south_bank' }];
+    expect(locationLandmarkOwnership(value, arch)).toEqual([{ landmarkId: 'stone_arch', owner: undefined, partial: [], absent: [], unresolved: ['orchard'] }]);
+    const plain = { ...(value as object), locations: [{ id: 'south_bank', design: 'The south bank with the stone arch.' },
+      { id: 'mill_yard', design: 'Enter the yard through the stone arch.' }, { id: 'orchard', design: 'Willows in tidy rows.' }] } as never;
+    expect(locationLandmarkOwnership(plain, arch)).toEqual([{ landmarkId: 'stone_arch', owner: 'south_bank', partial: ['mill_yard'], absent: ['orchard'] }]);
+  });
+
   it('without the policy the edit is the historical text for every case', () => {
     for (const yard of [THROUGH, VISIBLE, 'The yard is reached via the stone bridge.']) {
       const value = bridgeDesign(yard);
