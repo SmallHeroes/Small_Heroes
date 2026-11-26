@@ -22,7 +22,7 @@ import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAI
 import { LOCATION_SHEET_PROJECTION_V2 } from '@/lib/personal-wizard/location-sheet-projection';
 import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
-import { STORY_CONTENT_REPAIR_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
+import { storyContentRepairPolicySchema, type StoryContentRepairPolicy } from '@/lib/personal-wizard/story-content-repair-policy';
 import { ENGINE_STORY_REPAIR_SLOTS } from './story-content-repair-policy';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
@@ -46,7 +46,7 @@ export const engineSpendPolicySchema = z.object({
     hostedSheetRepairPolicy: z.literal(ENGINE_HOSTED_SHEET_REPAIR).optional(),
     materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(),
     storyComparisonPolicy: z.literal(STORY_COMPARISON_IMPACT_V1).optional(),
-    storyContentRepairPolicy: z.literal(STORY_CONTENT_REPAIR_POLICY).optional(),
+    storyContentRepairPolicy: storyContentRepairPolicySchema.optional(),
     storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
     savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
     pageRedrawRecoveryPolicy: z.literal(PAGE_REDRAW_RECOVERY).optional(),
@@ -82,7 +82,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
 }
 /** `currentEngine`: the bundle's slots (`true` is v1). The typed correction bundles replace the legacy prep_storyboard_0 pair. */
 export function engineRecipeSteps(options?: { initialStoryboardRecovery?: true; currentEngine?: true | EngineCurrentVersion;
-  hostedLocationsRepairPolicy?: typeof ENGINE_HOSTED_LOCATIONS_REPAIR; storyContentRepairPolicy?: typeof STORY_CONTENT_REPAIR_POLICY;
+  hostedLocationsRepairPolicy?: typeof ENGINE_HOSTED_LOCATIONS_REPAIR; storyContentRepairPolicy?: StoryContentRepairPolicy;
   storyComparisonOutputRetryPolicy?: typeof STORY_COMPARISON_OUTPUT_RETRY_POLICY; hostedSheetRepairPolicy?: typeof ENGINE_HOSTED_SHEET_REPAIR;
   narrationRetryPolicy?: typeof NARRATION_RETRY_POLICY; locationsSheetDirectionPolicy?: z.infer<typeof locationsSheetDirectionPolicySchema> }) {
   const steps: { id: string; maximumMicroUsd: number }[] = [];

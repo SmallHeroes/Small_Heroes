@@ -12,7 +12,9 @@ import { assertEngineStoryRepairLineage, prepareEngineStorySource } from '../sto
 import { ENGINE_REPAIRED_STORY_READINGS, ENGINE_STORY_REPAIR_EDITOR } from '../story-content-repair-policy';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from '../story-comparison-retry-policy';
 import { inspectEngineOrderMeter, readEngineCallResult } from '../order-meter';
-import { STORY_CONTENT_REPAIR_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
+import { STORY_CONTENT_REPAIR_POLICY, STORY_CONTENT_REPAIR_RANGE_POLICY, storyRepairPages,
+  type StoryRepairRange } from '@/lib/personal-wizard/story-content-repair-policy';
+import type { SimpleEditorGuidance } from '@/lib/personal-wizard/simple-story-engine';
 import { HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION } from '@/lib/personal-wizard/simple-story-source';
 import { prepareCurrentPersonalStoryboard } from '@/lib/personal-wizard/storyboard';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
@@ -32,6 +34,8 @@ const legacy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sour
 const optIn: EngineSpendPolicy = { ...legacy, engineProfile: { ...legacy.engineProfile!, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1 } };
 const repairEnabled: EngineSpendPolicy = { ...optIn, qaWorkerDispatch: 'vercel-qa-queue/v1',
   engineProfile: { ...optIn.engineProfile!, storyContentRepairPolicy: STORY_CONTENT_REPAIR_POLICY } };
+const rangeRepairEnabled: EngineSpendPolicy = { ...repairEnabled,
+  engineProfile: { ...repairEnabled.engineProfile!, storyContentRepairPolicy: STORY_CONTENT_REPAIR_RANGE_POLICY } };
 const retryEnabled: EngineSpendPolicy = { ...repairEnabled,
   engineProfile: { ...repairEnabled.engineProfile!, storyComparisonOutputRetryPolicy: STORY_COMPARISON_OUTPUT_RETRY_POLICY } };
 const FACT = 'f_synthetic0001', BATCH = 'https://api.anthropic.com/v1/messages/batches', RESPONSES = 'https://api.openai.com/v1/responses';
@@ -59,7 +63,7 @@ const story = (stage: 'author' | 'editor') => ({ title: 'תמר ודיני מש�
 
 type Unit = { id: string; text: string };
 type NumberedManuscript = { pages: { units: Unit[] }[] };
-type Packet = { original?: NumberedManuscript; revised?: NumberedManuscript; manuscript?: NumberedManuscript };
+type Packet = { original?: NumberedManuscript; revised?: NumberedManuscript; manuscript?: NumberedManuscript; storyRepairScope?: string };
 const ref = (u: Unit) => ({ startId: u.id, endId: u.id, anchor: citationTokens(u.text).slice(0, 2).join(' ') });
 const page5 = (packet: Packet) => ({ o: packet.original!.pages[4].units, r: packet.revised!.pages[4].units });
 const row = (packet: Packet, extra: Record<string, unknown>) => {
@@ -72,7 +76,8 @@ const FINAL_SUMMARY = 'Synthetic final-only reading with no findings.', COMPARIS
 
 type ComparisonOutcome = 'complete' | 'max_output_tokens' | 'content_filter' | 'unknown_cost';
 type RepairScenario = { finalFinding?: 'meaningful' | 'polish'; repair?: 'scoped' | 'unchanged' | 'out_of_scope';
-  stayHeld?: boolean; pauseForEditor?: boolean; comparisons?: ComparisonOutcome[] };
+  stayHeld?: boolean; pauseForEditor?: boolean; comparisons?: ComparisonOutcome[];
+  affectedRange?: StoryRepairRange; editablePages?: number[]; repairPage?: number };
 const FIX = 'דיני הנהנה כשתמר החזירה לה את הציור.';
 function finalFinding(packet: Packet, severity: 'meaningful' | 'polish') {
   return { severity, kind: 'issue', criterion: 'Show the brief response that resolves the central misunderstanding.',
@@ -126,7 +131,8 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
       snapshots.push(inspected);
       const { packetDigest, packet } = inspected;
       const findings = scenario?.finalFinding && (!repairPosts || scenario.stayHeld) && packet.manuscript
-        ? [finalFinding(packet, scenario.finalFinding)] : [];
+        ? [{ ...finalFinding(packet, scenario.finalFinding),
+          ...(packet.storyRepairScope ? { affectedRange: scenario.affectedRange ?? null } : {}) }] : [];
       output = packet.manuscript ? { packetDigest, summary: FINAL_SUMMARY, findings }
         : comparisonAnswer = { packetDigest, summary: COMPARISON_SUMMARY, findings: comparisonRows(packet) };
       if (!packet.manuscript && scenario?.comparisons) {
@@ -148,10 +154,10 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
       const input = JSON.parse(body.input);
       if (input.editablePages) {
         repairPosts++;
-        expect(input.editablePages).toEqual([5]);
+        expect(input.editablePages).toEqual(scenario?.editablePages ?? [5]);
         expect(input.readerObservations.findings).toHaveLength(1);
         const edited = story('editor');
-        if (scenario?.repair === 'scoped' || scenario?.repair === 'out_of_scope') edited.pages[4].text += ` ${FIX}`;
+        if (scenario?.repair === 'scoped' || scenario?.repair === 'out_of_scope') edited.pages[(scenario.repairPage ?? 5) - 1].text += ` ${FIX}`;
         if (scenario?.repair === 'out_of_scope') edited.pages[1].text += ' שינוי מחוץ לתחום.';
         edited.editorChanges = [`${input.readerObservations.findings[0].id} changed: Fixed only the cited reaction.`];
         output = edited;
@@ -188,6 +194,59 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
 }
 const admittedFinal = { step: 'story_final_review', status: 'admitted', summary: FINAL_SUMMARY, citationCorrected: false, findings: [] };
 const quote = (u: Unit) => ({ pageNumber: 5, quote: u.text });
+
+describe('source-bound story repair ranges', () => {
+  it('admits an edit on an uncited spread of a material sequence, then gates that edit with two fresh readings', async () => {
+    const run = await heldOrder(rangeRepairEnabled, packet => packet.revised!.pages[5].units.map(u => u.text).join('').includes(FIX)
+      ? [] : [row(packet, { kind: 'remaining_problem', finishedStoryImpact: 'not_applicable', affectedRange: { firstPage: 3, lastPage: 6 } })], undefined, {
+      editablePages: [3, 4, 5, 6],
+      repair: 'scoped', repairPage: 6, pauseForEditor: true,
+    });
+    expect(run.result).toMatchObject({ kind: 'progress', phase: 'native' });
+    expect(run.repairPosts).toBe(1);
+    expect(run.repairPolls).toBe(1);
+    expect(run.admitted?.source.manuscript.pages[5].text).toContain(FIX);
+    expect(run.admitted?.source.manuscript.pages[4].text).not.toContain(FIX);
+    expect(run.snapshots.map(record => record.packet.storyRepairScope)).toEqual(Array(4).fill(STORY_CONTENT_REPAIR_RANGE_POLICY));
+    expect(new Set(run.snapshots.map(record => record.packetDigest)).size).toBe(4);
+    const checkpoint = await run.checkpoint();
+    expect(await inspectEngineOrderMeter(run.db, checkpoint.authority)).toMatchObject({ logicalCalls: 7, blocked: false });
+  });
+
+  it('parks a result that edits beyond the admitted range before it can get fresh readings', async () => {
+    const run = await heldOrder(rangeRepairEnabled, () => [], undefined, {
+      finalFinding: 'meaningful', affectedRange: { firstPage: 3, lastPage: 6 }, editablePages: [3, 4, 5, 6],
+      repair: 'out_of_scope', repairPage: 6,
+    });
+    expect(run.result).toMatchObject({ kind: 'held', code: ENGINE_STORY_CONTENT_REPAIR_REFUSED,
+      diagnosis: { chain: expect.arrayContaining([expect.objectContaining({ code: 'simple_story_source_repair_scope_changed' })]) } });
+    expect(run.repairPosts).toBe(1);
+    expect(run.snapshots).toHaveLength(2);
+  });
+
+  it('keeps a wide range on a polish note from triggering an edit', async () => {
+    const run = await heldOrder(rangeRepairEnabled, () => [], undefined, {
+      finalFinding: 'polish', affectedRange: { firstPage: 1, lastPage: 8 },
+    });
+    expect(run.result).toMatchObject({ kind: 'progress', phase: 'native' });
+    expect(run.repairPosts).toBe(0);
+  });
+
+  it('accepts only in-manuscript ranges bound to their own citations, without filling gaps between independent findings', () => {
+    const finding = (pageNumber: number, affectedRange: StoryRepairRange): SimpleEditorGuidance['findings'][number] => ({
+      id: `finding-${pageNumber}`, severity: 'meaningful', criterion: 'Synthetic story criterion.', original: [],
+      revised: [{ pageNumber, quote: 'Synthetic exact quote.' }], explanation: 'Synthetic explanation.', affectedRange,
+    });
+    const guidance: SimpleEditorGuidance = { version: 'source-bound-simple-editor-guidance/v1', requestId: 'request',
+      targetDigest: 'target', readingDigests: [], findings: [finding(2, { firstPage: 1, lastPage: 3 }),
+        finding(7, { firstPage: 6, lastPage: 8 })] };
+    expect(storyRepairPages(guidance, 8, STORY_CONTENT_REPAIR_RANGE_POLICY)).toEqual([1, 2, 3, 6, 7, 8]);
+    expect(storyRepairPages(guidance, 8, STORY_CONTENT_REPAIR_POLICY)).toEqual([2, 7]);
+    for (const affectedRange of [{ firstPage: 1, lastPage: 9 }, { firstPage: 4, lastPage: 2 }, { firstPage: 3, lastPage: 8 }]) {
+      expect(storyRepairPages({ ...guidance, findings: [finding(2, affectedRange)] }, 8, STORY_CONTENT_REPAIR_RANGE_POLICY)).toEqual([2]);
+    }
+  });
+});
 
 describe('one metered retry of a truncated hosted comparison', () => {
   it('replays the original failure and the retry independently across background polls', async () => {

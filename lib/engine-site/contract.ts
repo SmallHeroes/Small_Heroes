@@ -17,7 +17,7 @@ import {localAttemptExtensionPolicySchema} from './local-attempt-extension-polic
 import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { SOURCE_CONCURRENCY_VERSION } from '@/lib/personal-wizard/storyboard-source-concurrency';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
-import { STORY_CONTENT_REPAIR_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
+import { storyContentRepairPolicySchema } from '@/lib/personal-wizard/story-content-repair-policy';
 import { ENGINE_STORY_REPAIR_SLOTS } from './story-content-repair-policy';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
@@ -99,7 +99,7 @@ export const engineOrderAuthoritySchema = z.object({
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: the historical comparison wire and rule. */
   storyComparisonPolicy: z.literal(STORY_COMPARISON_IMPACT_V1).optional(),
   /** Prospective QA orders reserve one editor and fresh evidence under the same order meter. */
-  storyContentRepairPolicy: z.literal(STORY_CONTENT_REPAIR_POLICY).optional(),
+  storyContentRepairPolicy: storyContentRepairPolicySchema.optional(),
   storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
   savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: such holds park. */

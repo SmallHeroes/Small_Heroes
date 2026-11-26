@@ -7,6 +7,7 @@ import { createCurrentSimpleStorySource, simpleStoryReadingPackets } from '../si
 import { causalSourceReviewPacket, compileCausalSourceReading, compileCausalSourceReadingWithCorrection, CausalExperimentError,
   type CitationCorrectionCall } from '../story-causal-experiment';
 import { citationTokens, prepareSourceCitationCorrection } from '../story-source-citations';
+import { STORY_CONTENT_REPAIR_RANGE_POLICY, STORY_REPAIR_RANGE_REVIEW_INSTRUCTIONS } from '../story-content-repair-policy';
 import { runSimpleWizardBook } from '../simple-book-flow';
 import { createSolWritingTransport, prepareSolWritingWire, SOL_WRITING } from '../../../scripts/personal-sol-writing-transport';
 
@@ -73,6 +74,23 @@ async function expectCode(task: Promise<unknown>, code: string) {
 }
 
 describe('critic citation recovery: one bounded correction through the shared helper (provider-free)', () => {
+  it('requires the opted-in range field and keeps it unchanged through a citation correction', async () => {
+    const { packets: p } = await packets();
+    const ranged = { ...p.comparison, storyRepairScope: STORY_CONTENT_REPAIR_RANGE_POLICY,
+      instructions: p.comparison.instructions + STORY_REPAIR_RANGE_REVIEW_INSTRUCTIONS };
+    const n = causalSourceReviewPacket(ranged), { raw, fixes } = failingComparison(n.packet, n.packetDigest);
+    await expectCode(compileCausalSourceReadingWithCorrection(ranged, raw, async () => {
+      throw Error('structural_refusal_must_not_spend_citation_correction');
+    }), 'critic_binding');
+    const ranges = [{ firstPage: 1, lastPage: 4 }, null, null];
+    const withRanges = { ...raw, findings: raw.findings.map((finding, i) => ({ ...finding, affectedRange: ranges[i] })) };
+    const repaired = await compileCausalSourceReadingWithCorrection(ranged, withRanges, async call => answerFor(call, fixes));
+    const out = repaired.reading.sourceEvidence.output;
+    expect(out.findings.map(f => 'affectedRange' in f && f.affectedRange)).toEqual(ranges);
+    const legacy = causalSourceReviewPacket(p.comparison);
+    expect(() => compileCausalSourceReading(p.comparison, { ...out, packetDigest: legacy.packetDigest })).toThrow('causal_experiment_critic_binding');
+  });
+
   it('repairs the three R14 failure types with ONE call; only the refused references change; the strict compiler admits it', async () => {
     const { packets: p } = await packets(), n = causalSourceReviewPacket(p.comparison), { raw, fixes } = failingComparison(n.packet, n.packetDigest);
     const before = structuredClone(raw), calls: CitationCorrectionCall[] = [];

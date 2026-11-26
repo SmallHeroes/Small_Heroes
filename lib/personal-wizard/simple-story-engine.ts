@@ -259,7 +259,8 @@ export type SimpleStoryCall = { stage: 'author' | 'editor'; instructions: string
 export type SimpleEditorGuidance = {
   version: 'source-bound-simple-editor-guidance/v1'; requestId: string; targetDigest: string; readingDigests: string[];
   findings: { id: string; severity: string; criterion: string; original: { pageNumber: number; quote: string }[];
-    revised: { pageNumber: number; quote: string }[]; explanation: string }[];
+    revised: { pageNumber: number; quote: string }[]; explanation: string;
+    affectedRange?: import('./story-content-repair-policy').StoryRepairRange | null }[];
 };
 
 /** Derived book/brief fields must still agree with the original accepted age before either writer call. */

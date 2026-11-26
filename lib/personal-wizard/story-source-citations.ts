@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalJson } from './request-acceptance';
 import { FINISHED_STORY_IMPACTS, STORY_COMPARISON_IMPACT_V1, type StoryComparisonImpactPolicy } from './story-comparison-impact';
+import { STORY_CONTENT_REPAIR_RANGE_POLICY, storyRepairRangeSchema } from './story-content-repair-policy';
 
 /** Source units are exact spans, not linguistic assertions or evidence of entailment. */
 export const SOURCE_CITATION_VERSION = 'story-source-citations/v1';
@@ -9,7 +10,7 @@ export const SOURCE_UNIT_CHARS = 160;
 export const SOURCE_RANGE_UNITS = 4;
 type Text = { title: string; pages: { pageNumber: number; text: string }[] };
 type Packet = { version: string; instructions: string; manuscript?: Text; original?: Text; revised?: Text;
-  finishedStoryImpact?: StoryComparisonImpactPolicy };
+  finishedStoryImpact?: StoryComparisonImpactPolicy; storyRepairScope?: typeof STORY_CONTENT_REPAIR_RANGE_POLICY };
 type Unit = { id: string; text: string; start: number; end: number; pageNumber: number; side: 'original' | 'revised' };
 const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
 const note = z.string().trim().min(10).max(600);
@@ -21,14 +22,26 @@ const sourceFinding = z.object({ severity: z.enum(['blocking', 'meaningful', 'po
 export const sourceCriticSchema = z.object({ packetDigest: z.string().regex(/^[a-f0-9]{64}$/), summary: note,
   findings: z.array(sourceFinding).max(20) }).strict();
 /** story-comparison-impact/v1 comparison answers only: every finding carries its finished-story impact. */
-export const impactSourceCriticSchema = z.object({ packetDigest: z.string().regex(/^[a-f0-9]{64}$/), summary: note,
-  findings: z.array(sourceFinding.extend({ finishedStoryImpact: z.enum(FINISHED_STORY_IMPACTS) }).strict()).max(20) }).strict();
-/** The packet decides its answer schema; a marker on a non-comparison packet or an unknown marker refuses. */
-function reviewSchema(packet: { finishedStoryImpact?: unknown; manuscript?: unknown; original?: unknown; revised?: unknown }) {
-  if (packet.finishedStoryImpact === undefined) return sourceCriticSchema;
-  if (packet.finishedStoryImpact !== STORY_COMPARISON_IMPACT_V1 || 'manuscript' in packet || !packet.original || !packet.revised)
+const impactFinding = sourceFinding.extend({ finishedStoryImpact: z.enum(FINISHED_STORY_IMPACTS) }).strict();
+export const impactSourceCriticSchema = sourceCriticSchema.extend({ findings: z.array(impactFinding).max(20) });
+const rangeSourceCriticSchema = sourceCriticSchema.extend({
+  findings: z.array(sourceFinding.extend({ affectedRange: storyRepairRangeSchema.nullable() })).max(20),
+});
+const rangeImpactSourceCriticSchema = impactSourceCriticSchema.extend({
+  findings: z.array(impactFinding.extend({ affectedRange: storyRepairRangeSchema.nullable() })).max(20),
+});
+/** The immutable packet selects the exact schema, including whether it can carry a proposed repair range. */
+function reviewSchema(packet: { version: string; finishedStoryImpact?: unknown; storyRepairScope?: unknown;
+  manuscript?: unknown; original?: unknown; revised?: unknown }) {
+  const comparison = !('manuscript' in packet) && !!packet.original && !!packet.revised;
+  if (packet.finishedStoryImpact !== undefined && (packet.finishedStoryImpact !== STORY_COMPARISON_IMPACT_V1 || !comparison))
     return fail('critic_binding');
-  return impactSourceCriticSchema;
+  if (packet.storyRepairScope !== undefined) {
+    if (packet.storyRepairScope !== STORY_CONTENT_REPAIR_RANGE_POLICY ||
+        !(comparison || ('manuscript' in packet && packet.version.includes('/final-')))) return fail('critic_binding');
+    return packet.finishedStoryImpact ? rangeImpactSourceCriticSchema : rangeSourceCriticSchema;
+  }
+  return packet.finishedStoryImpact ? impactSourceCriticSchema : sourceCriticSchema;
 }
 export class SourceCitationError extends Error {
   constructor(readonly code: 'critic_binding' | 'critic_evidence') { super(code); }
@@ -85,10 +98,10 @@ export function prepareSourceCitationReview(packet: Packet, languageInstructions
     ...(packet.manuscript ? { manuscript: numbered((original ?? revised)!, original ? 'original' : 'revised') } :
       { original: numbered(original!, 'original'), revised: numbered(revised!, 'revised') }) };
   return { packet: body, packetDigest: digest(body), instructions, catalogue,
-    schema: schema as typeof sourceCriticSchema | typeof impactSourceCriticSchema };
+    schema };
 }
 export type PreparedSourceCitationReview = ReturnType<typeof prepareSourceCitationReview>;
-export type SourceCriticOutput = z.infer<typeof sourceCriticSchema> | z.infer<typeof impactSourceCriticSchema>;
+export type SourceCriticOutput = z.infer<PreparedSourceCitationReview['schema']>;
 
 function assertPreparedReview(review: PreparedSourceCitationReview) {
   if (digest(review.packet) !== review.packetDigest || digest(review.instructions) !== review.packet.instructionsDigest) fail('critic_binding');

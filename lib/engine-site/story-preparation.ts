@@ -11,7 +11,7 @@ import { SIMPLE_WRITING_ROLES } from '@/lib/personal-wizard/simple-writing-roles
 import { createRepairedSimpleStorySource, HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION, prepareSimpleStoryRepair,
   simpleStoryReadingPackets, simpleStoryFindingIsMaterial, SimpleStorySourceError,
   type CurrentSimpleStoryResult } from '@/lib/personal-wizard/simple-story-source';
-import { STORY_CONTENT_REPAIR_POLICY, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD } from '@/lib/personal-wizard/story-content-repair-policy';
+import { STORY_CONTENT_REPAIR_RESERVE_MICRO_USD } from '@/lib/personal-wizard/story-content-repair-policy';
 import { causalSourceReviewPacket,compileCausalSourceReadingWithCorrection,CausalExperimentError } from '@/lib/personal-wizard/story-causal-experiment';
 import { runSimpleStoryboardDiagnostic } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { personalBookProviderPayload,decodePersonalBookProviderOutput,BookProviderError } from '@/lib/personal-wizard/book-openai';
@@ -152,7 +152,7 @@ async function readStoryCandidate(runtime: EngineRuntime, snapshot: StorySnapsho
   source: CurrentSimpleStoryResult, steps: typeof ENGINE_STORY_READINGS | typeof ENGINE_REPAIRED_STORY_READINGS) {
  const authority = runtime.checkpoint.authority, outcomes: EngineStoryReadingOutcome[] = [];
  // Each reading uses the order's pinned comparison policy and the candidate it will gate.
- const packets = simpleStoryReadingPackets(snapshot.request, source, snapshot.options, authority.storyComparisonPolicy);
+ const packets = simpleStoryReadingPackets(snapshot.request, source, snapshot.options, authority.storyComparisonPolicy, authority.storyContentRepairPolicy);
  for (const stage of ['final_review','comparison'] as const) {
   const step = steps[stage], packet = packets[stage === 'final_review' ? 'final' : 'comparison'];
   const numbered = causalSourceReviewPacket(packet);
@@ -177,14 +177,15 @@ async function readStoryCandidate(runtime: EngineRuntime, snapshot: StorySnapsho
 export async function readEngineStoryRepair(runtime: EngineRuntime, snapshot: StorySnapshot, ports: EngineProviderPorts,
   original: Awaited<ReturnType<typeof readEngineStorySource>>, db?: PrismaClient) {
   const authority = runtime.checkpoint.authority;
-  if (authority.storyContentRepairPolicy !== STORY_CONTENT_REPAIR_POLICY) return null;
+  const policy = authority.storyContentRepairPolicy;
+  if (!policy) return null;
   const readings = original.outcomes.flatMap(outcome => outcome.status === 'admitted' ? [outcome.reading] : []);
   if (readings.length !== 2 || !readings.some(reading => reading.findings.some(simpleStoryFindingIsMaterial))) return null;
 
   const { request, options } = snapshot;
   let plan;
   try {
-    const { call } = prepareSimpleStoryRepair(request, original.source, readings, options, STORY_CONTENT_REPAIR_POLICY);
+    const { call } = prepareSimpleStoryRepair(request, original.source, readings, options, policy);
     plan = prepareEngineResponse(authority, ENGINE_STORY_REPAIR_EDITOR, prepareSolWritingWire(call).payload, value => call.schema.parse(value), ports);
   } catch (error) {
     if (!runtime.signal.aborted && (error instanceof SimpleStorySourceError ||
@@ -219,7 +220,7 @@ export async function readEngineStoryRepair(runtime: EngineRuntime, snapshot: St
   let repaired;
   try {
     repaired = createRepairedSimpleStorySource(request, original.source, readings, engineSolStoryEditorRecord(result),
-      options, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD / 1e6, STORY_CONTENT_REPAIR_POLICY);
+      options, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD / 1e6, policy);
   } catch (error) {
     if (!runtime.signal.aborted && error instanceof SimpleStorySourceError)
       throw Object.assign(new EngineSiteError(ENGINE_STORY_CONTENT_REPAIR_REFUSED), { cause: error });
@@ -230,9 +231,10 @@ export async function readEngineStoryRepair(runtime: EngineRuntime, snapshot: St
 
 /** A saved repaired source reaches illustration only on the same authority with its settled fresh readings. */
 export function assertEngineStoryRepairLineage(runtime: EngineRuntime, source: unknown) {
-  if ((source as { simpleSource?: { version?: string } } | null)?.simpleSource?.version !== HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION) return;
+  const simpleSource = (source as { simpleSource?: { version?: string; repair?: { policy?: unknown } } } | null)?.simpleSource;
+  if (simpleSource?.version !== HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION) return;
   const { authority, calls } = runtime.checkpoint;
-  if (authority.storyContentRepairPolicy !== STORY_CONTENT_REPAIR_POLICY ||
+  if (!authority.storyContentRepairPolicy || authority.storyContentRepairPolicy !== simpleSource.repair?.policy ||
     [ENGINE_STORY_REPAIR_EDITOR, ...Object.values(ENGINE_REPAIRED_STORY_READINGS)].some(step => !calls[step]?.settled || !calls[step]?.resultAssetId))
     engineSiteFail('engine_story_content_repair_lineage');
 }
