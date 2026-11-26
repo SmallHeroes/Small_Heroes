@@ -362,13 +362,15 @@ export function pictureBookLocationPrompt(
   entityDesign: SheetDesigns['entities'],
   repairRequirements?: readonly string[],
   locationRender?: 'draw' | 'edit' | 'redraw',
+  openingProjection = false,
 ) {
   const { locations, landmarks, props, referenceState } = design;
   const materialFunction = materialFunctionFromContext(design);
   const initialAttributes = referenceState.mutableAttributes.map(({ entityId, attribute, initialValue }) => ({
     entityId, attribute, initialValue,
   }));
-  const excludedEntities = locationExclusionDescriptions(design, entityDesign).map(({ deferredDescriptions: _later, ...initial }) => initial);
+  const exclusions = openingProjection ? '' : '\nEXCLUSIONS FOR RECOGNITION ONLY: ' +
+    canonicalJson(locationExclusionDescriptions(design, entityDesign).map(({ deferredDescriptions: _later, ...initial }) => initial));
   const style = locationRender ? 'Use the watercolor technique described above for the terrain and fixed landmarks.'
     : 'Use the approved character references for illustration style.';
   const repair = locationRender === 'redraw' ? 'Draw a new sheet from the initial location data. Establish the fixed terrain and landmarks with empty space for anything that enters or changes later.'
@@ -378,8 +380,7 @@ Draw exactly ${locations.length} distinct establishing views in the initial stor
 Make the physical relationships legible. Give nearby or touching features separate outlines, textures or negative space so the viewer can tell where one ends and the next begins. Show what is above, below, inside, attached, open or blocked with visible spatial cues. For a blocked route, show the obstacle between its two sides, what stops against it, and the distinct route beyond it in its specified state. If a path is recessed, show its edges and floor in the terrain. Give adjacent raised or projecting structures their own silhouette and contact points. Use a view that reveals the important relationship, with a simple background and room around it.
 ${repairRequirements?.length ? `${repair} Correct these requirements using the initial design data below: ${repairRequirements.join(', ')}. Make the corrected relationship easy to read without explanatory text.${locationRender ? '' : ' The other references establish style only.'}\n` : ''}
 INITIAL DRAWING DATA: ${canonicalJson({ locations, landmarks, props, initialAttributes, stableAttachments: referenceState.stableAttachments,
-    ...(materialFunction ? { materialFunction } : {}) })}${materialRenderPolicy(materialFunction)}
-EXCLUSIONS FOR RECOGNITION ONLY: ${canonicalJson(excludedEntities)}`;
+    ...(materialFunction ? { materialFunction } : {}) })}${materialRenderPolicy(materialFunction)}${exclusions}`;
 }
 
 /** The main view of the historical (no-policy) instruction: the single view reached by/via the landmark, else its placed location. */
@@ -401,13 +402,15 @@ export function pictureBookLocationCorrection(
   placements: readonly { entityId: string; relation: string; targetId: string }[],
   ownership?: typeof LOCATIONS_SHEET_DIRECTION_VERSION,
   redraw = false,
+  openingProjection = false,
 ) {
   const ids = [...new Set(requirements)];
   const owned = ownership === LOCATIONS_SHEET_DIRECTION_VERSION ? locationLandmarkOwnership(design, placements) : null;
   const neutral = new Set(ownership === LOCATIONS_SHEET_DIRECTION_VERSION ? locationNeutralSurfaceIds(design) : []);
-  const exclusions = locationExclusionDescriptions(design, entityDesign);
+  const exclusions = openingProjection ? [] : locationExclusionDescriptions(design, entityDesign);
   const lines = ids.map(id => {
     if (id === 'sheet_scope') {
+      if (openingProjection) return 'Limit every view to the fixed geography and opening-state facts in the drawing data. Keep the environment unoccupied.';
       if (redraw) return `Draw only fixed geography in its initial state. Leave space where the child, companion, and entity-owned designs belong later. Exclude ${exclusions.map(e => e.entityId).join(', ') || 'all entity-owned content'} and all later states, events and effects.`;
       return `Clear entity-owned content from both views. Remove these excluded designs wherever they appear: ${exclusions.map(e => e.entityId).join(', ')}. Keep their existing surrounding terrain and empty space. Clear any revealed event, track or effect that is absent from the initial design.`;
     }

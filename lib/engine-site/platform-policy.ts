@@ -13,7 +13,8 @@ import {LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD} from './local-trial-recovery-pol
 import { engineQaRequired, engineQaScope } from './qa-order-policy';
 import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, ENGINE_HOSTED_RESPONSES_WAIT_POLICY, CUSTOMER_STORYBOARD_REPAIR_STEPS, usesBoundPageRetry, usesCorrectedLocationSpatialDirection, usesTypedCustomerCorrections, type EngineCurrentVersion } from './current-engine-policy';
 import { engineImageModelPolicySchema } from './image-model-policy';
-import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_REPAIR_STEPS, locationsSheetDirectionPolicySchema } from './hosted-locations-policy';
+import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_REPAIR_STEPS, LOCATIONS_SHEET_DIRECTION_V3, LOCATION_STATE_PLAN_STEP,
+  locationsSheetDirectionPolicySchema } from './hosted-locations-policy';
 import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_REPAIR_STEPS } from './hosted-entities-policy';
 import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT } from './narration-retry-policy';
 import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
@@ -83,7 +84,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
 export function engineRecipeSteps(options?: { initialStoryboardRecovery?: true; currentEngine?: true | EngineCurrentVersion;
   hostedLocationsRepairPolicy?: typeof ENGINE_HOSTED_LOCATIONS_REPAIR; storyContentRepairPolicy?: typeof STORY_CONTENT_REPAIR_POLICY;
   storyComparisonOutputRetryPolicy?: typeof STORY_COMPARISON_OUTPUT_RETRY_POLICY; hostedSheetRepairPolicy?: typeof ENGINE_HOSTED_SHEET_REPAIR;
-  narrationRetryPolicy?: typeof NARRATION_RETRY_POLICY }) {
+  narrationRetryPolicy?: typeof NARRATION_RETRY_POLICY; locationsSheetDirectionPolicy?: z.infer<typeof locationsSheetDirectionPolicySchema> }) {
   const steps: { id: string; maximumMicroUsd: number }[] = [];
   const add = (id: string, maximumMicroUsd: number) => steps.push({ id, maximumMicroUsd });
   const boundRepair = usesTypedCustomerCorrections({ purpose: 'customer',
@@ -132,6 +133,7 @@ export function engineRecipeSteps(options?: { initialStoryboardRecovery?: true; 
     add(`narration_${page}`, 1_000_000);
   }
   if (options?.narrationRetryPolicy) add(NARRATION_RETRY_SLOT.id, NARRATION_RETRY_SLOT.maximumMicroUsd);
+  if (options?.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V3) add(LOCATION_STATE_PLAN_STEP.id, LOCATION_STATE_PLAN_STEP.maximumMicroUsd);
   return steps;
 }
 export const engineOrderSteps = (policy: EngineSpendPolicy) => engineRecipeSteps(policy.engineProfile ? {
@@ -140,6 +142,7 @@ export const engineOrderSteps = (policy: EngineSpendPolicy) => engineRecipeSteps
   narrationRetryPolicy: policy.engineProfile.narrationRetryPolicy,
   storyContentRepairPolicy: policy.engineProfile.storyContentRepairPolicy,
   storyComparisonOutputRetryPolicy: policy.engineProfile.storyComparisonOutputRetryPolicy,
+  locationsSheetDirectionPolicy: policy.engineProfile.locationsSheetDirectionPolicy,
 } : undefined);
 export const enginePolicyDigest = (policy: EngineSpendPolicy) => canonicalHash({ recipe: ENGINE_RECIPE_VERSION, policy, steps: engineOrderSteps(policy) });
 export function configuredEngineSpendPolicy(env: Readonly<Record<string, string | undefined>> = process.env) {
@@ -180,6 +183,9 @@ export function configuredEngineSpendPolicy(env: Readonly<Record<string, string 
     engineSiteFail('engine_hosted_locations_repair_scope');
   if (policy.engineProfile?.locationsSheetDirectionPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.hostedLocationsRepairPolicy))
     engineSiteFail('engine_locations_sheet_direction_scope');
+  if (policy.engineProfile?.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V3 && (qa?.payment !== 'fake' ||
+      engineOrderSteps(policy).length > policy.maximumCalls || policy.maximumMicroUsd < LOCATION_STATE_PLAN_STEP.maximumMicroUsd))
+    engineSiteFail('engine_locations_opening_state_scope');
   if (policy.engineProfile?.hostedSheetRepairPolicy && (!policy.qaWorkerDispatch || engineOrderSteps(policy).length > policy.maximumCalls ||
       HOSTED_ENTITIES_REPAIR_STEPS.reduce((total, step) => total + step.maximumMicroUsd, 0) > policy.maximumMicroUsd))
     engineSiteFail('engine_hosted_sheet_repair_scope');

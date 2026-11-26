@@ -6,7 +6,7 @@ import sharp from 'sharp';
 import { z } from 'zod';
 import { holdHostedLocations, repairHostedLocations } from './hosted-locations-repair';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW, LOCATIONS_SHEET_DIRECTION,
-  LOCATIONS_SHEET_DIRECTION_V2 } from './hosted-locations-policy';
+  LOCATIONS_SHEET_DIRECTION_V2, LOCATIONS_SHEET_DIRECTION_V3, LOCATION_STATE_PLAN_STEP } from './hosted-locations-policy';
 import { HOSTED_ENTITIES_EDIT, HOSTED_ENTITIES_REVIEW } from './hosted-entities-policy';
 import { HOSTED_ENTITIES_SPEC, holdHostedEntities, hostedEntitiesCorrection } from './hosted-entities-repair';
 import { repairHostedSheet } from './hosted-sheet-repair';
@@ -50,6 +50,8 @@ import { engineImageDataUrl } from './image-data-url';
 import { ENGINE_CURRENT_CUSTOMER_V3, enginePictureBookReview, isCurrentCustomerEngine, usesBoundPageRetry, usesCorrectedLocationSpatialDirection, usesLocationSpatialDirection, usesTypedCustomerCorrections } from './current-engine-policy';
 import { PICTURE_BOOK_DRAWING_DIRECTION, PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, PICTURE_BOOK_SPATIAL_STAGING, PICTURE_BOOK_READABLE_INSTANT, locationsSheetDirection, pictureBookLocationCorrection, pictureBookLocationPrompt } from '@/lib/personal-wizard/picture-book-direction';
 import { blockedRouteDrawing, initialBlockedRoutesOnPage, locationSpatialDirection } from '@/lib/personal-wizard/location-spatial-direction';
+import { admitLocationsOpeningState, locationsOpeningAnswerSchema, locationsOpeningInput, LOCATIONS_OPENING_INSTRUCTION,
+  projectLocationDesign, type LocationsOpeningState } from '@/lib/personal-wizard/locations-opening-state';
 import {scaleCoverage} from '@/lib/personal-wizard/companion-scale';
 import { LOCATION_GUIDE_LEGEND, locationSpatialGuide } from '@/lib/personal-wizard/location-spatial-guide';
 import { prepareEngineStorySource,prepareEngineStoryboard,engineStoryboardSupported,assertEngineInitialPreparation,assertEngineSupportedPreparationCache,assertEngineStoryRepairLineage,type AdmittedEngineInitialPreparation } from './story-preparation';
@@ -359,15 +361,13 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     const texts = prepared.source.manuscript.pages.map((p: { text: string }) => p.text);
     if (runtime.checkpoint.phase === 'native') {
       const designs = auditionSheetDesigns(book, texts), sheets = {} as Record<'entities' | 'locations', SavedSheet>;
-      const spatial = spatialPolicy ? locationSpatialDirection(book, designs.locations, correctedSpatial) : null;
-      const views = spatial?.placements.map(row => `${row.entityId} ${row.relation.replace(/_/g, ' ')} ${row.targetId}`) ?? [];
-      const spatialCues = (views.length ? '\nSOURCE-BOUND PLACEMENT\n' + views.join('\n') : '') +
-        (spatial?.routes.length ? '\nPRIORITY SPATIAL CUES\n' + spatial.routes.map(route => blockedRouteDrawing(route)).join('\n') : '');
+      let openingState: LocationsOpeningState | undefined;
+      let spatial: ReturnType<typeof locationSpatialDirection> | null = null;
       for (const role of ['entities', 'locations'] as const) {
-        const context = auditionSheetContext(role, designs[role]);
         const cap=locationCap, prior=cap?.[role]??currentRepair?.[role];
         const checkRepair=()=>{if(cap)checkLocationCap();else if(args.currentLocationsRepair)checkLocalEntitiesPreparation(args.currentLocationsRepair);};
         if(cap||currentRepair){
+          const context = auditionSheetContext(role, designs[role]);
           checkRepair();
           if(!prior||!sameSheetContext(prior,context)||canonicalHash(prior.requirementIds)!==canonicalHash(context.requirementIds))engineSiteFail('local_locations_context_changed');
           const old=prior.attempt.candidate;
@@ -381,12 +381,28 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         }
         const repair=(cap||currentRepair)&&role==='locations'?prior:undefined;
         const hostedRepair = role === 'locations' && authority.hostedLocationsRepairPolicy === ENGINE_HOSTED_LOCATIONS_REPAIR;
-        if (hostedRepair && (repair || !spatial || !sheets.entities))
+        if (hostedRepair && (repair || !spatialPolicy || !sheets.entities))
           engineSiteFail('engine_hosted_locations_repair_scope');
-        // Both directions keep source-derived landmark ownership and neutral surfaces.
+        if (hostedRepair && authority.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V3) {
+          const input = locationsOpeningInput(book, designs.locations, texts);
+          const body = { model: 'gpt-6.1-sol', store: false, service_tier: 'default', reasoning: { effort: 'medium' },
+            instructions: LOCATIONS_OPENING_INSTRUCTION, input: canonicalJson({ ...input, inputSha256: canonicalHash(input) }),
+            max_output_tokens: 12_000, text: { format: zodTextFormat(locationsOpeningAnswerSchema, 'locations_opening_state') } };
+          const result = await runtime.call(prepareEngineResponse(authority, LOCATION_STATE_PLAN_STEP.id, body, value => {
+            admitLocationsOpeningState(input, value);
+            return value;
+          }, ports));
+          openingState = admitLocationsOpeningState(input, result.output);
+        }
+        const locationDrawingDesign = openingState ? projectLocationDesign(designs.locations, openingState) : designs.locations;
+        const context = auditionSheetContext(role, designs[role], openingState && { state: openingState, drawing: locationDrawingDesign });
+        if (role === 'locations' && spatialPolicy) spatial = locationSpatialDirection(book, locationDrawingDesign, correctedSpatial);
+        const views = spatial?.placements.map(row => `${row.entityId} ${row.relation.replace(/_/g, ' ')} ${row.targetId}`) ?? [];
+        const spatialCues = (views.length ? '\nSOURCE-BOUND PLACEMENT\n' + views.join('\n') : '') +
+          (spatial?.routes.length ? '\nPRIORITY SPATIAL CUES\n' + spatial.routes.map(route => blockedRouteDrawing(route)).join('\n') : '');
         const sheetDirection = hostedRepair && authority.locationsSheetDirectionPolicy !== undefined;
-        const locationOnly = hostedRepair && authority.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V2;
-        const ownership = sheetDirection ? locationsSheetDirection(designs.locations, spatial!.placements) : '';
+        const locationOnly = hostedRepair && (authority.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V2 || !!openingState);
+        const ownership = sheetDirection ? locationsSheetDirection(locationDrawingDesign, spatial!.placements) : '';
         const hostedEntities = role === 'entities' && HOSTED_ENTITIES_SPEC.enabled(authority);
         if (hostedEntities && (repair || locationCap || args.currentLocationsRepair))
           engineSiteFail('engine_hosted_entities_repair_scope');
@@ -396,10 +412,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
           args.locationsV2RepairPreparation ? 2 : 1):0;
         const step=repair?`sheet_locations_${nextAttempt}`:`sheet_${role}_0`;
         const repairRequirements=repair?.attempt.assessment?.findings.filter(f => f.bound && f.impact !== 'detail').map(f => f.requirement);
-        // Both role designs derive from this same admitted book; v2 uses the sibling only as exclusion recognition data.
         const prompt = (pictureBook || locationOnly) && role === 'locations'
-          ? pictureBookLocationPrompt(designs.locations, designs.entities, spatialRedraw ? undefined : repairRequirements,
-            locationOnly ? 'draw' : undefined)
+          ? pictureBookLocationPrompt(locationDrawingDesign, designs.entities, spatialRedraw ? undefined : repairRequirements,
+            locationOnly ? 'draw' : undefined, !!openingState)
           : repair
           ? sheetRepairPrompt(role, designs[role], args.locationsV2RepairPreparation ? locationV2RepairFindings(repair.attempt) : locationRepairFindings(repair.attempt), authority.locationSheetPolicy, designs.entities)
           : role === 'entities' && (pictureBook || authority.currentEngine === ENGINE_CURRENT_CUSTOMER_V3)
@@ -463,10 +478,10 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
             child, companion, acceptedEntities: sheets.entities.chosen.candidate,
             edit: requirements => {
               const redraw = locationOnly && requirements.includes('sheet_scope');
-              const prompt = pictureBookLocationPrompt(designs.locations, designs.entities, requirements,
-                locationOnly ? (redraw ? 'redraw' : 'edit') : undefined) + spatialCues + ownership + '\n' +
-                pictureBookLocationCorrection(designs.locations, designs.entities, requirements, spatial!.placements,
-                  sheetDirection ? LOCATIONS_SHEET_DIRECTION : undefined, redraw);
+              const prompt = pictureBookLocationPrompt(locationDrawingDesign, designs.entities, requirements,
+                locationOnly ? (redraw ? 'redraw' : 'edit') : undefined, !!openingState) + spatialCues + ownership + '\n' +
+                pictureBookLocationCorrection(locationDrawingDesign, designs.entities, requirements, spatial!.placements,
+                  sheetDirection ? LOCATIONS_SHEET_DIRECTION : undefined, redraw, !!openingState);
               if (!locationOnly) return render(HOSTED_LOCATIONS_EDIT, prompt, [candidate, child, companion], 'book_design',
                 ['rejected_edit_target', 'child_design_authority', 'companion_design_authority']);
               const repairReferences = redraw ? [] : [candidate];
@@ -502,7 +517,8 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         put(prior.chosen.candidate, Buffer.from(image.b64, 'base64'));
       }
       const audition = await runNativeBookFrames({ book, rawReview: prepared.review, texts,
-        current: { request: snapshot.request, writerResult: prepared.source, options: snapshot.options, readerFraming: READER_PORTRAIT_FRAMING_VERSION }, child, companion,
+        current: { request: snapshot.request, writerResult: prepared.source, options: snapshot.options, readerFraming: READER_PORTRAIT_FRAMING_VERSION,
+          ...(openingState ? { locationsOpeningState: openingState } : {}) }, child, companion,
         companionDescription: restored.source.companionDescription, pages: NATIVE_BOOK_FRAMES, reuseSheets: sheets,
         ...(authority.materialFunctionPolicy ? { materialFunctionPolicy: authority.materialFunctionPolicy } : {}),
         ...(usesTypedCustomerCorrections(authority) ? { typedCorrections: TYPED_PAGE_CORRECTION_VERSION } : {}),
@@ -517,7 +533,11 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         check: runtime.check, render: (step, prompt, refs, mode, roles) => {
           if (!['book_identity', 'book_design', 'book_scene_edit'].includes(mode)) engineSiteFail('engine_native_v2_not_enabled');
           const frame = /^page_([0-8])_/.exec(step);
-          const routes = spatial && frame ? initialBlockedRoutesOnPage(book, designs.locations, spatial.routes, Number(frame[1])) : [];
+          const frameNumber = frame ? Number(frame[1]) : 0;
+          const frameSpatial = openingState && frame && spatial?.routes.length
+            ? locationSpatialDirection(book, projectLocationDesign(designs.locations, openingState, frameNumber), correctedSpatial)
+            : spatial;
+          const routes = frameSpatial && frame ? initialBlockedRoutesOnPage(book, designs.locations, frameSpatial.routes, frameNumber) : [];
           const direction = pictureBook ? prompt + '\n' + PICTURE_BOOK_DRAWING_DIRECTION : prompt;
           const cues = routes.map(route => blockedRouteDrawing({ ...route, overhead: null }, correctedSpatial));
           const staged = cues.length ? direction + '\n' + cues.join('\n') : direction;

@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-26 — Locations sheet and frame-specific states
+
+- In archived QA order `cmwxo7s9`, the location and landmark prose carries plot changes inside supposed invariants. The two actor-free location drawings removed the cast, but the broken shells remained. The saved storyboard describes the shells as visible only after hatching. [Prior evidence](C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/locations-sheet-redraw-20261126/SAVED-SHEET-REPORT.md)
+- `locations-sheet-direction/v3` adds one opt-in source projection after the entities sheet passes. It binds exact excerpts of the approved location fields to fixed geography, opening state or source-cited visible frames. The locations drawing and repair see only the opening projection. The sheet review compares that projection with its admitted design, and each page's render and quality context use the same frame-specific location details. The approved storyboard remains the source of truth for sequence and drawn instant.
+- The protected QA profile uses one additional declared call slot, 120 to 121. The original order and v1/v2 proof receipts stay preserved. The fixed order ledger and the native proof planner fence the single newly authorized saved-sheet run. [Decision Gate and evidence](C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/locations-opening-state-20261126)
+- Completion requires the saved sheet's new image and bound review to agree, followed by one protected fictional Wizard order with cover, eight story pages, Dad narration, Reader and a visual check of Hebrew in the Linux PDF. Claude Code's independent code disposition is tracked separately from the paid sheet result.
+
 ## 2026-11-26 — Hosted locations sheet without character image references
 
 - Guy approved a locations-only drawing input and one clean redraw for a bound scope finding. Work is on `codex/qa-locations-redraw-20261126` from protected Preview revision `7e3029b2`. [Decision Gate](C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/locations-sheet-redraw-20261126/DECISION-GATE.md)

@@ -16,7 +16,7 @@ import { standardEngineResponseSchema } from './response-schema';
 import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP } from './storyboard-binding-policy';
 import {responseQueueTiming} from './responses-queue-policy';
 import { isCurrentCustomerEngine, ENGINE_AUTHOR_BATCH } from './current-engine-policy';
-import { HOSTED_LOCATIONS_EDIT, LOCATIONS_SHEET_DIRECTION_V2 } from './hosted-locations-policy';
+import { HOSTED_LOCATIONS_EDIT, LOCATIONS_SHEET_DIRECTION_V2, LOCATIONS_SHEET_DIRECTION_V3 } from './hosted-locations-policy';
 
 export type EngineProviderPorts = {
   fetch: typeof fetch; openAIKey: () => string; anthropicKey: () => string;
@@ -281,10 +281,10 @@ export function prepareEngineResponse(a: EngineOrderAuthority, step: string, bod
 /** Reference and native-page rendering share the order's single explicit quality. Exact reference bytes are frozen and revalidated. */
 export function prepareEngineImage(a: EngineOrderAuthority, step: string, rawInput: GenerateGPTImageInput, ports: EngineProviderPorts): PreparedEngineCall {
   const authority = engineOrderAuthoritySchema.parse(a);
-  const locationsV2 = (step === 'sheet_locations_0' || step === HOSTED_LOCATIONS_EDIT) &&
-    authority.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V2;
-  if (locationsV2 !== (rawInput.referenceMode === 'book_location_sheet') ||
-      locationsV2 && step === 'sheet_locations_0' && rawInput.referenceRoles?.includes('rejected_edit_target'))
+  const locationOnly = (step === 'sheet_locations_0' || step === HOSTED_LOCATIONS_EDIT) &&
+    (authority.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V2 || authority.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V3);
+  if (locationOnly !== (rawInput.referenceMode === 'book_location_sheet') ||
+      locationOnly && step === 'sheet_locations_0' && rawInput.referenceRoles?.includes('rejected_edit_target'))
     engineSiteFail('engine_locations_image_reference_scope');
   const modelPolicy = authority.imageModelPolicy, model = modelPolicy?.model ?? 'gpt-image-2';
   if (rawInput.complexity !== undefined && rawInput.complexity !== modelPolicy?.complexity) engineSiteFail('engine_image_authority_mismatch');

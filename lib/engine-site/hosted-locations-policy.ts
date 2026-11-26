@@ -5,8 +5,9 @@ export const HOSTED_LOCATIONS_EDIT = 'sheet_locations_1' as const;
 export const HOSTED_LOCATIONS_REVIEW = 'sheet_locations_1_qa' as const;
 export const HOSTED_LOCATIONS_REPAIR_PARENT = 'hosted_locations_repair_parent' as const;
 export const HOSTED_LOCATIONS_HELD = 'engine_hosted_locations_sheet_held' as const;
-export { LOCATIONS_SHEET_DIRECTION_VERSION as LOCATIONS_SHEET_DIRECTION, LOCATIONS_SHEET_DIRECTION_V2,
+export { LOCATIONS_SHEET_DIRECTION_VERSION as LOCATIONS_SHEET_DIRECTION, LOCATIONS_SHEET_DIRECTION_V2, LOCATIONS_SHEET_DIRECTION_V3,
   locationsSheetDirectionPolicySchema } from '@/lib/personal-wizard/locations-sheet-direction-policy';
+export const LOCATION_STATE_PLAN_STEP = { id: 'locations_opening_state', maximumMicroUsd: 600_000 } as const;
 export const HOSTED_LOCATIONS_REPAIR_STEPS = [
   { id: HOSTED_LOCATIONS_EDIT, maximumMicroUsd: 650_000 },
   { id: HOSTED_LOCATIONS_REVIEW, maximumMicroUsd: 750_000 },

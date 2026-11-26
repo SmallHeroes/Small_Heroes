@@ -20,6 +20,7 @@ import { scopedAtlasComposite } from './reveal-scoped-atlas';
 import { BOOK_SEQUENCE_ROLES } from '../local-book-sequence';
 import { currentPersonalStoryboardFrame, type PersonalStoryboard } from './storyboard';
 import { drawnStates } from './storyboard-moments';
+import { projectedLocationMaterials, projectFrameLocations, projectLocationDesign, type LocationsOpeningState } from './locations-opening-state';
 import { LANDMARK_KIND_CONTRACT_VERSION, LANDMARK_KIND_ATTRIBUTE } from './storyboard-landmark-kind';
 import { INSTANCE_DISTINCTION_VERSION, DISTINCTION_ATTRIBUTE } from './storyboard-instance-distinction';
 import { assertReferenceRoleOwnership, simpleReferenceDesigns, referenceOwnershipSchema, simpleReferenceStateSchema } from './simple-reference-designs';
@@ -833,8 +834,9 @@ export function auditionRecoveryDiagnosis(attempts: readonly AuditionAttempt[]) 
 // Page checks derived from the storyboard (no new model, no new data).
 // ---------------------------------------------------------------------------------------------------------------
 export function auditionPageChecks(book: PersonalStoryboard, pageNumber: number, companionDescription: string,
-  designHead?: typeof LANDMARK_DESIGN_HEAD_VERSION) {
-  const plan = book.plan, c = plan.continuity!;
+  designHead?: typeof LANDMARK_DESIGN_HEAD_VERSION, opening?: LocationsOpeningState) {
+  const plan = opening ? projectFrameLocations(book.plan, opening, pageNumber) : book.plan;
+  const c = plan.continuity!;
   const design = (id: string) => c.entities.find(e => e.id === id)?.invariants.map(i => `${i.attribute}: ${i.value}`).join('; ')
     ?? plan.recurringProps.find(p => p.id === id)?.design ?? id;
   const sequencePage = pageNumber ? book.sequence.pages[pageNumber - 1] : null;
@@ -849,7 +851,7 @@ export function auditionPageChecks(book: PersonalStoryboard, pageNumber: number,
   const landmarkIds = new Set(c.entities.filter(e => e.kind === 'landmark').map(e => e.id));
   const notYetRevealed = states.filter(s => s.value.relation === 'unestablished' && !visibleCast.includes(s.entityId) && !landmarkIds.has(s.entityId))
     .map(s => ({ id: s.entityId, design: design(s.entityId) }));
-  // Each landmark's comparison features come from its written invariants, so they are the same on every page of the book. The kind
+  // Landmark comparison features use the effective location design for the frame. The kind
   // aspect is active only through the compiled book's bound contract marker, never from a field merely named "kind".
   const kindContract = book.landmarkKind === LANDMARK_KIND_CONTRACT_VERSION;
   if (book.landmarkKind !== undefined && !kindContract) fail('audition_landmark_kind');
@@ -873,7 +875,8 @@ export function auditionPageChecks(book: PersonalStoryboard, pageNumber: number,
   const instances = instance ? { version: instance.version, populations: instance.populations.filter(p => shownLocations.includes(p.locationId)),
     entities: instance.entities.map(e => ({ ...e, state: hidden.has(e.id) ? 'not_yet_revealed' as const
       : visibleEntities.includes(e.id) ? 'visible' as const : 'offstage' as const })) } : undefined;
-  const materialFunction = book.materialFunction ? scopeMaterialFunction(book.materialFunction, new Set(visibleEntities)) : undefined;
+  const material = opening ? projectedLocationMaterials(book.materialFunction, opening, pageNumber) : book.materialFunction;
+  const materialFunction = material ? scopeMaterialFunction(material, new Set(visibleEntities)) : undefined;
   if (materialFunction) requirementIds.push(...materialFunction.entities.map(e => 'material:'+e.id));
   const companionScale = book.companionScale;
   if (companionScale) { companionScaleFromContext({companionScale}); requirementIds.push('companion_scale'); }
@@ -890,10 +893,15 @@ export const sheetRequirementIds = (design: { entities?: { id: string }[]; props
     ...(design.scaleLineup ? ['scale_lineup', ...[...design.scaleLineup.members, design.scaleLineup.companionOutline.id].map(id => `scale_lineup:${id}`)] : [])])];
 
 /** A sheet's judge context, its sha and its requirement ids: the one construction the orchestrator judges against (and a comparison re-checks). */
-export function auditionSheetContext(role: 'entities' | 'locations', design: Parameters<typeof sheetRequirementIds>[0]) {
-  const requirementIds = sheetRequirementIds(design);
-  const materialFunction = materialFunctionFromContext(design);
-  const context = { version: 'audition-sheet-context/v2', role, design, requirementIds, ...(materialFunction ? { materialFunction } : {}) };
+export function auditionSheetContext(role: 'entities' | 'locations', design: Parameters<typeof sheetRequirementIds>[0],
+  opening?: { state: LocationsOpeningState; drawing: ReturnType<typeof projectLocationDesign> }) {
+  if (opening && role !== 'locations') fail('locations_opening_state_binding');
+  const requirementIds = sheetRequirementIds(opening?.drawing ?? design);
+  const materialFunction = materialFunctionFromContext(opening?.drawing ?? design);
+  const context = { version: 'audition-sheet-context/v2', role, design, requirementIds, ...(materialFunction ? { materialFunction } : {}),
+    ...(opening ? { locationsOpeningState: { sha256: opening.state.sha256, later: opening.state.later,
+      drawing: { locations: opening.drawing.locations, landmarks: opening.drawing.landmarks, props: opening.drawing.props,
+        referenceState: opening.drawing.referenceState } } } : {}) };
   return { context, contextSha: previewSha(JSON.stringify(context)), requirementIds };
 }
 /**
@@ -1034,9 +1042,10 @@ export function auditionJudgeInstruction(kind: 'sheet' | 'page', context: unknow
       + (relations ? '\n' + sceneRelationPixelInstructions(relations) : '');
   }
   if (context && typeof context === 'object' && 'landmarkTopology' in context) fail('audition_landmark_contract');
-  const c = context && typeof context === 'object' ? context as { role?: unknown; design?: unknown } : {};
+  const c = context && typeof context === 'object' ? context as { role?: unknown; design?: unknown; locationsOpeningState?: unknown } : {};
   return (sheetScaleLineup(c.role, c.design) ? AUDITION_SCALE_LINEUP_SHEET_JUDGE_INSTRUCTION : AUDITION_JUDGE_INSTRUCTIONS.sheet) +
-    materialImageInstruction(context);
+    materialImageInstruction(context) + (c.role === 'locations' && c.locationsOpeningState ?
+      '\nOPENING STATE: Check the visual requirements against context.locationsOpeningState.drawing and the visible pixels. Treat the full design as source for checking the opening projection, not as additional drawing requirements. context.locationsOpeningState.later records facts that belong on their cited story frames. Do not require those facts on the sheet. If the sheet shows a later effect, an actor or story prop, includes an unsupported opening state, or loses source-required opening geography, report it against sheet_scope with pixel evidence.' : '');
 }
 
 function pageChecksPrompt(checks: ReturnType<typeof auditionPageChecks>, references: ReferenceStatus) {
@@ -1411,7 +1420,9 @@ export function referenceStatus(sheets: Record<'entities' | 'locations', Pick<Sa
 export function auditionPageContext(book: PersonalStoryboard, packetContext: unknown, pageNumber: number, companionDescription: string,
   references: AuditionImage[], refs: ReferenceStatus, predecessor: AuditionImage | null, designHead?: typeof LANDMARK_DESIGN_HEAD_VERSION,
   topology?: LandmarkTopologyVersion, structuralAnatomy?: true,
-  scene?: { record: ScenePreservationRecord; referenceRoles: { role: string; imageSha: string }[] }) {
+  scene?: { record: ScenePreservationRecord; referenceRoles: { role: string; imageSha: string }[] }, opening?: LocationsOpeningState) {
+  if ((packetContext as { locationsOpeningState?: unknown } | null)?.locationsOpeningState !== opening?.sha256)
+    fail('locations_opening_state_binding');
   const concurrency=sourceConcurrencyFromContext({packet:packetContext});
   const expectedConcurrency=book.sourceConcurrency?{version:SOURCE_CONCURRENCY_VERSION,changes:book.sourceConcurrency.frames[pageNumber]?.changes}:undefined;
   if(canonicalJson(concurrency??null)!==canonicalJson(expectedConcurrency??null))fail('audition_source_concurrency_binding');
@@ -1420,7 +1431,7 @@ export function auditionPageContext(book: PersonalStoryboard, packetContext: unk
   if (canonicalJson(relations ?? null) !== canonicalJson(expectedRelations ?? null)) fail('audition_scene_relation_binding');
   if (topology !== undefined && (![LANDMARK_TOPOLOGY_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION].includes(topology) || designHead !== LANDMARK_DESIGN_HEAD_VERSION)) fail('audition_landmark_contract');
   if (scene && (!structuralAnatomy || topology !== LANDMARK_COVERAGE_TOPOLOGY_VERSION)) fail('scene_preservation_scope');
-  const checks = auditionPageChecks(book, pageNumber, companionDescription, designHead);
+  const checks = auditionPageChecks(book, pageNumber, companionDescription, designHead, opening);
   if (structuralAnatomy && topology !== LANDMARK_COVERAGE_TOPOLOGY_VERSION) fail('audition_anatomy_contract');
   if (structuralAnatomy) checks.requirementIds.push(...checks.castIdentity.map(a => `anatomy:${a.id}`));
   if (topology && checks.uniqueLandmarks.some(l => l.features.filter(f => f.decisive && f.aspect === 'kind').length !== 1)) fail('audition_landmark_contract');
@@ -1733,7 +1744,9 @@ export async function illustrateReviewedAudition(args: {
   // (not only its claimed sha) is exactly the one this run derives, with the same requirements, then every saved judgement is re-derived from
   // its own raw review. Any mismatch is the one reuse refusal.
   const reusedSheets: Partial<Record<'entities' | 'locations', SavedSheet>> = Object.fromEntries(reusedRoles.map(role => {
-    const derived = auditionSheetContext(role, designs[role]), saved = args.reuseSheets![role]!;
+    const state = role === 'locations' ? args.current.locationsOpeningState : undefined;
+    const derived = auditionSheetContext(role, designs[role], state && { state, drawing: projectLocationDesign(designs.locations, state) });
+    const saved = args.reuseSheets![role]!;
     if (!sameSheetContext(saved, derived) || canonicalJson(saved.requirementIds) !== canonicalJson(derived.requirementIds)) fail('audition_reuse_binding');
     try { return [role, resumed('sheet', saved, derived.contextSha, derived.requirementIds)!]; } catch { return fail('audition_reuse_binding'); }
   }));
@@ -1992,7 +2005,7 @@ export async function illustrateReviewedAudition(args: {
     args.check();
     const packet = args.ownerAcceptance === undefined ? currentPersonalStoryboardFrame(args.book, args.rawReview, pageNumber, args.current)
       : currentPersonalStoryboardFrame(args.book, args.rawReview, pageNumber, args.current, args.ownerAcceptance);
-    const checks = auditionPageChecks(args.book, pageNumber, args.companionDescription, LANDMARK_DESIGN_HEAD_VERSION);
+    const checks = auditionPageChecks(args.book, pageNumber, args.companionDescription, LANDMARK_DESIGN_HEAD_VERSION, args.current.locationsOpeningState);
     const prompt = `${packet.render.prompt}${suffix}\n${pageChecksPrompt(checks, refs)}${ANATOMY_RENDER_RULES}`;
     const rendered = await attemptStep(args.check, () => args.render(`${prefix}page_${pageNumber}_0`, prompt + materialRenderAppendix(checks) + scaleRenderAppendix(checks), canonical, 'book_identity'));
     if ('error' in rendered) {
@@ -2024,12 +2037,12 @@ export async function illustrateReviewedAudition(args: {
     const predecessor = pageNumber >= 2 && previous && seq[pageNumber - 1].sceneId === seq[pageNumber - 2].sceneId ? previous.chosen.candidate : null;
     // v2: the frame's admitted scoped references and shared record come first; the context then binds both (same digest for renderer and judge).
     const scene = sp ? await scenePreservedFrame({ sp, book: args.book, packetContext: packet.context, pageNumber,
-      checks: auditionPageChecks(args.book, pageNumber, args.companionDescription, LANDMARK_DESIGN_HEAD_VERSION), child: args.child, companion: args.companion,
+      checks: auditionPageChecks(args.book, pageNumber, args.companionDescription, LANDMARK_DESIGN_HEAD_VERSION, args.current.locationsOpeningState), child: args.child, companion: args.companion,
       predecessor, previous: predecessor && previous && sceneFrames.has(pageNumber - 1) ? { ...sceneFrames.get(pageNumber - 1)!, page: previous } : null,
       topology: topology! }) : null;
     const { context, contextSha, checks } = auditionPageContext(args.book, packet.context, pageNumber, args.companionDescription,
       scene ? scene.judgeRefs : canonical, refs, predecessor, calibration || topology ? LANDMARK_DESIGN_HEAD_VERSION : undefined, topology, args.structuralAnatomy,
-      scene ? { record: scene.record, referenceRoles: scene.judgeRoles } : undefined);
+      scene ? { record: scene.record, referenceRoles: scene.judgeRoles } : undefined, args.current.locationsOpeningState);
     if (scene) {
       sceneFrames.set(pageNumber, { projection: scene.projection, context, contextSha, checks });
       args.save(`scene_frame_${pageNumber}`, { version: SCENE_PRESERVATION_VERSION, record: scene.record, recordDigest: recordDigest(scene.record),

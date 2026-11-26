@@ -18,6 +18,7 @@ import { previewTextPages, previewStoryEvidence, previewSha, previewPagePrompt, 
 import { sequencePageState, sequenceRenderPrompt } from '../local-book-sequence';
 import { canonicalJson } from './request-acceptance';
 import { readerSafeSceneFraming, type ReaderSafeFramingVersion } from '../storybook-scene-framing';
+import { projectFrameLocations, type LocationsOpeningState } from './locations-opening-state';
 import { STORYBOARD_STATE_PARITY_VERSION, stateParityRules, stateParityAuthority, stateParityPlannerCalibration,
   STATE_PARITY_PLANNER_ADDENDUM, STATE_PARITY_RENDER_ADDENDUM } from './storyboard-state-parity';
 import { anyPersonalStoryResultSchema } from './story-editor-contract';
@@ -853,12 +854,15 @@ function bindOwnerAcceptance(book: PersonalStoryboard, decision: StoryboardRevie
   return { version: STORYBOARD_OWNER_ACCEPTANCE_VERSION, acceptanceDigest: digest(acceptance) };
 }
 
+type PersonalStoryboardFrameSource = { request: unknown; writerResult: unknown; options: PersonalWizardOptions;
+  readerFraming?: ReaderSafeFramingVersion; locationsOpeningState?: LocationsOpeningState };
+
 /**
  * Renderer and judge consume this SAME packet. No provider/image/anchor permission. A held storyboard is framed only under the owner's
  * bound acceptance (storyboardOwnerAcceptance), which the packet then names; absent, exactly the existing packet.
  */
 export function personalStoryboardFrame(book: PersonalStoryboard, rawReview: unknown, pageNumber: number,
-  current: { request: unknown; writerResult: unknown; options: PersonalWizardOptions; readerFraming?: ReaderSafeFramingVersion }, ownerAcceptance?: unknown) {
+  current: PersonalStoryboardFrameSource, ownerAcceptance?: unknown) {
   const source = assertBook(book);
   if (!current) return fail('current_source_required');
   const currentSource = preparePersonalStoryboard(current.request, current.writerResult, current.options, source.actorOwnedAppearance, source.momentContract,
@@ -875,7 +879,11 @@ export function personalStoryboardFrame(book: PersonalStoryboard, rawReview: unk
   // Moments: the picture's own instant replaces the end-of-page relations for THIS frame only.
   const depicted = book.moments?.frames[pageNumber].depicted ?? null;
   const sequence = ledger && depicted ? drawnSequenceState(book, pageNumber, ledger, depicted) : ledger;
-  const plan = book.moments ? planAtDrawnInstant(book.plan, book.moments, pageNumber) : book.plan;
+  const drawnPlan = book.moments ? planAtDrawnInstant(book.plan, book.moments, pageNumber) : book.plan;
+  const opening = current.locationsOpeningState;
+  if (opening && (opening.sourceDigest !== book.sourceDigest || opening.storyboardDigest !== book.storyboardDigest))
+    fail('locations_opening_state_binding');
+  const plan = opening ? projectFrameLocations(drawnPlan, opening, pageNumber) : drawnPlan;
   // Explicit prospective presentation only. The historical plan and saved frame packets are never rewritten.
   const readerFraming = current.readerFraming === undefined ? undefined : readerSafeSceneFraming(current.readerFraming,
     plan.pages[pageNumber].shot, plan.continuity?.pages[pageNumber].childHeightFraction);
@@ -889,6 +897,7 @@ export function personalStoryboardFrame(book: PersonalStoryboard, rawReview: unk
     companion: { id: source.request.companion.id, description: source.companionDescription },
     ...(book.existingChildAppearance?{existingChildAppearance:book.existingChildAppearance}:{}),
     visual: selectedDraftQaContext(plan, pageNumber), sequence, ...(readerFraming ? { readerFraming } : {}),
+    ...(opening ? { locationsOpeningState: opening.sha256 } : {}),
     ...(book.stateParity ? { stateParity: stateParityRules() } : {}),
     ...(book.sourceConcurrency?{sourceConcurrency:{version:book.sourceConcurrency.version,...book.sourceConcurrency.frames[pageNumber]}}:{}),
     ...(book.sceneRelations ? { sceneRelations: sceneRelationPacket(book.sceneRelations, pageNumber) } : {}),
@@ -898,7 +907,8 @@ export function personalStoryboardFrame(book: PersonalStoryboard, rawReview: unk
     ...(decision.impact ? { reviewImpact: { version: decision.impact.version, disposition: decision.disposition, notes: decision.impact.notes } } : {}),
     ...(book.claimBasis ? { claimBasis: { version: book.claimBasis.version, citations } } : {}) };
   const packetDigest = digest(context);
-  const base = previewPagePrompt(plan, pageNumber, text, source.brief.child.age, source.brief.child.address, source.companionDescription, current.readerFraming);
+  const base = previewPagePrompt(plan, pageNumber, text, source.brief.child.age, source.brief.child.address, source.companionDescription, current.readerFraming) +
+    (opening ? '\nUse the location reference for fixed geography. Apply only the location and landmark state specified for this drawn instant.' : '');
   // No prior pixels are being claimed reviewed or attached by this offline bridge.
   const sequenced = sequence ? sequenceRenderPrompt(base, { ...sequence, predecessor: null }, null) : base;
   const section = book.moments ? (book.claimBasis ? momentRenderSection(book.moments, pageNumber, new Map(citations.map(c => [c.ref, c.text])))
@@ -914,7 +924,7 @@ export function personalStoryboardFrame(book: PersonalStoryboard, rawReview: unk
 
 /** Current packet admission, still diagnostic and never permission to spend/render. */
 export function currentPersonalStoryboardFrame(book: PersonalStoryboard, rawReview: unknown, pageNumber: number,
-  current: { request: unknown; writerResult: unknown; options: PersonalWizardOptions; readerFraming?: ReaderSafeFramingVersion }, ownerAcceptance?: unknown) {
+  current: PersonalStoryboardFrameSource, ownerAcceptance?: unknown) {
   const source = assertBook(book);
   if (!current) return fail('current_source_required');
   admitCurrentStoryboardStory(source.request, source.result, current.options);

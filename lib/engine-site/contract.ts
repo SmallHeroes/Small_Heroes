@@ -8,7 +8,8 @@ import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
 import { ENGINE_STORYBOARD_BINDING } from './storyboard-binding-policy';
 import { locationSheetPolicySchema, LOCATION_SHEET_PROJECTION_V2 } from '@/lib/personal-wizard/location-sheet-projection';
 import { ENGINE_CURRENT_VERSIONS, ENGINE_AUTHOR_BATCH, ENGINE_HOSTED_RESPONSES_WAIT_POLICY, usesBoundPageRetry, usesCorrectedLocationSpatialDirection } from './current-engine-policy';
-import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_REPAIR_STEPS, locationsSheetDirectionPolicySchema } from './hosted-locations-policy';
+import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_REPAIR_STEPS, LOCATIONS_SHEET_DIRECTION_V3, LOCATION_STATE_PLAN_STEP,
+  locationsSheetDirectionPolicySchema } from './hosted-locations-policy';
 import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_REPAIR_STEPS } from './hosted-entities-policy';
 import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT } from './narration-retry-policy';
 import { engineImageModelPolicySchema } from './image-model-policy';
@@ -174,6 +175,11 @@ export const engineOrderAuthoritySchema = z.object({
   // Ownership shapes the hosted locations sheet and its one focused edit; it never applies without that bundle.
   if (value.locationsSheetDirectionPolicy && !value.hostedLocationsRepairPolicy)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['locationsSheetDirectionPolicy'], message: 'locations_sheet_direction_requires_hosted_locations_repair' });
+  const locationsOpening = value.budget.steps.find(step => step.id === LOCATION_STATE_PLAN_STEP.id);
+  if (value.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V3
+    ? locationsOpening?.maximumMicroUsd !== LOCATION_STATE_PLAN_STEP.maximumMicroUsd || value.budget.steps.length > value.budget.maximumCalls
+    : locationsOpening !== undefined)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['locationsSheetDirectionPolicy'], message: 'locations_opening_state_allowance' });
   if (value.hostedSheetRepairPolicy && (!current || value.budget.maximumCalls < value.budget.steps.length ||
       HOSTED_ENTITIES_REPAIR_STEPS.some(step => !value.budget.steps.some(slot =>
         slot.id === step.id && slot.maximumMicroUsd === step.maximumMicroUsd))))

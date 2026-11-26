@@ -15,7 +15,8 @@ import { engineCustomerAuthority } from '../personal-jobs';
 import { ENGINE_SITE_LAUNCH_OFFER } from '../offer-definition';
 import { assetBytesSha256 } from '../private-assets';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_HELD, HOSTED_LOCATIONS_REPAIR_PARENT,
-  HOSTED_LOCATIONS_REVIEW, HOSTED_LOCATIONS_REPAIR_STEPS, LOCATIONS_SHEET_DIRECTION, LOCATIONS_SHEET_DIRECTION_V2 } from '../hosted-locations-policy';
+  HOSTED_LOCATIONS_REVIEW, HOSTED_LOCATIONS_REPAIR_STEPS, LOCATIONS_SHEET_DIRECTION, LOCATIONS_SHEET_DIRECTION_V2,
+  LOCATIONS_SHEET_DIRECTION_V3, LOCATION_STATE_PLAN_STEP } from '../hosted-locations-policy';
 import { assertEnginePolicyCurrent, engineProfileAuthority } from '../platform-policy';
 import { ENGINE_HOSTED_SHEET_REPAIR } from '../hosted-entities-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
@@ -24,6 +25,7 @@ import { prepareEngineImage } from '../provider-plans';
 
 const stages = vi.hoisted(() => ({
   meter: vi.fn(), pages: vi.fn(), guide: vi.fn(),
+  opening: false,
   plan: {
     actorAppearance: { child: { clothing: ['synthetic coat'] } },
     recurringProps: [{ id: 'bell', design: 'A round brass bell.' }],
@@ -37,12 +39,20 @@ const stages = vi.hoisted(() => ({
     },
   },
 }));
+const settledSnow = 'Fresh snow covers the path.';
+const tracks = 'A row of footprints crosses the path.';
+const openingPlan = () => {
+  const pages = Array.from({ length: 3 }, (_, pageNumber) => ({ pageNumber, locationId: 'yard' }));
+  return { ...stages.plan, pages, locations: [{ id: 'yard', design: `A bridge next to a recessed path. ${settledSnow} ${tracks}` }],
+    continuity: { ...stages.plan.continuity, pages: pages.map(({ pageNumber }) => ({ pageNumber, visibleLocationIds: ['yard'],
+      visibleEntityIds: ['bridge'], changes: [] })) } };
+};
 // The story/child is already admitted at this stage. Keep actual sheet design, prompt, provider-plan,
 // raw review and attempt selection code in the fixture. Observe the handoff to the real frame producer.
 vi.mock('@/lib/personal-wizard/storyboard', async load => ({
   ...await load<typeof import('@/lib/personal-wizard/storyboard')>(),
   prepareCurrentPersonalStoryboard: () => ({ companionDescription: 'synthetic' }),
-  compilePersonalStoryboard: () => ({ plan: stages.plan, sequence: { mutableAttributes: [], pages: [] },
+  compilePersonalStoryboard: () => ({ plan: stages.opening ? openingPlan() : stages.plan, sequence: { mutableAttributes: [], pages: [] },
     sourceDigest: 'a'.repeat(64), storyboardDigest: 'b'.repeat(64) }),
   storyboardReviewDisposition: () => ({ disposition: 'review_supported' }),
 }));
@@ -96,11 +106,14 @@ const ownershipPolicy = engineSpendPolicySchema.parse({ ...newPolicy, engineProf
 const locationOnlyPolicy = { ...ownershipPolicy, engineProfile: {
   ...ownershipPolicy.engineProfile!, locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION_V2,
 } };
+const openingPolicy = { ...locationOnlyPolicy, engineProfile: {
+  ...locationOnlyPolicy.engineProfile, locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION_V3,
+} };
 
 async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
   options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; materialV2?: boolean; sheetV2?: boolean;
-    ownership?: boolean; locationOnly?: boolean; guide?: boolean } = {}) {
-  const policy = options.locationOnly ? locationOnlyPolicy : options.materialV2 ? { ...newPolicy, engineProfile: { ...newPolicy.engineProfile!,
+    ownership?: boolean; locationOnly?: boolean; guide?: boolean; opening?: 'valid' | 'invalid' } = {}) {
+  const policy = options.opening ? openingPolicy : options.locationOnly ? locationOnlyPolicy : options.materialV2 ? { ...newPolicy, engineProfile: { ...newPolicy.engineProfile!,
     materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 } } : options.sheetV2 ? { ...newPolicy, engineProfile: { ...newPolicy.engineProfile!,
     hostedSheetRepairPolicy: ENGINE_HOSTED_SHEET_REPAIR } } : options.ownership ? ownershipPolicy : options.legacy ? oldPolicy : newPolicy;
   const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
@@ -111,7 +124,8 @@ async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
   const image = (bytes: Buffer, step: string) => ({ imageName: step + '.png', imageSha: assetBytesSha256(bytes) });
   const prepared = { child: image(child, 'reference_child'), childB64: child.toString('base64'),
     companion: image(companion, 'reference_companion'), companionB64: companion.toString('base64'),
-    source: { manuscript: { pages: [{ text: 'synthetic page' }] } }, sourceDigest: hash(), storyboardDigest: hash('b'),
+    source: { manuscript: { pages: options.opening ? [{ text: settledSnow }, { text: tracks }] : [{ text: 'synthetic page' }] } },
+    sourceDigest: hash(), storyboardDigest: hash('b'),
     draft: {}, initialDraft: {}, bindingParent: { synthetic: true } };
   const snapshot = { ownerId: 'synthetic_parent', ...syntheticEngineOrderInput('dad_v2'), options: {} as never };
   const checkpoint: EngineCheckpoint = { authority, version: 'engine-site-job/v1', ownerId: snapshot.ownerId,
@@ -136,7 +150,15 @@ async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
       if (interrupt && step === HOSTED_LOCATIONS_REVIEW) { interrupt = false; throw invocationBoundary; }
       fresh.push(plan);
       let output: unknown;
-      if (step.endsWith('_qa')) {
+      if (step === LOCATION_STATE_PLAN_STEP.id) {
+        const { body } = plan.wire as { body: { input: string } };
+        const { inputSha256, fields } = JSON.parse(body.input) as { inputSha256: string; fields: { field: number; section: string; value: string }[] };
+        output = { inputSha256, fields: fields.map(({ field, section, value }) => ({ field, parts: section === 'location' ? [
+          { quote: 'A bridge next to a recessed path.', phase: 'fixed', pages: [], evidence: null },
+          { quote: settledSnow, phase: 'opening', pages: [0, 1], evidence: null },
+          { quote: tracks, phase: 'later', pages: [options.opening === 'valid' ? 2 : 1], evidence: { pageNumber: 2, quote: tracks } },
+        ] : [{ quote: value, phase: 'fixed', pages: [], evidence: null }] })) };
+      } else if (step.endsWith('_qa')) {
         const wire = plan.wire as { body: { input: Array<{ content: Array<{ text: string }> }> } };
         const { contextSha, candidateSha } = JSON.parse(wire.body.input[0].content[0].text);
         const verdict = step === 'sheet_entities_0_qa' ? 'pass' : step === HOSTED_LOCATIONS_REVIEW ? second : first;
@@ -167,7 +189,7 @@ async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
   };
   const recipe = createEngineNativeRecipe({ snapshot, db: {} as PrismaClient, storage: { put: denied, read: denied, sign: denied },
     ports: { fetch: denied, openAIKey: denied, anthropicKey: denied, image: denied } });
-  return { run: () => recipe(runtime), checkpoint, fresh, records, image, entities, locations, correction, child, companion, guide };
+  return { run: () => { stages.opening = !!options.opening; return recipe(runtime); }, checkpoint, fresh, records, image, entities, locations, correction, child, companion, guide };
 }
 const initial = ['sheet_entities_0', 'sheet_entities_0_qa', 'sheet_locations_0', 'sheet_locations_0_qa'];
 const steps = (plans: PreparedEngineCall[]) => plans.map(plan => plan.call.step);
@@ -420,5 +442,50 @@ describe('actor-free location drawing on the hosted native recipe', () => {
     expect(() => prepareEngineImage({ ...authority, locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION }, 'sheet_locations_0',
       input('location_layout_guide'), ports)).toThrow('engine_locations_image_reference_scope');
     expect(engineOrderSteps(locationOnlyPolicy)).toEqual(engineOrderSteps(ownershipPolicy));
+  });
+});
+
+describe('opening-state projection on the hosted native recipe', () => {
+  const newSteps = [...initial.slice(0, 2), LOCATION_STATE_PLAN_STEP.id, ...initial.slice(2)];
+
+  it('reuses one admitted projection across a redraw and a worker wake-up', async () => {
+    const f = await fixture('scope', 'pass', { opening: 'valid', interruptBeforeRepairReview: true });
+    await expect(f.run()).rejects.toBe(invocationBoundary);
+    await expect(f.run()).rejects.toBe(handoffBoundary);
+    expect(steps(f.fresh)).toEqual([...newSteps, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW]);
+    for (const index of [3, 5]) {
+      const drawing = f.fresh[index].wire as { mode: string; references: string[]; body: { prompt: string } };
+      expect(drawing.mode).toBe('images.generate');
+      expect(drawing.references).toEqual([]);
+      expect(drawing.body.prompt).toContain(settledSnow);
+      expect(drawing.body.prompt).not.toContain(tracks);
+      expect(drawing.body.prompt).not.toContain('EXCLUSIONS FOR RECOGNITION ONLY');
+    }
+    const projection = stages.pages.mock.calls[0][0].current.locationsOpeningState;
+    expect(projection.value('location', 'yard', 'design', 1)).not.toContain(tracks);
+    expect(projection.value('location', 'yard', 'design', 2)).toContain(tracks);
+    const finalReview = f.fresh[6].wire as { body: { instructions: string; input: { content: { text: string }[] }[] } };
+    const { candidateSha, contextSha, context } = JSON.parse(finalReview.body.input[0].content[0].text);
+    expect(finalReview.body.instructions).toContain('context.locationsOpeningState.drawing');
+    expect(context.locationsOpeningState).toMatchObject({ sha256: projection.sha256,
+      later: [{ id: 'yard', pages: [2], evidence: { pageNumber: 2, quote: tracks } }] });
+    expect(JSON.stringify(context.locationsOpeningState.drawing)).not.toContain(tracks);
+    expect(candidateSha).toBe(assetBytesSha256(f.correction));
+    expect(contextSha).toBe(lastLocations().contextSha);
+  });
+
+  it('refuses a forged early frame before drawing or asking the sheet judge', async () => {
+    const f = await fixture('pass', 'pass', { opening: 'invalid' });
+    await expect(f.run()).rejects.toThrow('engine_locations_opening_state_invalid');
+    expect(steps(f.fresh)).toEqual(newSteps.slice(0, 3));
+    expect(stages.pages).not.toHaveBeenCalled();
+  });
+
+  it('adds exactly one allowance to the existing profile and requires it at admission', () => {
+    expect(engineOrderSteps(openingPolicy)).toEqual([...engineOrderSteps(locationOnlyPolicy), LOCATION_STATE_PLAN_STEP]);
+    const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), openingPolicy);
+    expect(engineOrderAuthoritySchema.safeParse({ ...a, locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION_V2 }).success).toBe(false);
+    expect(engineOrderAuthoritySchema.safeParse({ ...a, budget: { ...a.budget, steps: engineOrderSteps(locationOnlyPolicy) } }).success).toBe(false);
+    expect(engineOrderAuthoritySchema.safeParse({ ...a, budget: { ...a.budget, maximumCalls: a.budget.steps.length - 1 } }).success).toBe(false);
   });
 });

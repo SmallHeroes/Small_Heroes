@@ -8,7 +8,8 @@ import { canonicalHash } from '@/lib/canonical-json';
 import { authorityDigest, engineOrderAuthoritySchema, type EngineOrderAuthority } from './contract';
 import { engineUnusableResult, type EngineCheckpoint, type EngineProviderResult, type EngineRuntime, type PreparedEngineCall } from './durable-worker';
 import { engineErrorCode } from './failure-policy';
-import { HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW, locationsSheetDirectionPolicySchema } from './hosted-locations-policy';
+import { HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW, LOCATIONS_SHEET_DIRECTION_V3, LOCATION_STATE_PLAN_STEP,
+  locationsSheetDirectionPolicySchema } from './hosted-locations-policy';
 import { locationsProofLedgerRoot } from './locations-proof-ledger';
 import { createEngineNativeRecipe, type EngineNativeSheetObservation } from './native-recipe';
 import type { EnginePrivateStorage } from './private-storage';
@@ -23,7 +24,7 @@ import { admitReplayEvidence, ReplayEvidenceRefused, type ReplayEvidence, type R
  * - `plan` ($0): the order's authority plus explicit profile additions, without any provider. The run stops at the first step it would
  *   dispatch and reports that step's planned wire hash (to show a code change keeps the exact wire an earlier proof used).
  * - `proof` (paid, capped): the same authority as `plan`. Steps with a saved receipt (the accepted entities sheet) must re-plan the saved
- *   wire except for the authority digest. Only the fixed locations-sheet steps can dispatch (one render and review, then the existing
+ *   wire except for the authority digest. Only the fixed locations-sheet steps can dispatch (the opted-in state projection, one render and review, then the existing
  *   authorized edit and re-review), and only those the input lists. Before any provider call the runner verifies the step's scope, that the
  *   cap covers the step's full reservation on top of everything already committed, that the step's canonical one-use claim is unused in the
  *   order's ledger, and that its output slot is unused; it then writes the claim exclusively. The ledger is never an input: it is the order's
@@ -35,8 +36,8 @@ import { admitReplayEvidence, ReplayEvidenceRefused, type ReplayEvidence, type R
  *
  * The run stops at the first call outside the allowed set (the first page), at a save/advance it cannot serve, or at the recipe's own hold.
  */
-export const LOCATIONS_PROOF_STEPS = ['sheet_locations_0', 'sheet_locations_0_qa', HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW] as const;
-/** The largest cap one proof run accepts (microUSD). A full four-step run fits within it at the steps' full reservations. */
+export const LOCATIONS_PROOF_STEPS = [LOCATION_STATE_PLAN_STEP.id, 'sheet_locations_0', 'sheet_locations_0_qa', HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW] as const;
+/** The largest cap one proof run accepts (microUSD). Each succeeding step must fit with the costs already settled. */
 export const LOCATIONS_PROOF_MAX_CAP_MICRO_USD = 2_000_000;
 export const LOCATIONS_PROOF_CLAIM = 'locations-proof-claim/v1' as const;
 /** The canonical one-use claim of one proof dispatch: the order, the proof authority, the step and its exact wire. */
@@ -167,7 +168,10 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
     return { ...base, status: 'evidence_refused', code: reason, spentMicroUsd: 0, ...(input.mode === 'proof' ? { attempts } : {}) };
   }
   const original = admitted.checkpoint.authority, originalDigest = authorityDigest(original);
-  const authority = input.mode === 'fidelity' ? original : engineOrderAuthoritySchema.parse({ ...original, ...input.profile });
+  const needsOpening = input.profile?.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V3 &&
+    original.locationsSheetDirectionPolicy !== LOCATIONS_SHEET_DIRECTION_V3;
+  const authority = input.mode === 'fidelity' ? original : engineOrderAuthoritySchema.parse({ ...original, ...input.profile,
+    ...(needsOpening ? { budget: { ...original.budget, steps: [...original.budget.steps, LOCATION_STATE_PLAN_STEP] } } : {}) });
   const proofDigest = authorityDigest(authority);
   const saved = new Map(input.evidence.receipts.map(receipt => [receipt.step, receipt]));
   const calls: EngineCheckpoint['calls'] = {};
@@ -188,7 +192,9 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
     if (!(LOCATIONS_PROOF_STEPS as readonly string[]).includes(step) || !(live.steps as readonly string[]).includes(step))
       throw new ProofStop({ at: 'unsettled_call', step, wireSha256 });
     if (!Number.isSafeInteger(reservation) || reservation <= 0) throw new ProofStop({ at: 'reservation_invalid', step });
-    if (committed + reservation > live.capMicroUsd) throw new ProofStop({ at: 'cap', step });
+    if (committed + reservation > live.capMicroUsd || authority.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V3 &&
+        (input.orderTotals.logicalCalls + attempts.length + 1 > authority.budget.maximumCalls ||
+          input.orderTotals.accountedMicroUsd + committed + reservation > authority.budget.maximumMicroUsd)) throw new ProofStop({ at: 'cap', step });
     const claimSha256 = locationsProofClaimSha256({ orderId: input.evidence.orderId, authoritySha256: proofDigest, step, wireSha256 });
     const claimFile = path.join(ledger, `${claimSha256}.claim.json`);
     const resultFile = path.join(live.outDir, `${step}.result.json`), imageFile = path.join(live.outDir, `${step}.png`);

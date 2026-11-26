@@ -14,7 +14,7 @@ import { enginePolicyDigest, type EngineSpendPolicy } from '../platform-policy';
 import type { EnginePrivateStorage } from '../private-storage';
 import type { ReplayEvidence } from '../receipt-replay';
 import { LOCATIONS_PROOF_MAX_CAP_MICRO_USD, locationsProofClaimSha256, runLocationsSheetProof, type LocationsProofInput } from '../locations-sheet-proof';
-import { LOCATIONS_SHEET_DIRECTION, LOCATIONS_SHEET_DIRECTION_V2 } from '../hosted-locations-policy';
+import { LOCATIONS_SHEET_DIRECTION, LOCATIONS_SHEET_DIRECTION_V2, LOCATIONS_SHEET_DIRECTION_V3, LOCATION_STATE_PLAN_STEP } from '../hosted-locations-policy';
 
 // C10-F2 (Codex): the paid proof runner must enforce its locations-only scope, its cap and one use of each claim before any provider call.
 // The order is fictional and settled by the real worker; the recipe is synthetic and every provider callback is a local fake.
@@ -74,11 +74,11 @@ const completed = (estimatedMicroUsd: number | null = 20): Answer => ({ kind: 'c
 
 async function harness() {
   const o = await settledOrder();
-  const reservation = (step: string) => o.budget.find(slot => slot.id === step)!.maximumMicroUsd;
   const execute = vi.fn<PreparedEngineCall['execute']>(async () => completed());
   const plan = (runtime: EngineRuntime, step: string, extra: Record<string, unknown>): PreparedEngineCall => {
     const wire = { synthetic: true, step, authoritySha256: authorityDigest(runtime.checkpoint.authority), ...extra };
-    return { wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: reservation(step) }, requiredMs: 20_000, execute };
+    return { wire, call: { step, wireSha256: canonicalHash(wire),
+      maximumMicroUsd: runtime.checkpoint.authority.budget.steps.find(slot => slot.id === step)!.maximumMicroUsd }, requiredMs: 20_000, execute };
   };
   const recipeFor = (steps: readonly string[], extra: Record<string, unknown> = {}) => {
     selected.recipe = async runtime => { for (const step of steps) await runtime.call(plan(runtime, step, extra)); };
@@ -97,7 +97,8 @@ async function harness() {
   });
   const files = () => existsSync(ledgerDir) ? readdirSync(ledgerDir).sort() : [];
   const claims = () => files().filter(name => name.endsWith('.claim.json'));
-  return { ...o, reservation, execute, recipeFor, settings, ledgerDir, files, claims };
+  return { ...o, reservation: (step: string) => o.budget.find(slot => slot.id === step)!.maximumMicroUsd,
+    execute, recipeFor, settings, ledgerDir, files, claims };
 }
 
 describe('locations-sheet proof boundary (C10-F2)', () => {
@@ -116,6 +117,28 @@ describe('locations-sheet proof boundary (C10-F2)', () => {
     expect(result.attempts?.[0].wireSha256).toBe(newPlan.stop?.wireSha256);
     expect(h.claims()).toHaveLength(2);
   });
+
+  it('claims the v3 projection once and counts earlier calls and costs before dispatch', async () => {
+    const h = await harness();
+    const step = LOCATION_STATE_PLAN_STEP.id;
+    h.recipeFor([step, 'sheet_locations_0', 'page_0_0']);
+    const v3 = () => ({ ...h.settings({ steps: [step, 'sheet_locations_0'] }),
+      profile: { locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION_V3 } });
+    const input = v3();
+    const dry = await runLocationsSheetProof({ ...input, mode: 'plan', live: undefined });
+    expect(dry).toMatchObject({ stop: { at: 'unsettled_call', step }, liveSteps: [] });
+    const count = await runLocationsSheetProof({ ...v3(), orderTotals: { logicalCalls: policy.maximumCalls, accountedMicroUsd: 40 } });
+    const budget = await runLocationsSheetProof({ ...v3(), orderTotals: { logicalCalls: 2,
+      accountedMicroUsd: policy.maximumMicroUsd - LOCATION_STATE_PLAN_STEP.maximumMicroUsd + 1 } });
+    for (const stopped of [count, budget]) expect(stopped).toMatchObject({ stop: { at: 'cap', step }, liveSteps: [], attempts: [] });
+    expect(h.execute).not.toHaveBeenCalled();
+    const paid = await runLocationsSheetProof(input);
+    expect(paid).toMatchObject({ authoritySha256: dry.authoritySha256, stop: { at: 'unsettled_call', step: 'page_0_0' },
+      liveSteps: [step, 'sheet_locations_0'] });
+    expect(paid.attempts?.[0].wireSha256).toBe(dry.stop?.wireSha256);
+    await runLocationsSheetProof(v3());
+    expect(h.execute).toHaveBeenCalledTimes(2);
+  }, 60_000);
 
   it('dispatches at a cap equal to the full reservation and refuses one microUSD less before any provider call', async () => {
     const h = await harness(); h.recipeFor(['sheet_locations_0']);
