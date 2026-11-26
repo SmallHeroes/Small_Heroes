@@ -64,9 +64,13 @@ const PRESENCE_VERB = set('stands stand standing sits sit sitting rises rise ris
 const PRESENCE_LOC = set('in at on upon among amid amidst inside within here there');
 const REQ_SUBJ = set('leads lead leading opens open spans span spanning crosses crossing arches arching overhangs overhanging connects connecting links linking enters entering frames framing passes passing');
 const CLAUSE = set('but while whereas although though yet because so where when which whose');
-// Words that end a noun phrase. The subject verbs (`REQ_SUBJ`) stay readable as modifiers ("the open sky").
+// Prepositions whose phrase modifies a subject or the viewpoint ("the stone bridge at the bend", "from this angle"); `with` is not one: it
+// introduces its own subject ("with the mill gate out of view").
+export const MODIFIER_PREP: ReadonlySet<string> = set('at from in on near by of beside behind under over above below along across around inside within through toward towards beyond past opposite outside into onto upon among amid between alongside');
+// Words that end a noun phrase: one boundary for every scan. Every modifier preposition is one, so a scan never absorbs it (or the
+// possessive inside its phrase) into a subject. The subject verbs (`REQ_SUBJ`) stay readable as modifiers ("the open sky").
 const STOP = new Set([...NEGATION, ...PRONOUN, ...AUX, ...VIS, ...REQ_GOV, ...ADJACENT, ...PRESENCE_GOV, ...PRESENCE_VERB, ...CLAUSE,
-  ...set('and or of to from by for as than then')]);
+  ...MODIFIER_PREP, ...set('and or of to from by for as than then')]);
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** A term as written: words joined by spaces or hyphens, with an optional possessive or plural ending. */
 const termPattern = (term: string) => new RegExp(`\\b${term.split(/[\s_]+/).map(escapeRegExp).join('[\\s-]+')}(?<suffix>['’]s|s['’]|es|s)?\\b`, 'gi');
@@ -123,9 +127,6 @@ function subjectRef(t: readonly string[], j: number): Referent {
   if (!isWord(s) || PRONOUN.has(s) || DET.has(s) || STOP.has(s)) return 'contested';
   return PART.has(s) && !ownedPart(t, k) ? 'contested' : 'foreign';
 }
-// Prepositions whose phrase modifies a subject or the viewpoint ("the stone bridge at the bend", "from this angle"); `with` is not one: it
-// introduces its own subject ("with the mill gate out of view").
-const MODIFIER_PREP = set('at from in on near by of beside behind under over above below along across around inside within through toward towards beyond past opposite outside into onto upon among amid between alongside');
 /**
  * Who a camera cue at `j` (an off-frame phrase or a visibility predicate) is about, read back over auxiliaries and negations to its
  * subject, skipping prepositional modifiers on the way ("the stone bridge at the bend", "which from this angle"):

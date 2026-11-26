@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { locationLandmarkOwnership, locationLandmarkOwnershipDirection, locationNeutralSurfaceDirection, locationsSheetDirection,
+import { MODIFIER_PREP, locationLandmarkOwnership, locationLandmarkOwnershipDirection, locationNeutralSurfaceDirection, locationsSheetDirection,
   pictureBookLocationCorrection } from '../picture-book-direction';
 import { LOCATIONS_SHEET_DIRECTION_VERSION } from '../locations-sheet-direction-policy';
 
@@ -372,6 +372,35 @@ describe('source-required views of a landmark owned elsewhere (C10-F1)', () => {
     expect(opposing.firstDraw).toBe('');
     expect(opposing.edit).not.toMatch(/Remove every other depiction of it from [^.]*orchard/);
     expect(ownLine(opposing.edit, 'stone_bridge')).toBe(HISTORICAL);
+  });
+
+  // C15-F1 (Codex): one boundary contract for the modifier prepositions. Each one ends a noun phrase, so the modifier check always sees it
+  // and a possessive inside its phrase ("the river's edge") never makes the cue foreign. Checked for every supported preposition.
+  const PREPOSITIONS = [...MODIFIER_PREP];
+  it('supports a non-empty modifier set that includes Codex\'s boundary cases', () => {
+    expect(PREPOSITIONS).toEqual(expect.arrayContaining(['at', 'along', 'from', 'beyond', 'alongside', 'toward', 'upon']));
+  });
+
+  it.each(PREPOSITIONS)('never gives the placed location the landmark through a modifier introduced by "%s"', prep => {
+    const bank = `The stone bridge ${prep} the river's edge is out of view from the south bank.`;
+    const { row, firstDraw, edit } = decisionFor(bridgeDesign('The mill yard is a flat open court around the old mill.', 'An orchard near the stone bridge.', bank));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['south_bank'], main: undefined });
+    expect(firstDraw).toBe('');
+    expect(edit).not.toMatch(/stone_bridge (?:only )?in south_bank/);
+  });
+
+  it.each(PREPOSITIONS)('never gives the reached view the landmark through a modifier introduced by "%s"', prep => {
+    const yard = `The mill yard is reached via the stone bridge, which ${prep} the river's edge is out of view.`;
+    const { row, firstDraw, edit } = decisionFor(bridgeDesign(yard, 'An orchard near the stone bridge.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'], main: 'south_bank' });
+    expect(firstDraw).toBe('');
+    expect(edit).toContain(yard);
+    expect(ownLine(edit, 'stone_bridge')).toBe(HISTORICAL);
+  });
+
+  it.each(PREPOSITIONS)('keeps the reached view when the modified cue names another object ("%s", Codex C15 control)', prep => {
+    const { row } = decisionFor(bridgeDesign(`The mill yard is reached via the stone bridge, with the mill gate ${prep} the river's edge out of view.`, 'An orchard near the stone bridge.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: 'mill_yard', partial: ['south_bank'], absent: ['orchard'] });
   });
 
   it('keeps the historical route-derived text without the policy (Codex C12 cases)', () => {
