@@ -2,8 +2,9 @@ import 'server-only';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
 import { hashOperationPayload } from '@/lib/generation-pipeline/atomic-operation';
+import { executeQaStoryContinuationCas } from '@/lib/generation-pipeline/order-authority';
 import { STORY_CONTENT_REPAIR_RANGE_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
-import { engineOrderAuthoritySchema, engineSiteFail, ENGINE_STORY_READING_HELD, type EngineOrderAuthority } from './contract';
+import { engineOrderAuthoritySchema, engineSiteFail, ENGINE_SITE_PROTOCOL, ENGINE_STORY_READING_HELD, type EngineOrderAuthority } from './contract';
 import { parseEngineCheckpoint, type EngineCheckpoint, type EngineRuntime } from './durable-worker';
 import { ENGINE_INFRA_SCOPE } from './failure-policy';
 import { inspectEngineOrderMeter, lockEngineOrder } from './order-meter';
@@ -12,7 +13,7 @@ import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineQaQueueBi
 import type { EnginePrivateStorage } from './private-storage';
 import type { EngineProviderPorts } from './provider-plans';
 import { originalEngineQaQueuePayment } from './qa-fake-payment';
-import { engineOrderPaymentAccepted, engineQaScope } from './qa-order-policy';
+import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaFakePaymentId, engineQaScope } from './qa-order-policy';
 import { qaHeldOperatorCheckpoint, readQaSettledResult } from './qa-storyboard-reviews';
 import { HISTORICAL_STORY_STEPS, STORY_CONTINUATION_KIND, STORY_CONTINUATION_STEPS,
   storyContinuationGrantSchema, storyContinuationKey, type StoryContinuationGrant } from './story-continuation-policy';
@@ -111,6 +112,7 @@ export async function activateEngineStoryContinuation(db: PrismaClient, storage:
         job.currentStage !== 'engine_site_operator' || order.status !== 'needs_human_qa' ||
         order.deliveryHoldReason !== 'engine_site_hold:infrastructure' || order.lastError !== ENGINE_STORY_READING_HELD ||
         !order.manualReviewRequired || order.deliveryFenceVersion !== grant.expectedDeliveryFence ||
+        order.frozenProductVersion !== ENGINE_SITE_PROTOCOL || order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER ||
         !engineOrderPaymentAccepted(order, order.wizardSession?.sessionId) || !originalHoldMatches(current, grant) ||
         canonicalHash(order.wizardSession?.data ?? null) !== canonicalHash(loaded.order.wizardSession?.data ?? null) ||
         canonicalHash(await originalEngineQaQueuePayment(tx, orderId)) !== grant.originalPaymentSha256)
@@ -131,8 +133,10 @@ export async function activateEngineStoryContinuation(db: PrismaClient, storage:
     if (exception) {
       if (exception.status !== 'open' || exception.actionAttemptedAt) engineSiteFail('engine_story_continuation_external_action');
       const metadata = { operationKey, parentHold: ENGINE_STORY_READING_HELD, continuationSha256: canonicalHash(record), operatorRequired: false };
-      await tx.exceptionCase.update({ where: { id: exception.id }, data: { status: 'resolved', activeKey: null,
+      const moved = await tx.exceptionCase.updateMany({ where: { id: exception.id, status: 'open',
+        claimVersion: exception.claimVersion, actionAttemptedAt: null }, data: { status: 'resolved', activeKey: null,
         nextActionAt: null, leaseExpiresAt: null, claimVersion: { increment: 1 }, resolution: metadata } });
+      if (moved.count !== 1) engineSiteFail('engine_story_continuation_external_action');
       await tx.exceptionCaseAudit.createMany({ data: [{ eventKey: canonicalHash({ operationKey }), caseId: exception.id,
         fromStatus: 'open', toStatus: 'resolved', actor: actorId, reason: 'story_continuation_activated', metadata, createdAt: new Date(now) }] });
     }
@@ -142,8 +146,10 @@ export async function activateEngineStoryContinuation(db: PrismaClient, storage:
     await tx.generationJob.update({ where: { orderId }, data: { status: 'pending', currentStage: 'engine_site_story',
       lockedBy: null, leaseExpiresAt: null, retryable: true, lastError: null, failedAt: null,
       pipelineCache: { engineSite: successor } as unknown as Prisma.InputJsonValue } });
-    await tx.order.update({ where: { id: orderId }, data: { status: 'generating', manualReviewRequired: false,
-      deliveryHoldReason: null, lastError: null, deliveryFenceVersion: { increment: 1 } } });
+    if (await executeQaStoryContinuationCas(tx, { orderId, ownerId: actorId,
+      deliveryFence: grant.expectedDeliveryFence, inputVersion: order.inputVersion,
+      paymentId: engineQaFakePaymentId(orderId) }) !== 1)
+      engineSiteFail('engine_story_continuation_hold_changed');
     return { orderId, dispatch, epoch: now, runnable: true };
   });
 }

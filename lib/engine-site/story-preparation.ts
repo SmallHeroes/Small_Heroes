@@ -311,6 +311,30 @@ export function assertEngineStoryRepairLineage(runtime: EngineRuntime, source: u
     engineSiteFail('engine_story_content_repair_lineage');
 }
 
+/** Cached preparation is usable only while the exact approved manuscript and both readings can still be rebuilt. */
+export async function verifySavedStoryContinuation(runtime: EngineRuntime, snapshot: StorySnapshot, ports: EngineProviderPorts,
+  prepared: { source: unknown; readings: unknown }) {
+  assertEngineStoryRepairLineage(runtime, prepared.source);
+  const settled: EngineRuntime = {
+    ...runtime,
+    async call(plan) {
+      const { step, wireSha256 } = plan.call, saved = runtime.checkpoint.calls[step];
+      plan.revalidate?.();
+      if (!STORY_CONTINUATION_STEPS.some(slot => slot.id === step) || !saved?.settled || !saved.resultAssetId ||
+          saved.wireSha256 !== wireSha256 || canonicalHash(plan.wire) !== wireSha256)
+        engineSiteFail('engine_story_content_repair_lineage');
+      const result = await runtime.result(step);
+      if (result.estimatedMicroUsd === null || result.usable === false) engineSiteFail('engine_story_content_repair_lineage');
+      await plan.admitSaved?.(result);
+      return result;
+    },
+  };
+  const admitted = await prepareEngineStorySource(settled, snapshot, ports);
+  if (canonicalHash(prepared.source) !== canonicalHash(admitted.source) ||
+      canonicalHash(prepared.readings) !== canonicalHash(admitted.readings))
+    engineSiteFail('engine_story_content_repair_lineage');
+}
+
 export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:StorySnapshot,source:Awaited<ReturnType<typeof prepareEngineStorySource>>['source'],
  ports:EngineProviderPorts,prefix:'initial'|'prep'|'initial_repair_1'|'initial_repair_2'|'initial_repair_3'|'initial_repair_4'|'bound_repair',existingChildAppearance?:ExistingChildAppearance,anyRepair?:AnyStoryboardRepair){
  assertEngineStoryRepairLineage(runtime, source);

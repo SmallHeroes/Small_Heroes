@@ -8,7 +8,8 @@ import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orde
 import { syntheticEngineActivationEnv, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
 import { ENGINE_STORY_COMPARISON_RETRY_HELD, ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID } from '../contract';
 import { readQaStoryReadings } from '../qa-story-readings';
-import { assertEngineStoryRepairLineage, planHeldStoryContinuation, prepareEngineStorySource } from '../story-preparation';
+import { assertEngineStoryRepairLineage, planHeldStoryContinuation, prepareEngineStorySource, verifySavedStoryContinuation } from '../story-preparation';
+import { createEngineNativeRecipe } from '../native-recipe';
 import { ENGINE_REPAIRED_STORY_READINGS, ENGINE_STORY_REPAIR_EDITOR } from '../story-content-repair-policy';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from '../story-comparison-retry-policy';
 import { inspectEngineOrderMeter, readEngineCallResult, reserveEngineCall } from '../order-meter';
@@ -289,6 +290,36 @@ describe('a single protected continuation on the existing held order', () => {
     expect(await inspectEngineOrderMeter(run.db, cp.authority)).toMatchObject({ logicalCalls: 10, pendingCalls: 0, blocked: false });
     const keys = new Set(run.history.map(row => row.operationKey));
     expect(storyContinuationLedgerPin((await run.ledger()).filter(row => keys.has(row.operationKey)))).toBe(run.grant.parentLedgerSha256);
+
+    const saved = result.admitted!;
+    const afterStory = run.fetch.mock.calls.length;
+    const resumed = await runEngineDurableInvocation(run.db, orderId, { storage: run.storage, executor: 'chunk',
+      assertAdmission: async authority => assertEnginePolicyCurrent(authority),
+      recipe: async runtime => {
+        await verifySavedStoryContinuation(runtime, run.loaded.snapshot, run.ports, saved);
+        const changed = structuredClone(saved);
+        changed.source.manuscript.pages[5].text += ' גרסה אחרת.';
+        await runtime.save('prepared_source', changed);
+        await createEngineNativeRecipe({ db: run.db, storage: run.storage, snapshot: run.loaded.snapshot, ports: run.ports })(runtime);
+      },
+    });
+    expect(resumed).toMatchObject({ kind: 'held', code: 'engine_story_content_repair_lineage' });
+    expect(run.fetch.mock.calls).toHaveLength(afterStory);
+  });
+
+  it('rechecks the same fake payment after the saved draft is opened', async () => {
+    const run = await fixture('pass');
+    const count = run.fetch.mock.calls.length;
+    const read = run.storage.read;
+    run.storage.read = async key => {
+      await run.pg.query('UPDATE "Order" SET "paymentProvider"=$1, "paymeTransactionId"=$2 WHERE id=$3',
+        ['payme', 'synthetic_other_payment', orderId]);
+      return read(key);
+    };
+    await expect(run.activate()).rejects.toMatchObject({ code: 'engine_story_continuation_hold_changed' });
+    expect(await readStoryContinuationRecord(run.db, orderId)).toBeNull();
+    expect(await run.checkpoint()).toEqual(run.checkpointBefore);
+    expect(run.fetch.mock.calls).toHaveLength(count);
   });
 
   it.each([['hold', ENGINE_STORY_READING_HELD, 3], ['outside', ENGINE_STORY_CONTENT_REPAIR_REFUSED, 1]] as const)(

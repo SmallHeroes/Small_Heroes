@@ -16,6 +16,22 @@ import type { PrismaClient } from '@prisma/client';
 
 type Db = PrismaClient | Prisma.TransactionClient;
 
+/** Reopen the exact fake-payment story hold after its same-order successor is registered in this transaction. */
+export async function executeQaStoryContinuationCas(tx: Pick<Prisma.TransactionClient, 'order'>, command: {
+  orderId: string; ownerId: string; deliveryFence: number; inputVersion: number; paymentId: string;
+}) {
+  const updated = await tx.order.updateMany({
+    where: {
+      id: command.orderId, userId: command.ownerId, deliveryFenceVersion: command.deliveryFence,
+      inputVersion: command.inputVersion, frozenProductVersion: 'engine-site/v1', paymentProvider: 'qa_fake',
+      paymentId: command.paymentId, paymeTransactionId: null, status: 'needs_human_qa',
+      deliveryHoldReason: 'engine_site_hold:infrastructure', lastError: 'engine_story_reading_held', manualReviewRequired: true,
+    },
+    data: { status: 'generating', manualReviewRequired: false, deliveryHoldReason: null, lastError: null, deliveryFenceVersion: { increment: 1 } },
+  });
+  return updated.count;
+}
+
 /** Marker strength. safety(3) > contract_world(2) > everything else (anchor / base_book_integrity / soft-deliver /
  *  payment-fence / null)(1). PURE. */
 export function markerRank(reason: string | null | undefined): 1 | 2 | 3 {

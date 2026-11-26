@@ -54,7 +54,8 @@ import { admitLocationsOpeningState, locationsOpeningAnswerSchema, locationsOpen
   projectLocationDesign, type LocationsOpeningState } from '@/lib/personal-wizard/locations-opening-state';
 import {scaleCoverage} from '@/lib/personal-wizard/companion-scale';
 import { LOCATION_GUIDE_LEGEND, locationSpatialGuide } from '@/lib/personal-wizard/location-spatial-guide';
-import { prepareEngineStorySource,prepareEngineStoryboard,engineStoryboardSupported,assertEngineInitialPreparation,assertEngineSupportedPreparationCache,assertEngineStoryRepairLineage,type AdmittedEngineInitialPreparation } from './story-preparation';
+import { prepareEngineStorySource,prepareEngineStoryboard,engineStoryboardSupported,assertEngineInitialPreparation,assertEngineSupportedPreparationCache,
+  assertEngineStoryRepairLineage,verifySavedStoryContinuation,type AdmittedEngineInitialPreparation } from './story-preparation';
 import { admitEngineBindingParent,prepareEngineBoundStoryboard,engineBoundRepairAvailable,
   prepareEngineBoundRepair,assertEngineRestoredBinding } from './storyboard-binding';
 import type { StoryboardRepair, AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
@@ -213,6 +214,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     };
     if(args.locationsRepairPreparation&&args.locationsV2RepairPreparation)engineSiteFail('local_locations_v2_preparation_changed');
     let prepared: any = await runtime.load('prepared_source');
+    if (prepared && authority.storyContinuation) await verifySavedStoryContinuation(runtime, snapshot, ports, prepared);
     const locationCap=args.locationsV2RepairPreparation??args.locationsRepairPreparation;
     if(args.currentLocationsRepair&&(!prepared||locationCap||args.childBindingPreparation||args.initialPreparation))
       engineSiteFail('local_locations_current_preparation');
