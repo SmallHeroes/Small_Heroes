@@ -2,6 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 import sharp from 'sharp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { canonicalHash } from '@/lib/canonical-json';
+import type { BookDesignReferenceRole } from '@/lib/generate-image';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { QUALITY_CATEGORIES } from '@/lib/local-preview-quality';
 import type { SavedSheet } from '@/lib/personal-wizard/simple-book-reviewed-audition';
@@ -14,14 +15,15 @@ import { engineCustomerAuthority } from '../personal-jobs';
 import { ENGINE_SITE_LAUNCH_OFFER } from '../offer-definition';
 import { assetBytesSha256 } from '../private-assets';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_HELD, HOSTED_LOCATIONS_REPAIR_PARENT,
-  HOSTED_LOCATIONS_REVIEW, HOSTED_LOCATIONS_REPAIR_STEPS, LOCATIONS_SHEET_DIRECTION } from '../hosted-locations-policy';
+  HOSTED_LOCATIONS_REVIEW, HOSTED_LOCATIONS_REPAIR_STEPS, LOCATIONS_SHEET_DIRECTION, LOCATIONS_SHEET_DIRECTION_V2 } from '../hosted-locations-policy';
 import { assertEnginePolicyCurrent, engineProfileAuthority } from '../platform-policy';
 import { ENGINE_HOSTED_SHEET_REPAIR } from '../hosted-entities-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { hash } from './fixtures';
+import { prepareEngineImage } from '../provider-plans';
 
 const stages = vi.hoisted(() => ({
-  meter: vi.fn(), pages: vi.fn(),
+  meter: vi.fn(), pages: vi.fn(), guide: vi.fn(),
   plan: {
     actorAppearance: { child: { clothing: ['synthetic coat'] } },
     recurringProps: [{ id: 'bell', design: 'A round brass bell.' }],
@@ -65,12 +67,16 @@ vi.mock('@/lib/personal-wizard/location-spatial-direction', async load => ({
   ...await load<typeof import('@/lib/personal-wizard/location-spatial-direction')>(),
   locationSpatialDirection: () => ({ routes: [], placements: [{ entityId: 'bridge', targetId: 'yard', relation: 'at' }] }),
 }));
+vi.mock('@/lib/personal-wizard/location-spatial-guide', async load => ({
+  ...await load<typeof import('@/lib/personal-wizard/location-spatial-guide')>(), locationSpatialGuide: stages.guide,
+}));
 vi.mock('@/lib/personal-wizard/native-page-proof-frames', () => ({ runNativeBookFrames: stages.pages }));
 vi.mock('../order-meter', async load => ({
   ...await load<typeof import('../order-meter')>(), inspectEngineOrderMeter: stages.meter,
 }));
 
-type ReviewCase = 'pass' | 'detail' | 'material' | 'uncertain' | 'unbound' | 'safety' | 'wrong_candidate' | 'duplicate_landmark';
+type ReviewCase = 'pass' | 'detail' | 'material' | 'uncertain' | 'unbound' | 'safety' | 'wrong_candidate' | 'duplicate_landmark' |
+  'scope' | 'scope_detail' | 'scope_and_landmark';
 const denied = () => { throw Error('provider_or_database_forbidden'); };
 const handoffBoundary = Error('synthetic_pages_boundary');
 const invocationBoundary = Error('synthetic_invocation_boundary');
@@ -87,15 +93,21 @@ const newPolicy = engineSpendPolicySchema.parse({ ...oldPolicy, engineProfile: {
 const ownershipPolicy = engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: {
   ...newPolicy.engineProfile, locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION,
 } });
+const locationOnlyPolicy = { ...ownershipPolicy, engineProfile: {
+  ...ownershipPolicy.engineProfile!, locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION_V2,
+} };
 
 async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
-  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; materialV2?: boolean; sheetV2?: boolean; ownership?: boolean } = {}) {
-  const policy = options.materialV2 ? { ...newPolicy, engineProfile: { ...newPolicy.engineProfile!,
+  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; materialV2?: boolean; sheetV2?: boolean;
+    ownership?: boolean; locationOnly?: boolean; guide?: boolean } = {}) {
+  const policy = options.locationOnly ? locationOnlyPolicy : options.materialV2 ? { ...newPolicy, engineProfile: { ...newPolicy.engineProfile!,
     materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 } } : options.sheetV2 ? { ...newPolicy, engineProfile: { ...newPolicy.engineProfile!,
     hostedSheetRepairPolicy: ENGINE_HOSTED_SHEET_REPAIR } } : options.ownership ? ownershipPolicy : options.legacy ? oldPolicy : newPolicy;
   const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
   const [entities, locations, correction, child, companion] = await Promise.all(['green', 'red', 'yellow', 'blue', 'purple'].map(background =>
     sharp({ create: { width: 1024, height: 1024, channels: 3, background } }).png().toBuffer()));
+  const guide = options.guide ? await sharp({ create: { width: 64, height: 64, channels: 3, background: 'grey' } }).png().toBuffer() : null;
+  stages.guide.mockResolvedValue(guide);
   const image = (bytes: Buffer, step: string) => ({ imageName: step + '.png', imageSha: assetBytesSha256(bytes) });
   const prepared = { child: image(child, 'reference_child'), childB64: child.toString('base64'),
     companion: image(companion, 'reference_companion'), companionB64: companion.toString('base64'),
@@ -132,12 +144,13 @@ async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
           candidateSha: verdict === 'wrong_candidate' ? hash('e') : candidateSha, contextSha,
           checks: QUALITY_CATEGORIES.map(category => {
             const applies = verdict !== 'pass' && verdict !== 'wrong_candidate' && category === (verdict === 'safety' ? 'safety' : 'environment');
+            const requirements = verdict === 'scope_and_landmark' ? ['sheet_scope', 'landmark_unique:bridge'] :
+              [verdict === 'scope' || verdict === 'scope_detail' ? 'sheet_scope' : verdict === 'unbound' ? 'design:different_yard' :
+                verdict === 'safety' ? 'safety' : verdict === 'duplicate_landmark' ? 'landmark_unique:bridge' : 'design:yard'];
             return { category, observation: 'synthetic observation', correction: applies ? 'UNTRUSTED_DIRECTION_SENTINEL' : '',
               verdict: applies ? verdict === 'uncertain' ? 'uncertain' : 'defect' : 'pass',
-              issues: applies ? [{ impact: verdict === 'detail' ? 'detail' : verdict === 'safety' ? 'safety' : 'continuity',
-                requirement: verdict === 'unbound' ? 'design:different_yard' : verdict === 'safety' ? 'safety' :
-                  verdict === 'duplicate_landmark' ? 'landmark_unique:bridge' : 'design:yard',
-                note: 'UNTRUSTED_NOTE_SENTINEL' }] : [] };
+              issues: applies ? requirements.map(requirement => ({ impact: verdict === 'detail' || verdict === 'scope_detail' ? 'detail' :
+                verdict === 'safety' ? 'safety' : 'continuity', requirement, note: 'UNTRUSTED_NOTE_SENTINEL' })) : [] };
           }),
         };
       } else {
@@ -154,7 +167,7 @@ async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
   };
   const recipe = createEngineNativeRecipe({ snapshot, db: {} as PrismaClient, storage: { put: denied, read: denied, sign: denied },
     ports: { fetch: denied, openAIKey: denied, anthropicKey: denied, image: denied } });
-  return { run: () => recipe(runtime), checkpoint, fresh, records, image, entities, locations, correction, child, companion };
+  return { run: () => recipe(runtime), checkpoint, fresh, records, image, entities, locations, correction, child, companion, guide };
 }
 const initial = ['sheet_entities_0', 'sheet_entities_0_qa', 'sheet_locations_0', 'sheet_locations_0_qa'];
 const steps = (plans: PreparedEngineCall[]) => plans.map(plan => plan.call.step);
@@ -329,5 +342,83 @@ describe('location landmark ownership in the actual native recipe', () => {
     expect(() => assertEnginePolicyCurrent(a, { ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(newPolicy) })).toThrow('engine_runtime_policy_changed');
     const plainAuthority = engineCustomerAuthority('synthetic_order', opts, hash('d'), newPolicy);
     expect(() => assertEnginePolicyCurrent(plainAuthority, env)).toThrow('engine_runtime_policy_changed');
+  });
+});
+
+describe('actor-free location drawing on the hosted native recipe', () => {
+  const drawing = (plan: PreparedEngineCall) => plan.wire as {
+    mode: string; references: string[]; body: { prompt: string; quality: string; complexity: string };
+  };
+
+  it.each([false, true])('redraws scope leakage from source with one fresh review (guide: %s)', async guide => {
+    const f = await fixture('scope_and_landmark', 'pass', { locationOnly: true, guide });
+    await expect(f.run()).rejects.toBe(handoffBoundary);
+    expect(steps(f.fresh)).toEqual([...initial, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW]);
+    const expectedReferences = f.guide ? [assetBytesSha256(f.guide)] : [];
+    const [first, redraw] = [f.fresh[2], f.fresh[4]].map(drawing);
+    for (const image of [first, redraw]) {
+      expect(image.references).toEqual(expectedReferences);
+      expect(image.mode).toBe(guide ? 'images.edit' : 'images.generate');
+      expect(image.body).toMatchObject({ quality: 'low', complexity: 'medium' });
+      expect(image.body.prompt).toContain('LANDMARK OWNERSHIP');
+      expect(image.body.prompt).not.toContain('approved character references');
+    }
+    expect(redraw.body.prompt).toContain('FOCUSED LOCATIONS REDRAW');
+    expect(redraw.body.prompt).toContain('Draw bridge only in yard, once and complete.');
+    expect(redraw.body.prompt).toContain('Exclude bell');
+    expect(redraw.body.prompt).not.toMatch(/first reference is the image to edit|REJECTED reference sheet|UNTRUSTED_/);
+    expect(drawing(f.fresh[0]).references).toEqual([f.child, f.companion].map(assetBytesSha256));
+    const review = f.fresh[5].wire as { body: { input: { content: { text: string }[] }[] } };
+    const reviewed = JSON.parse(review.body.input[0].content[0].text);
+    expect(reviewed.imageRoles.slice(-2)).toEqual(['canonical_child', 'canonical_companion']);
+    expect(reviewed.candidateSha).toBe(assetBytesSha256(f.correction));
+    expect(reviewed.contextSha).toBe(lastLocations().contextSha);
+    expect(lastLocations().attempts.map(a => a.status)).toEqual(['held', 'qa_supported']);
+    expect(f.records.get(HOSTED_LOCATIONS_REPAIR_PARENT)).toMatchObject({
+      rejectedSha: assetBytesSha256(f.locations), requirements: ['sheet_scope', 'landmark_unique:bridge'],
+    });
+  });
+
+  it('edits a local geography defect with the target and its guide', async () => {
+    const f = await fixture('material', 'pass', { locationOnly: true, guide: true });
+    await expect(f.run()).rejects.toBe(handoffBoundary);
+    const edit = drawing(f.fresh[4]);
+    expect(edit.references).toEqual([f.locations, f.guide!].map(assetBytesSha256));
+    expect(edit.body.prompt).toContain('FOCUSED SHEET EDIT');
+    expect(edit.body.prompt).toContain('The layout guide is an abstract spatial diagram.');
+    expect(edit.body.prompt).not.toContain('approved character references');
+  });
+
+  it('reuses the redraw after interruption and stops on repeated scope leakage', async () => {
+    const f = await fixture('scope', 'scope', { locationOnly: true, interruptBeforeRepairReview: true });
+    await expect(f.run()).rejects.toBe(invocationBoundary);
+    await expect(f.run()).rejects.toThrow(HOSTED_LOCATIONS_HELD);
+    expect(steps(f.fresh)).toEqual([...initial, HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW]);
+    expect(stages.meter).toHaveBeenCalledOnce();
+    expect(stages.pages).not.toHaveBeenCalled();
+    expect(f.checkpoint.locationsSheetHold).toMatchObject({ attempt: 1, reason: 'material', findings: [{ requirement: 'sheet_scope' }] });
+  });
+
+  it.each([['scope_detail', handoffBoundary], ['safety', HOSTED_LOCATIONS_HELD], ['wrong_candidate', HOSTED_LOCATIONS_HELD]] as const)(
+    'does not redraw a first verdict of %s', async (verdict, boundary) => {
+      const f = await fixture(verdict, 'pass', { locationOnly: true });
+      await expect(f.run()).rejects.toThrow(boundary);
+      expect(steps(f.fresh)).toEqual(initial);
+    });
+
+  it('binds the new transport to the opted-in locations drawing slots and rejects actor roles', async () => {
+    const f = await fixture('pass', 'pass', { locationOnly: true });
+    const { authority } = f.checkpoint;
+    const ports = { fetch: denied, openAIKey: denied, anthropicKey: denied, image: denied };
+    const input = (role: BookDesignReferenceRole) => ({ finalPrompt: 'Synthetic location', referenceMode: 'book_location_sheet' as const,
+      referenceRoles: [role], exactReferenceBytes: [f.child], referenceImages: [`data:image/png;base64,${f.child.toString('base64')}`] });
+    expect(() => prepareEngineImage(authority, 'sheet_locations_0', input('child_design_authority'), ports)).toThrow('Invalid explicit book design reference roles');
+    expect(() => prepareEngineImage(authority, HOSTED_LOCATIONS_EDIT, input('companion_design_authority'), ports)).toThrow('Invalid explicit book design reference roles');
+    expect(() => prepareEngineImage(authority, 'sheet_locations_0', input('rejected_edit_target'), ports)).toThrow('engine_locations_image_reference_scope');
+    expect(() => prepareEngineImage(authority, 'sheet_entities_0', input('location_layout_guide'), ports)).toThrow('engine_locations_image_reference_scope');
+    expect(() => prepareEngineImage(authority, HOSTED_LOCATIONS_EDIT, { finalPrompt: 'Legacy drawing' }, ports)).toThrow('engine_locations_image_reference_scope');
+    expect(() => prepareEngineImage({ ...authority, locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION }, 'sheet_locations_0',
+      input('location_layout_guide'), ports)).toThrow('engine_locations_image_reference_scope');
+    expect(engineOrderSteps(locationOnlyPolicy)).toEqual(engineOrderSteps(ownershipPolicy));
   });
 });

@@ -14,7 +14,7 @@ import { enginePolicyDigest, type EngineSpendPolicy } from '../platform-policy';
 import type { EnginePrivateStorage } from '../private-storage';
 import type { ReplayEvidence } from '../receipt-replay';
 import { LOCATIONS_PROOF_MAX_CAP_MICRO_USD, locationsProofClaimSha256, runLocationsSheetProof, type LocationsProofInput } from '../locations-sheet-proof';
-import { LOCATIONS_SHEET_DIRECTION } from '../hosted-locations-policy';
+import { LOCATIONS_SHEET_DIRECTION, LOCATIONS_SHEET_DIRECTION_V2 } from '../hosted-locations-policy';
 
 // C10-F2 (Codex): the paid proof runner must enforce its locations-only scope, its cap and one use of each claim before any provider call.
 // The order is fictional and settled by the real worker; the recipe is synthetic and every provider callback is a local fake.
@@ -101,6 +101,22 @@ async function harness() {
 }
 
 describe('locations-sheet proof boundary (C10-F2)', () => {
+  it('plans and claims a v2 locations proof under its own authority', async () => {
+    const h = await harness(); h.recipeFor(['sheet_locations_0', 'sheet_locations_0_qa', 'page_0_0']);
+    const version1 = h.settings();
+    const version2 = { ...version1, profile: { locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION_V2 } };
+    const priorPlan = await runLocationsSheetProof({ ...version1, mode: 'plan', live: undefined });
+    const newPlan = await runLocationsSheetProof({ ...version2, mode: 'plan', live: undefined });
+    expect(newPlan).toMatchObject({ stop: { at: 'unsettled_call', step: 'sheet_locations_0' }, spentMicroUsd: 0, liveSteps: [] });
+    expect(newPlan.authoritySha256).not.toBe(priorPlan.authoritySha256);
+    expect(h.execute).not.toHaveBeenCalled();
+    const result = await runLocationsSheetProof(version2);
+    expect(result).toMatchObject({ authoritySha256: newPlan.authoritySha256, liveSteps: ['sheet_locations_0', 'sheet_locations_0_qa'],
+      stop: { at: 'unsettled_call', step: 'page_0_0' } });
+    expect(result.attempts?.[0].wireSha256).toBe(newPlan.stop?.wireSha256);
+    expect(h.claims()).toHaveLength(2);
+  });
+
   it('dispatches at a cap equal to the full reservation and refuses one microUSD less before any provider call', async () => {
     const h = await harness(); h.recipeFor(['sheet_locations_0']);
     const r0 = h.reservation('sheet_locations_0');

@@ -5,8 +5,8 @@ export const HOSTED_LOCATIONS_EDIT = 'sheet_locations_1' as const;
 export const HOSTED_LOCATIONS_REVIEW = 'sheet_locations_1_qa' as const;
 export const HOSTED_LOCATIONS_REPAIR_PARENT = 'hosted_locations_repair_parent' as const;
 export const HOSTED_LOCATIONS_HELD = 'engine_hosted_locations_sheet_held' as const;
-/** See locations-sheet-direction-policy.ts (landmark ownership and neutral surfaces; absent: historical wires byte-identical). */
-export { LOCATIONS_SHEET_DIRECTION_VERSION as LOCATIONS_SHEET_DIRECTION } from '@/lib/personal-wizard/locations-sheet-direction-policy';
+export { LOCATIONS_SHEET_DIRECTION_VERSION as LOCATIONS_SHEET_DIRECTION, LOCATIONS_SHEET_DIRECTION_V2,
+  locationsSheetDirectionPolicySchema } from '@/lib/personal-wizard/locations-sheet-direction-policy';
 export const HOSTED_LOCATIONS_REPAIR_STEPS = [
   { id: HOSTED_LOCATIONS_EDIT, maximumMicroUsd: 650_000 },
   { id: HOSTED_LOCATIONS_REVIEW, maximumMicroUsd: 750_000 },

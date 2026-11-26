@@ -361,6 +361,7 @@ export function pictureBookLocationPrompt(
   design: SheetDesigns['locations'],
   entityDesign: SheetDesigns['entities'],
   repairRequirements?: readonly string[],
+  locationRender?: 'draw' | 'edit' | 'redraw',
 ) {
   const { locations, landmarks, props, referenceState } = design;
   const materialFunction = materialFunctionFromContext(design);
@@ -368,10 +369,14 @@ export function pictureBookLocationPrompt(
     entityId, attribute, initialValue,
   }));
   const excludedEntities = locationExclusionDescriptions(design, entityDesign).map(({ deferredDescriptions: _later, ...initial }) => initial);
+  const style = locationRender ? 'Use the watercolor technique described above for the terrain and fixed landmarks.'
+    : 'Use the approved character references for illustration style.';
+  const repair = locationRender === 'redraw' ? 'Draw a new sheet from the initial location data. Establish the fixed terrain and landmarks with empty space for anything that enters or changes later.'
+    : 'The first reference is the image to edit. Preserve its readable layout, labels, unaffected landmarks and watercolor style.';
   return `${STYLE_01_SHARED}
-Draw exactly ${locations.length} distinct establishing views in the initial story state, one for each location ID: ${locations.map(l => l.id).join(', ')}. Label each view only with its exact short location ID. Show the owned landmarks once in their proper view, with their source-defined material, parts, count and placement. Treat mentions of excluded entities in location descriptions as placement cues. Use the approved character references for illustration style. Keep the surroundings free of live actors, excluded entities, their effects and later events.
+Draw exactly ${locations.length} distinct establishing views in the initial story state, one for each location ID: ${locations.map(l => l.id).join(', ')}. Label each view only with its exact short location ID. Show the owned landmarks once in their proper view, with their source-defined material, parts, count and placement. Treat mentions of excluded entities in location descriptions as placement cues. ${style} Keep the surroundings free of live actors, excluded entities, their effects and later events.
 Make the physical relationships legible. Give nearby or touching features separate outlines, textures or negative space so the viewer can tell where one ends and the next begins. Show what is above, below, inside, attached, open or blocked with visible spatial cues. For a blocked route, show the obstacle between its two sides, what stops against it, and the distinct route beyond it in its specified state. If a path is recessed, show its edges and floor in the terrain. Give adjacent raised or projecting structures their own silhouette and contact points. Use a view that reveals the important relationship, with a simple background and room around it.
-${repairRequirements?.length ? `The first reference is the image to edit. Preserve its readable layout, labels, unaffected landmarks and watercolor style. Correct these requirements using the initial design data below: ${repairRequirements.join(', ')}. Make the corrected relationship easy to read without explanatory text. The other references establish style only.\n` : ''}
+${repairRequirements?.length ? `${repair} Correct these requirements using the initial design data below: ${repairRequirements.join(', ')}. Make the corrected relationship easy to read without explanatory text.${locationRender ? '' : ' The other references establish style only.'}\n` : ''}
 INITIAL DRAWING DATA: ${canonicalJson({ locations, landmarks, props, initialAttributes, stableAttachments: referenceState.stableAttachments,
     ...(materialFunction ? { materialFunction } : {}) })}${materialRenderPolicy(materialFunction)}
 EXCLUSIONS FOR RECOGNITION ONLY: ${canonicalJson(excludedEntities)}`;
@@ -395,6 +400,7 @@ export function pictureBookLocationCorrection(
   requirements: readonly string[],
   placements: readonly { entityId: string; relation: string; targetId: string }[],
   ownership?: typeof LOCATIONS_SHEET_DIRECTION_VERSION,
+  redraw = false,
 ) {
   const ids = [...new Set(requirements)];
   const owned = ownership === LOCATIONS_SHEET_DIRECTION_VERSION ? locationLandmarkOwnership(design, placements) : null;
@@ -402,16 +408,18 @@ export function pictureBookLocationCorrection(
   const exclusions = locationExclusionDescriptions(design, entityDesign);
   const lines = ids.map(id => {
     if (id === 'sheet_scope') {
+      if (redraw) return `Draw only fixed geography in its initial state. Leave space where the child, companion, and entity-owned designs belong later. Exclude ${exclusions.map(e => e.entityId).join(', ') || 'all entity-owned content'} and all later states, events and effects.`;
       return `Clear entity-owned content from both views. Remove these excluded designs wherever they appear: ${exclusions.map(e => e.entityId).join(', ')}. Keep their existing surrounding terrain and empty space. Clear any revealed event, track or effect that is absent from the initial design.`;
     }
     const [kind, name] = id.split(':');
     const location = design.locations.find(row => row.id === name);
     if (kind === 'design' && location) {
-      return `In ${location.id}, restore the missing fixed spatial cues in this location description: ${location.design} When the design calls for a view through an opening, show the prescribed visible feature inside the opening in its initial form. Use the same existing feature seen through the opening.`;
+      return `In ${location.id}, ${redraw ? 'include the fixed spatial cues' : 'restore the missing fixed spatial cues'} in this location description: ${location.design} When the design calls for a view through an opening, show the prescribed visible feature inside the opening in its initial form. Use the same existing feature seen through the opening.`;
     }
     if (kind === 'design' && neutral.has(name)) {
       // The source leaves its makeup open: the correction removes drawn construction instead of a generic re-check.
-      return `Repaint ${name} as a smooth plain form with soft even shading only. Remove every visible ${NEUTRAL_CONSTRUCTION}; keep its shape, size and placement.`;
+      return redraw ? `Draw ${name} as a smooth plain form with soft even shading. Omit visible ${NEUTRAL_CONSTRUCTION} and preserve its specified shape, size and placement.`
+        : `Repaint ${name} as a smooth plain form with soft even shading only. Remove every visible ${NEUTRAL_CONSTRUCTION}; keep its shape, size and placement.`;
     }
     const landmark = design.landmarks.find(row => row.id === name);
     // Under the policy the edit uses the same ownership decision as the first draw; it never re-derives an owner of its own.
@@ -428,6 +436,8 @@ export function pictureBookLocationCorrection(
     }
     return `Correct ${id} against the fixed drawing data. Preserve all other designs.`;
   });
+  if (redraw) return 'FOCUSED LOCATIONS REDRAW\n' + lines.join('\n') +
+    '\nKeep the source-defined view count, labels and spatial relationships. Use the specified watercolor technique throughout the new sheet.';
   return 'FOCUSED SHEET EDIT\n' + lines.join('\n') +
     '\nKeep the watercolor rendering and every readable spatial relationship already present, including the supply, obstruction, and continuation where specified. Keep the view count and labels. Repaint only what these instructions require.';
 }

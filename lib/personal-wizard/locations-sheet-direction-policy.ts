@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 /**
  * Prospective, explicitly selected by the hosted QA spend policy. Two derivations from the book's own data shape the hosted locations sheet
  * and its one focused edit:
@@ -8,3 +10,6 @@
  * Absent: the historical prompt and correction, byte-identical.
  */
 export const LOCATIONS_SHEET_DIRECTION_VERSION = 'locations-sheet-direction/v1' as const;
+/** Keep v1 geography, draw from location inputs alone, and redraw a materially contaminated sheet once. */
+export const LOCATIONS_SHEET_DIRECTION_V2 = 'locations-sheet-direction/v2' as const;
+export const locationsSheetDirectionPolicySchema = z.enum([LOCATIONS_SHEET_DIRECTION_VERSION, LOCATIONS_SHEET_DIRECTION_V2]);

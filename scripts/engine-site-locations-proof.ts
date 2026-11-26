@@ -23,7 +23,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { resolveEngineWizardOptions } from '../lib/engine-site/personal-orders';
 import { LOCATIONS_PROOF_MAX_CAP_MICRO_USD, LOCATIONS_PROOF_STEPS, runLocationsSheetProof } from '../lib/engine-site/locations-sheet-proof';
-import { LOCATIONS_SHEET_DIRECTION } from '../lib/engine-site/hosted-locations-policy';
+import { locationsSheetDirectionPolicySchema } from '../lib/engine-site/hosted-locations-policy';
 import { keyReader } from './personal-simple-book-reviewed-audition';
 
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
@@ -43,7 +43,7 @@ const inputSchema = z.object({
   mode: z.enum(['fidelity', 'plan', 'proof']),
   orderTotals: z.object({ logicalCalls: count, accountedMicroUsd: count }).strict(),
   priorCalls: z.array(z.object({ step, wireSha256: sha, resultAssetId: id }).strict()).max(64).optional(),
-  profile: z.object({ locationsSheetDirectionPolicy: z.literal(LOCATIONS_SHEET_DIRECTION) }).strict().optional(),
+  profile: z.object({ locationsSheetDirectionPolicy: locationsSheetDirectionPolicySchema }).strict().optional(),
   live: z.object({
     capMicroUsd: z.number().int().positive().max(LOCATIONS_PROOF_MAX_CAP_MICRO_USD),
     steps: z.array(z.enum(LOCATIONS_PROOF_STEPS)).min(1).max(LOCATIONS_PROOF_STEPS.length),

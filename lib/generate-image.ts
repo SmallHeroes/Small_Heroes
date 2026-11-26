@@ -245,6 +245,8 @@ export type GPTImageReferenceMode =
   | 'book_identity'
   /** Explicit, individually bound reference-sheet/edit roles, not full-page positions. */
   | 'book_design'
+  /** Locations only: optional layout diagram and, for a focused edit, the sheet being edited. */
+  | 'book_location_sheet'
   /** Prospective full-scene repair: first image is the rejected scene, never an identity authority. */
   | 'book_scene_edit'
   /** native-cde-book/v2 only: a scene render whose explicit, variable roles come from the frame's admitted reference set. */
@@ -267,6 +269,9 @@ const BOOK_DESIGN_ROLES: Record<BookDesignReferenceRole, string> = {
   location_scoped_authority: 'Approved design of ONLY the location(s) visible in this picture and the landmarks they contain. Preserve set geometry, landmark construction and topology; follow the scene camera, never the tile framing.',
   scene_continuity_reference: 'The SAME place one moment earlier in this book: comparison for the construction, part identity and layout of persistent structures, landmarks and props only. Apply only the declared changes; follow this page\'s camera, composition and actions. Not an identity or design authority; never copy its listed defects.',
 };
+const LOCATION_SHEET_REFERENCE_ORDERS: readonly (readonly BookDesignReferenceRole[])[] = [
+  [], ['location_layout_guide'], ['rejected_edit_target'], ['rejected_edit_target', 'location_layout_guide'],
+];
 /** native-cde-book/v2: the only admitted role sequences (optional roles in parentheses keep their order); the cap is the longest sequence. */
 export const SCENE_V2_MAX_REFERENCES = 5;
 const SCENE_V2_ORDER: Record<'book_scene_render' | 'book_scene_edit_v2', readonly { role: BookDesignReferenceRole; required: boolean }[]> = {
@@ -312,7 +317,7 @@ export interface GenerateGPTImageInput {
   referenceImages?: string[];
   /** How reference images are interpreted when using images.edit. Default: identity. */
   referenceMode?: GPTImageReferenceMode;
-  /** Mandatory per image in explicit book_design/book_scene_edit; forbidden in legacy modes. */
+  /** Mandatory per image in explicit book modes, forbidden in legacy modes. */
   referenceRoles?: readonly BookDesignReferenceRole[];
   /** Fail if referenceImages were requested but images.edit cannot run. */
   requireReferenceEdit?: boolean;
@@ -544,6 +549,9 @@ function resolveReferencePrefix(
   if (mode === 'book_design') return '[BOOK DESIGN REFERENCES - EXPLICIT ROLES]\n' +
     roles!.map((role, i) => `Image ${i + 1}: ${BOOK_DESIGN_ROLES[role]}`).join('\n') +
     '\nThese are the individual image roles. Follow the reference-design task below, not a photo/companion-count heuristic or a finished story scene. Do not add unrequested actors.\n[REFERENCE DESIGN TASK]\n';
+  if (mode === 'book_location_sheet') return '[LOCATION SHEET REFERENCES]\n' +
+    roles!.map((role, i) => `Image ${i + 1}: ${BOOK_DESIGN_ROLES[role]}`).join('\n') +
+    '\nUse these images only for their stated roles. Draw the fixed locations in their initial state.\n[LOCATION SHEET TASK]\n';
   if (mode === 'anchor_template') return STYLE01_ANCHOR_TEMPLATE_BASE_PREFIX;
   if (mode === 'anchor_template_photo_last') return STYLE01_ANCHOR_TEMPLATE_PHOTO_LAST_PREFIX;
   if (mode === 'anchor_photo_template_middle') return STYLE01_ANCHOR_PHOTO_TEMPLATE_MIDDLE_PREFIX;
@@ -580,15 +588,17 @@ export function planGPTImageRequest(
   const referenceMode: GPTImageReferenceMode = input.referenceMode ?? 'identity';
   // v2 modes carry their own cap (both the dry plan and actual dispatch plan here), never the environment default.
   const sceneV2 = isSceneV2Mode(referenceMode);
-  const referenceCountCap = sceneV2 ? SCENE_V2_MAX_REFERENCES : resolved.maxReferences;
+  const locationSheet = referenceMode === 'book_location_sheet';
+  const referenceCountCap = sceneV2 ? SCENE_V2_MAX_REFERENCES : locationSheet ? 2 : resolved.maxReferences;
   const orderedReferenceSources = references.slice(0, referenceCountCap);
   const roles = input.referenceRoles;
-  const explicitRoles = referenceMode === 'book_design' || referenceMode === 'book_scene_edit' || sceneV2;
+  const explicitRoles = referenceMode === 'book_design' || referenceMode === 'book_scene_edit' || sceneV2 || locationSheet;
   // Roles are validated against the full requested list, before any truncation could hide a role.
   if (explicitRoles ? (!Array.isArray(roles) || roles.length !== referenceCountRequested ||
-      roles.length === 0 || referenceCountRequested !== orderedReferenceSources.length ||
+      (!locationSheet && roles.length === 0) || referenceCountRequested !== orderedReferenceSources.length ||
       new Set(roles).size !== roles.length || Array.from(roles).some(r => !Object.prototype.hasOwnProperty.call(BOOK_DESIGN_ROLES, r)) ||
-      (sceneV2 ? !validSceneV2Roles(referenceMode, roles) : referenceMode === 'book_design'
+      (locationSheet ? !LOCATION_SHEET_REFERENCE_ORDERS.some(order => order.length === roles.length && order.every((role, i) => role === roles[i]))
+        : sceneV2 ? !validSceneV2Roles(referenceMode, roles) : referenceMode === 'book_design'
         ? roles.includes('scene_edit_target') || roles.some(r => r === 'entity_scoped_authority' || r === 'location_scoped_authority' || r === 'scene_continuity_reference') ||
           roles.includes('location_layout_guide') && roles.join('|') !== 'child_design_authority|companion_design_authority|location_layout_guide'
         : roles.join('|') !== 'scene_edit_target|child_design_authority|companion_design_authority|entity_design_authority')) : roles !== undefined) {

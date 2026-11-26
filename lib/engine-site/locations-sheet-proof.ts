@@ -8,7 +8,7 @@ import { canonicalHash } from '@/lib/canonical-json';
 import { authorityDigest, engineOrderAuthoritySchema, type EngineOrderAuthority } from './contract';
 import { engineUnusableResult, type EngineCheckpoint, type EngineProviderResult, type EngineRuntime, type PreparedEngineCall } from './durable-worker';
 import { engineErrorCode } from './failure-policy';
-import { HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW, LOCATIONS_SHEET_DIRECTION } from './hosted-locations-policy';
+import { HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW, locationsSheetDirectionPolicySchema } from './hosted-locations-policy';
 import { locationsProofLedgerRoot } from './locations-proof-ledger';
 import { createEngineNativeRecipe, type EngineNativeSheetObservation } from './native-recipe';
 import type { EnginePrivateStorage } from './private-storage';
@@ -106,7 +106,7 @@ const absolute = z.string().min(1).max(1024).refine(value => path.isAbsolute(val
 /** The scope and limits of a run, checked at the entry point before any evidence, recipe or provider is touched. */
 const scopeSchema = z.object({
   mode: z.enum(['fidelity', 'plan', 'proof']),
-  profile: z.object({ locationsSheetDirectionPolicy: z.literal(LOCATIONS_SHEET_DIRECTION) }).strict().optional(),
+  profile: z.object({ locationsSheetDirectionPolicy: locationsSheetDirectionPolicySchema }).strict().optional(),
   live: z.object({
     ports: z.custom<EngineProviderPorts>(value => !!value && typeof value === 'object' && typeof (value as { fetch?: unknown }).fetch === 'function'),
     capMicroUsd: z.number().int().positive().max(LOCATIONS_PROOF_MAX_CAP_MICRO_USD),
