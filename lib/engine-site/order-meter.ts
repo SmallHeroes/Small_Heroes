@@ -15,6 +15,8 @@ import {
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted } from './qa-order-policy';
 import { isStoryComparisonStep, STORY_COMPARISON_RETRY_SLOT, STORY_COMPARISON_STEPS } from './story-comparison-retry-policy';
 import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT, isNarrationPageStep } from './narration-retry-policy';
+import { HISTORICAL_STORY_STEPS, storyContinuationKey } from './story-continuation-policy';
+import { readStoryContinuationRecord, storyContinuationLedgerPin } from './story-continuation-record';
 
 const KINDS = {
   authority: 'engine_site_authority_v1', claim: 'engine_site_call_claim_v1', result: 'engine_site_call_result_v1',
@@ -44,6 +46,10 @@ const resultSchema = z.object({
 }).strict();
 export type EngineCallResult = z.infer<typeof resultSchema>;
 const unwrap = <T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> => z.object({ value: schema }).strict().parse(input).value;
+export function engineCallAuthorityDigest(authority: EngineOrderAuthority, step: string) {
+  return authority.storyContinuation && HISTORICAL_STORY_STEPS.includes(step)
+    ? authority.storyContinuation.parentAuthoritySha256 : authorityDigest(authority);
+}
 
 type LockedOrder = {
   id: string; status: string; deliveryHoldReason: string | null; manualReviewRequired: boolean;
@@ -79,6 +85,18 @@ async function assertDispatchable(tx: Tx, order: LockedOrder) {
 }
 
 async function requireAuthority(tx: Tx, authority: EngineOrderAuthority) {
+  if (authority.storyContinuation) {
+    const registered = await readStoryContinuationRecord(tx, authority.orderId);
+    if (!registered || authorityDigest(registered.authority) !== authorityDigest(authority))
+      engineSiteFail('engine_authority_missing_or_changed');
+    const original = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: authorityKey(authority.orderId) } });
+    const parent = original && unwrap(engineOrderAuthoritySchema, original.result);
+    if (!original || !parent || parent.storyContinuation || parent.orderId !== authority.orderId || original.orderId !== authority.orderId ||
+        original.kind !== KINDS.authority || original.payloadHash !== hashOperationPayload(parent) ||
+        authorityDigest(parent) !== authority.storyContinuation.parentAuthoritySha256)
+      engineSiteFail('engine_authority_missing_or_changed');
+    return;
+  }
   const receipt = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: authorityKey(authority.orderId) },
     select: { kind: true, orderId: true, payloadHash: true, result: true } });
   if (!receipt || receipt.kind !== KINDS.authority || receipt.orderId !== authority.orderId ||
@@ -125,6 +143,13 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   });
   const claims = new Map<string, z.infer<typeof claimSchema>>(), results = new Map<string, EngineCallResult>();
   const digest = authorityDigest(authority);
+  const continuation = authority.storyContinuation;
+  const historical: typeof rows = [];
+  const stepAuthority = (step: string, row: typeof rows[number]) => {
+    if (!continuation || !HISTORICAL_STORY_STEPS.includes(step)) return digest;
+    historical.push(row);
+    return continuation.parentAuthoritySha256;
+  };
   for (const row of rows) {
     // runAtomicOperation owns an unfilled receipt for the CURRENT fresh operation inside this transaction.
     if (row.operationKey === excludeClaimKey) continue;
@@ -132,17 +157,21 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
       const claim = unwrap(claimSchema, row.result);
       const call = callSchema.parse({ step: claim.step, wireSha256: claim.wireSha256, maximumMicroUsd: claim.maximumMicroUsd });
       const slot = authority.budget.steps.find(step => step.id === call.step);
-      if (row.operationKey !== callKey(authority.orderId, claim.step, 'claim') || claim.authoritySha256 !== digest ||
-          row.payloadHash !== hashOperationPayload({ authoritySha256: digest, ...call }) ||
+      const expected = stepAuthority(claim.step, row);
+      if (row.operationKey !== callKey(authority.orderId, claim.step, 'claim') || claim.authoritySha256 !== expected ||
+          row.payloadHash !== hashOperationPayload({ authoritySha256: expected, ...call }) ||
           !slot || call.maximumMicroUsd !== slot.maximumMicroUsd || claims.has(claim.step)) engineSiteFail('engine_claim_corrupt');
       claims.set(claim.step, claim);
     } else {
       const result = unwrap(resultSchema, row.result);
-      if (row.operationKey !== callKey(authority.orderId, result.step, 'result') || result.authoritySha256 !== digest ||
+      if (row.operationKey !== callKey(authority.orderId, result.step, 'result') || result.authoritySha256 !== stepAuthority(result.step, row) ||
           row.payloadHash !== hashOperationPayload(result) || results.has(result.step)) engineSiteFail('engine_result_corrupt');
       results.set(result.step, result);
     }
   }
+  if (continuation && (storyContinuationLedgerPin(historical) !== continuation.parentLedgerSha256 ||
+      HISTORICAL_STORY_STEPS.some(step => !results.get(step)?.completed || results.get(step)?.estimatedMicroUsd === null ||
+        !results.get(step)?.privateResultAssetId))) engineSiteFail('engine_story_continuation_parent_ledger_changed');
   if ([...results.values()].some(result => claims.get(result.step)?.wireSha256 !== result.wireSha256)) {
     engineSiteFail('engine_result_without_claim');
   }
@@ -226,12 +255,17 @@ export async function reserveEngineCall(db: PrismaClient, input: {
   const digest = authorityDigest(authority), invocationId = randomUUID();
   const slot = authority.budget.steps.find(step => step.id === call.step);
   // A caller cannot lower a claim below the approved worst-case reserve to squeeze in more calls.
-  if (!slot || call.maximumMicroUsd !== slot.maximumMicroUsd) engineSiteFail('engine_step_not_authorized');
+  if (!slot || call.maximumMicroUsd !== slot.maximumMicroUsd || authority.storyContinuation && HISTORICAL_STORY_STEPS.includes(call.step))
+    engineSiteFail('engine_step_not_authorized');
   const key = callKey(authority.orderId, call.step, 'claim');
   const claim = await runAtomicOperation(db, {
     operationKey: key, orderId: authority.orderId, kind: KINDS.claim,
     payloadHash: hashOperationPayload({ authoritySha256: digest, ...call }),
-    beforeReceipt: async tx => { await assertDispatchable(tx, await lockOrder(tx, authority.orderId)); await requireAuthority(tx, authority); },
+    beforeReceipt: async tx => {
+      await assertDispatchable(tx, await lockOrder(tx, authority.orderId)); await requireAuthority(tx, authority);
+      if (!authority.storyContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: storyContinuationKey(authority.orderId) } }))
+        engineSiteFail('engine_story_continuation_parent_closed');
+    },
     run: async tx => {
       const state = await snapshot(tx, authority, key, call);
       if (state.blocked) engineSiteFail('engine_previous_call_unresolved_or_failed');
@@ -299,6 +333,13 @@ export async function readEngineCallResult(db: PrismaClient, authority: EngineOr
   return db.$transaction(async tx => {
     await lockOrder(tx, authority.orderId); await requireAuthority(tx, authority);
     const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(authority.orderId, step, 'result') } });
-    return row ? unwrap(resultSchema, row.result) : null;
+    if (!row) return null;
+    const result = unwrap(resultSchema, row.result);
+    if (authority.storyContinuation) {
+      const expected = engineCallAuthorityDigest(authority, step);
+      if (row.kind !== KINDS.result || row.orderId !== authority.orderId || result.step !== step || result.authoritySha256 !== expected ||
+          row.payloadHash !== hashOperationPayload(result)) engineSiteFail('engine_result_binding');
+    }
+    return result;
   });
 }

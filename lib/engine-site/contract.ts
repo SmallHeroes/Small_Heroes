@@ -18,6 +18,8 @@ import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/
 import { SOURCE_CONCURRENCY_VERSION } from '@/lib/personal-wizard/storyboard-source-concurrency';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { storyContentRepairPolicySchema } from '@/lib/personal-wizard/story-content-repair-policy';
+import { STORY_CONTENT_REPAIR_RANGE_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
+import { HISTORICAL_STORY_STEPS, STORY_CONTINUATION_STEPS, storyContinuationAuthoritySchema } from './story-continuation-policy';
 import { ENGINE_STORY_REPAIR_SLOTS } from './story-content-repair-policy';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
@@ -100,6 +102,7 @@ export const engineOrderAuthoritySchema = z.object({
   storyComparisonPolicy: z.literal(STORY_COMPARISON_IMPACT_V1).optional(),
   /** Prospective QA orders reserve one editor and fresh evidence under the same order meter. */
   storyContentRepairPolicy: storyContentRepairPolicySchema.optional(),
+  storyContinuation: storyContinuationAuthoritySchema.optional(),
   storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
   savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: such holds park. */
@@ -144,9 +147,18 @@ export const engineOrderAuthoritySchema = z.object({
   if (value.storyComparisonPolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyComparisonPolicy'], message: 'story_comparison_current_engine_only' });
   if (value.storyContentRepairPolicy && (!current || value.storyComparisonPolicy !== STORY_COMPARISON_IMPACT_V1 ||
-      value.budget.maximumCalls < value.budget.steps.length || ENGINE_STORY_REPAIR_SLOTS.some(step =>
+      value.budget.maximumCalls < value.budget.steps.length || (value.storyContinuation ? STORY_CONTINUATION_STEPS : ENGINE_STORY_REPAIR_SLOTS).some(step =>
         !value.budget.steps.some(slot => slot.id === step.id && slot.maximumMicroUsd === step.maximumMicroUsd))))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyContentRepairPolicy'], message: 'story_content_repair_bundle_incomplete' });
+  if (value.storyContinuation && (!current || value.storyContentRepairPolicy !== STORY_CONTENT_REPAIR_RANGE_POLICY ||
+      value.storyComparisonOutputRetryPolicy !== undefined || value.budget.maximumCalls !== 121 || value.budget.maximumMicroUsd !== 12_000_000 ||
+      value.storyContinuation.scope.firstPage >= value.storyContinuation.scope.lastPage || value.storyContinuation.scope.lastPage > value.narrativePages ||
+      HISTORICAL_STORY_STEPS.some(step => !value.budget.steps.some(slot => slot.id === step)) ||
+      value.budget.steps.some(slot => slot.id.startsWith('story_') && !HISTORICAL_STORY_STEPS.includes(slot.id) &&
+        !STORY_CONTINUATION_STEPS.some(step => step.id === slot.id))))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyContinuation'], message: 'story_continuation_bundle_incomplete' });
+  if (!value.storyContinuation && value.budget.steps.some(slot => STORY_CONTINUATION_STEPS.some(step => step.id === slot.id)))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyContinuation'], message: 'story_continuation_slots_unbound' });
   const comparisonRetrySlot = value.budget.steps.find(slot => slot.id === STORY_COMPARISON_RETRY_SLOT.id);
   if (value.storyComparisonOutputRetryPolicy
     ? !current || value.storyComparisonPolicy !== STORY_COMPARISON_IMPACT_V1 || value.budget.maximumCalls < value.budget.steps.length ||

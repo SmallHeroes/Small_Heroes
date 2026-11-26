@@ -1,21 +1,27 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { engineTestDb } from './engine-test-db';
 import { loadEngineOrderSnapshot, startEnginePersonalJob } from '../personal-jobs';
-import type { EngineSpendPolicy } from '../platform-policy';
+import { assertEnginePolicyCurrent, enginePolicyDigest, type EngineSpendPolicy } from '../platform-policy';
 import { parseEngineCheckpoint, runEngineDurableInvocation, type EngineRuntime } from '../durable-worker';
 import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
-import { syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
+import { syntheticEngineActivationEnv, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
 import { ENGINE_STORY_COMPARISON_RETRY_HELD, ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID } from '../contract';
 import { readQaStoryReadings } from '../qa-story-readings';
-import { assertEngineStoryRepairLineage, prepareEngineStorySource } from '../story-preparation';
+import { assertEngineStoryRepairLineage, planHeldStoryContinuation, prepareEngineStorySource } from '../story-preparation';
 import { ENGINE_REPAIRED_STORY_READINGS, ENGINE_STORY_REPAIR_EDITOR } from '../story-content-repair-policy';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from '../story-comparison-retry-policy';
-import { inspectEngineOrderMeter, readEngineCallResult } from '../order-meter';
+import { inspectEngineOrderMeter, readEngineCallResult, reserveEngineCall } from '../order-meter';
 import { STORY_CONTENT_REPAIR_POLICY, STORY_CONTENT_REPAIR_RANGE_POLICY, storyRepairPages,
   type StoryRepairRange } from '@/lib/personal-wizard/story-content-repair-policy';
 import type { SimpleEditorGuidance } from '@/lib/personal-wizard/simple-story-engine';
-import { HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION } from '@/lib/personal-wizard/simple-story-source';
+import { HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION, HOSTED_CONTINUED_SIMPLE_SOURCE_VERSION } from '@/lib/personal-wizard/simple-story-source';
+import { canonicalHash } from '@/lib/canonical-json';
+import { confirmEngineQaFakePayment, matchesEngineQaQueuePayment } from '../qa-fake-payment';
+import { activateEngineStoryContinuation } from '../story-continuation';
+import { readStoryContinuationRecord, storyContinuationLedgerPin } from '../story-continuation-record';
+import { STORY_CONTINUATION_EDITOR, STORY_CONTINUATION_READINGS, STORY_CONTINUATION_VERSION } from '../story-continuation-policy';
+import { readQaSettledResult } from '../qa-storyboard-reviews';
 import { prepareCurrentPersonalStoryboard } from '@/lib/personal-wizard/storyboard';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
@@ -77,8 +83,9 @@ const FINAL_SUMMARY = 'Synthetic final-only reading with no findings.', COMPARIS
 type ComparisonOutcome = 'complete' | 'max_output_tokens' | 'content_filter' | 'unknown_cost';
 type RepairScenario = { finalFinding?: 'meaningful' | 'polish'; repair?: 'scoped' | 'unchanged' | 'out_of_scope';
   stayHeld?: boolean; pauseForEditor?: boolean; comparisons?: ComparisonOutcome[];
-  affectedRange?: StoryRepairRange; editablePages?: number[]; repairPage?: number };
+  affectedRange?: StoryRepairRange; editablePages?: number[]; repairPage?: number; continuation?: 'pass' | 'hold' | 'outside' };
 const FIX = 'דיני הנהנה כשתמר החזירה לה את הציור.';
+const RANGE_FIX = 'הן התחילו לרקוד סביב שולחן הציורים.';
 function finalFinding(packet: Packet, severity: 'meaningful' | 'polish') {
   return { severity, kind: 'issue', criterion: 'Show the brief response that resolves the central misunderstanding.',
     explanation: 'The response that leads to the shared game belongs in this scene.', original: [],
@@ -99,6 +106,12 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
     ['qa_fake:synthetic_order', s.parent.id, 'dad_v2', orderId]);
   await s.pg.query('UPDATE "Order" SET "paymentProvider"=$1, "paymeTransactionId"=NULL, data=data || $2::jsonb WHERE id=$3',
     ['qa_fake', JSON.stringify({ storySourceHash: qa.inputSha256, selectedVoice: 'dad_v2', paymentId: 'qa_fake:synthetic_order' }), orderId]);
+  const originalDispatch = { version: 'vercel-qa-queue/v1' as const, policySha256: enginePolicyDigest(policy), deploymentId: 'dpl_syntheticOld' };
+  if (scenario?.continuation) {
+    await s.pg.exec('ALTER TABLE "Order" ADD COLUMN "checkoutAttemptToken" text, ADD COLUMN "checkoutAttemptAt" timestamptz');
+    await s.pg.query('UPDATE "Order" SET status=$1,"paymentProvider"=NULL,"paymentId"=NULL WHERE id=$2', ['pending_payment', orderId]);
+    await confirmEngineQaFakePayment(s.db, orderId, s.parent.id, originalDispatch);
+  }
   await startEnginePersonalJob(s.db, orderId, policy);
   const loaded = await loadEngineOrderSnapshot(s.db, orderId);
 
@@ -130,7 +143,8 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
       const inspected = JSON.parse(body.input) as { packetDigest: string; packet: Packet };
       snapshots.push(inspected);
       const { packetDigest, packet } = inspected;
-      const findings = scenario?.finalFinding && (!repairPosts || scenario.stayHeld) && packet.manuscript
+      const keepHeld = scenario?.stayHeld && (!scenario.continuation || !packet.storyRepairScope || scenario.continuation === 'hold');
+      const findings = scenario?.finalFinding && (!repairPosts || keepHeld) && packet.manuscript
         ? [{ ...finalFinding(packet, scenario.finalFinding),
           ...(packet.storyRepairScope ? { affectedRange: scenario.affectedRange ?? null } : {}) }] : [];
       output = packet.manuscript ? { packetDigest, summary: FINAL_SUMMARY, findings }
@@ -154,6 +168,16 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
       const input = JSON.parse(body.input);
       if (input.editablePages) {
         repairPosts++;
+        if (repairPosts === 2 && scenario?.continuation) {
+          expect(input.editablePages).toEqual([3, 4, 5, 6]);
+          expect(input.draft.pages[4].text).toContain(FIX);
+          const revised = { ...input.draft, pages: input.draft.pages.map((page: { text: string }) => ({ text: page.text })) };
+          revised.pages[5].text += ` ${RANGE_FIX}`;
+          if (scenario.continuation === 'outside') revised.pages[0].text += ' תוכן נעול השתנה.';
+          revised.editorChanges = input.readerObservations.findings.map((finding: { id: string }) => `${finding.id} changed: Synthetic range edit.`);
+          return json({ id: `resp_synthetic_${responses++}`, model: 'gpt-6.1-sol', service_tier: 'default', status: 'completed',
+            usage: { input_tokens: 100, output_tokens: 100 }, output_text: JSON.stringify(revised) });
+        }
         expect(input.editablePages).toEqual(scenario?.editablePages ?? [5]);
         expect(input.readerObservations.findings).toHaveLength(1);
         const edited = story('editor');
@@ -181,19 +205,108 @@ async function heldOrder(policy: EngineSpendPolicy, comparisonRows: Reviewer, co
     admitted = result;
     await runtime.advance('native');
   };
-  let result: Awaited<ReturnType<typeof runEngineDurableInvocation>> | undefined;
-  for (let hop = 0; hop < 16 && result?.kind !== 'held' && !admitted; hop++)
-    result = await runEngineDurableInvocation(s.db, orderId, { storage, executor: 'chunk', recipe, assertAdmission: async () => {} });
+  async function drive(assertAdmission: (authority: EngineRuntime['checkpoint']['authority']) => Promise<void> = async () => {}) {
+    let result: Awaited<ReturnType<typeof runEngineDurableInvocation>> | undefined;
+    for (let hop = 0; hop < 16 && result?.kind !== 'held' && !admitted; hop++)
+      result = await runEngineDurableInvocation(s.db, orderId, { storage, executor: 'chunk', recipe, assertAdmission });
+    return { result, admitted };
+  }
+  const first = await drive();
   const storageSpy = vi.fn(() => storage);
   const read = (actor = s.parent.id, origin = syntheticQaOrigin) => readQaStoryReadings(s.db, storageSpy, orderId, actor, origin);
   const rowsNow = async () => ({ order: await s.db.order.findUnique({ where: { id: orderId } }),
     job: await s.db.generationJob.findUnique({ where: { orderId } }) });
-  return { ...s, result, admitted, fetch, read, storage, storageSpy, objects, rowsNow, snapshots, repairPosts, repairPolls, comparisonBodies,
+  return { ...s, ...first, fetch, read, storage, storageSpy, objects, rowsNow, snapshots, repairPosts, repairPolls, comparisonBodies,
+    originalDispatch, ports, loaded, drive,
     comparisonAnswer: () => comparisonAnswer,
     checkpoint: async () => parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId } }))!.pipelineCache) };
 }
 const admittedFinal = { step: 'story_final_review', status: 'admitted', summary: FINAL_SUMMARY, citationCorrected: false, findings: [] };
 const quote = (u: Unit) => ({ pageNumber: 5, quote: u.text });
+
+describe('a single protected continuation on the existing held order', () => {
+  async function fixture(continuation: 'pass' | 'hold' | 'outside') {
+    const run = await heldOrder(repairEnabled, () => [], undefined, { finalFinding: 'meaningful', repair: 'scoped', stayHeld: true, continuation });
+    expect(run.result).toMatchObject({ kind: 'held', code: ENGINE_STORY_READING_HELD });
+    const checkpoint = await run.checkpoint(), { order } = await run.rowsNow();
+    const ledger = () => run.db.atomicOperationReceipt.findMany({ where: { orderId,
+      kind: { in: ['engine_site_call_claim_v1', 'engine_site_call_result_v1'] } } });
+    const history = await ledger(), reject = (): never => { throw Error('no_provider_or_write_in_plan'); };
+    const dry = await planHeldStoryContinuation({ checkpoint, signal: new AbortController().signal, check() {},
+      async result(step) { return await readQaSettledResult(run.db, () => run.storage, orderId, checkpoint, step) ?? reject(); },
+      call: reject, load: reject, save: reject, advance: reject }, run.loaded.snapshot,
+    { fetch: reject, openAIKey: reject, anthropicKey: reject }, { firstPage: 3, lastPage: 6 });
+    const latestPolicy = { ...rangeRepairEnabled, sourceRevision: 'b'.repeat(40) };
+    const grant = { version: STORY_CONTINUATION_VERSION, orderId, sourceRevision: latestPolicy.sourceRevision,
+      parentAuthoritySha256: canonicalHash(checkpoint.authority), parentCheckpointSha256: canonicalHash(checkpoint),
+      parentLedgerSha256: storyContinuationLedgerPin(history), originalPaymentSha256: canonicalHash(run.originalDispatch),
+      expectedDeliveryFence: order!.deliveryFenceVersion, targetSourceSha256: dry.sourceSha256, editorInputSha256: dry.inputSha256,
+      approvedReviewSha256: '1'.repeat(64), scope: { firstPage: 3, lastPage: 6 }, expiresAt: Date.now() + 60_000 };
+    const configure = (value: typeof grant = grant) => vi.stubEnv('ENGINE_SITE_QA_STORY_CONTINUATION', JSON.stringify(value));
+    for (const [key, value] of Object.entries(syntheticEngineActivationEnv())) vi.stubEnv(key, value);
+    vi.stubEnv('ENGINE_SITE_SPEND_POLICY', JSON.stringify(latestPolicy));
+    vi.stubEnv('ENGINE_SITE_SOURCE_REVISION', latestPolicy.sourceRevision);
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticNew');
+    vi.stubEnv('GENERATION_SECRET', 'synthetic_queue_only');
+    configure();
+    const activate = (actor = run.parent.id, origin = syntheticQaOrigin) => activateEngineStoryContinuation(run.db, () => run.storage, orderId, actor, origin);
+    return { ...run, ledger, history, grant, configure, activate, checkpointBefore: checkpoint, dry };
+  }
+
+  it('pins old receipts and payment and runs one fresh editor and two reviews through the SQL meter', async () => {
+    const run = await fixture('pass');
+    await expect(run.activate('different_parent')).rejects.toMatchObject({ code: 'engine_story_continuation_unavailable' });
+    await expect(run.activate(run.parent.id, 'https://different.example.invalid')).rejects.toMatchObject({ code: 'engine_story_continuation_unavailable' });
+    const beforePosts = run.fetch.mock.calls.length;
+    run.configure({ ...run.grant, editorInputSha256: '2'.repeat(64) });
+    await expect(run.activate()).rejects.toMatchObject({ code: 'engine_story_continuation_plan_changed' });
+    expect(await readStoryContinuationRecord(run.db, orderId)).toBeNull();
+    expect(run.fetch.mock.calls).toHaveLength(beforePosts);
+    run.configure();
+    const start = await run.activate();
+    expect(await run.activate()).toEqual(start);
+    run.configure({ ...run.grant, scope: { firstPage: 2, lastPage: 6 } });
+    await expect(run.activate()).rejects.toMatchObject({ code: 'engine_story_continuation_already_used' });
+    run.configure();
+    expect(await matchesEngineQaQueuePayment(run.db, orderId, start.dispatch)).toBe(true);
+    expect(await run.ledger()).toEqual(run.history);
+    const registered = await readStoryContinuationRecord(run.db, orderId);
+    expect(registered?.parentCheckpoint).toEqual(run.checkpointBefore);
+    expect((await run.checkpoint()).calls).toEqual(run.checkpointBefore.calls);
+    const oldAttempt = { step: 'story_author', wireSha256: run.checkpointBefore.calls.story_author.wireSha256,
+      maximumMicroUsd: run.checkpointBefore.authority.budget.steps.find(slot => slot.id === 'story_author')!.maximumMicroUsd };
+    await expect(reserveEngineCall(run.db, { authority: run.checkpointBefore.authority, call: oldAttempt })).rejects.toMatchObject({ code: 'engine_story_continuation_parent_closed' });
+    const result = await run.drive(async authority => assertEnginePolicyCurrent(authority));
+    expect(result.result).toMatchObject({ kind: 'progress', phase: 'native' });
+    expect(run.fetch.mock.calls.length - beforePosts).toBe(3);
+    expect(result.admitted?.source.simpleSource.version).toBe(HOSTED_CONTINUED_SIMPLE_SOURCE_VERSION);
+    expect(result.admitted?.source.manuscript.pages[4].text).toContain(FIX);
+    expect(result.admitted?.source.manuscript.pages[5].text).toContain(RANGE_FIX);
+    expect(result.admitted?.source.accounting.providerCalls).toBe(4);
+    const cp = await run.checkpoint();
+    expect(Object.keys(cp.calls).filter(step => !run.checkpointBefore.calls[step]).sort())
+      .toEqual([STORY_CONTINUATION_EDITOR, ...Object.values(STORY_CONTINUATION_READINGS)].sort());
+    expect(await inspectEngineOrderMeter(run.db, cp.authority)).toMatchObject({ logicalCalls: 10, pendingCalls: 0, blocked: false });
+    const keys = new Set(run.history.map(row => row.operationKey));
+    expect(storyContinuationLedgerPin((await run.ledger()).filter(row => keys.has(row.operationKey)))).toBe(run.grant.parentLedgerSha256);
+  });
+
+  it.each([['hold', ENGINE_STORY_READING_HELD, 3], ['outside', ENGINE_STORY_CONTENT_REPAIR_REFUSED, 1]] as const)(
+    'ends a %s continuation without dispatching downstream or granting another continuation', async (caseType, code, calls) => {
+      const run = await fixture(caseType);
+      const before = run.fetch.mock.calls.length;
+      await run.activate();
+      const result = await run.drive(async authority => assertEnginePolicyCurrent(authority));
+      expect(result.result).toMatchObject({ kind: 'held', code, operatorParked: true });
+      expect(result.admitted).toBeUndefined();
+      expect(run.fetch.mock.calls.length - before).toBe(calls);
+      expect((await run.activate()).runnable).toBe(false);
+      expect((await run.checkpoint()).calls.initial_storyboard).toBeUndefined();
+      if (caseType === 'hold') expect(await run.read()).toContainEqual(expect.objectContaining({
+        step: STORY_CONTINUATION_READINGS.final_review, status: 'admitted', findings: expect.arrayContaining([expect.objectContaining({ blocks: true })]),
+      }));
+    });
+});
 
 describe('source-bound story repair ranges', () => {
   it('admits an edit on an uncited spread of a material sequence, then gates that edit with two fresh readings', async () => {

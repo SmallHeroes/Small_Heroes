@@ -36,6 +36,7 @@ const qualityHoldCopy: Partial<Record<string, { title: string; reason: string; r
 const readingLabels: Record<QaStoryReading['step'], string> = {
   story_final_review: 'ביקורת הסיפור הסופי', story_comparison: 'השוואה בין הטיוטה לעריכה',
   story_repair_final_review: 'ביקורת הסיפור אחרי התיקון', story_repair_comparison: 'השוואה לפני ואחרי תיקון התוכן',
+  story_continuation_final_review: 'ביקורת הסיפור אחרי עריכת הרצף', story_continuation_comparison: 'השוואה לפני ואחרי עריכת הרצף',
 };
 const severityLabels: Record<string, string> = { blocking: 'חוסם', meaningful: 'משמעותי', polish: 'ליטוש' };
 const kindLabels: Record<string, string> = { issue: 'בעיה', preference: 'העדפה', improvement: 'שיפור', remaining_problem: 'בעיה שנשארה', new_regression: 'נסיגה בעריכה' };
@@ -65,6 +66,7 @@ function StopDiagnosisDetails({diagnosis}:{diagnosis?:StopDiagnosis|null}){
 type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];holdSha256:string;canResume:boolean;resumeBlockedReason?:string|null;holdReason:string;code:string|null;caseId:string|null;
   qualityHoldDomain:'story'|'storyboard'|'illustration'|null;
   pageHold?: SavedPageHold;
+  storyContinuationScope?: { firstPage: number; lastPage: number };
   diagnosis?:StopDiagnosis|null;
   storyboardReviews?: QaStoryboardReview[]; storyReadings?: QaStoryReading[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
@@ -91,6 +93,20 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       .then(async r => { if (!r.ok) throw Error('denied'); setData(await r.json()); }).catch(() => { if (!abort.signal.aborted) setMessage('אין גישה לבדיקה, או שהספר טרם מוכן.'); });
     return () => abort.abort();
   }, [orderId]);
+  async function continueStory() {
+    if (busy || data?.kind !== 'infrastructure' || !data.storyContinuationScope) return;
+    setBusy(true);
+    setMessage('בודקים את הטקסט ואת הקבלות מההרצה הקודמת…');
+    try {
+      const result = await fetch(`/api/engine-site/v1/review/${encodeURIComponent(orderId)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'continue_story' }),
+      });
+      if (!result.ok) throw Error('continuation_unavailable');
+      window.location.assign(`/personal/orders/${encodeURIComponent(orderId)}`);
+    } catch {
+      setMessage('לא התקבל אישור שהתור התחיל. אפשר לבדוק את מצב ההזמנה ולנסות שוב את אותה פעולת המשך.');
+    } finally { setBusy(false); }
+  }
   async function act(decision: 'approve' | 'reject' | 'off' | 'required' | 'resume' | 'fail') {
     if (!data || data.kind==='payment_proof' || !reason.trim() || busy) return; setBusy(true); setMessage('');
     const policy = decision === 'off' || decision === 'required';
@@ -144,6 +160,9 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
   if(data?.kind==='infrastructure' && data.qualityHoldDomain==='story')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
     <h1>{holdCopy?.title ?? 'הסיפור דורש בדיקה'}</h1>{notices}<p role="status">{message}</p>
     <p>{holdCopy?.reason ?? 'המנוע עצר בשלב הכנת הסיפור.'} העצירה קרתה לפני לוח האיורים. חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
+    {data.storyContinuationScope && <p><button disabled={busy} onClick={() => void continueStory()}>
+      המשך מאושר לכפולות {data.storyContinuationScope.firstPage}–{data.storyContinuationScope.lastPage}
+    </button></p>}
     {data.storyReadings?.length ? data.storyReadings.map(reading =>
       <details key={reading.step} open>
         <summary>{readingLabels[reading.step]}</summary>

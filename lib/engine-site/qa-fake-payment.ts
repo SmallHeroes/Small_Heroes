@@ -6,16 +6,30 @@ import { engineSiteFail, ENGINE_SITE_PROTOCOL } from './contract';
 import { engineSiteCheckoutPricing } from './offer';
 import { assertEnginePrivateDatabase } from './private-assets';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaFakePaymentId, engineQaScope, isEngineQaOrder } from './qa-order-policy';
+import { readStoryContinuationRecord } from './story-continuation-record';
 
 const QUEUE_PAYMENT_KIND = 'engine_site_qa_queue_payment_v1';
 const queuePaymentKey = (orderId: string) => `engine-site/v1/${orderId}/qa-queue-payment`;
 const queuePaymentHash = (orderId: string, dispatch: EngineQaQueueBinding) => canonicalHash({ orderId, dispatch });
 
+export async function originalEngineQaQueuePayment(db: Pick<PrismaClient, 'atomicOperationReceipt'>, orderId: string) {
+  const row = await db.atomicOperationReceipt.findUnique({ where: { operationKey: queuePaymentKey(orderId) } });
+  if (!row || row.orderId !== orderId || row.kind !== QUEUE_PAYMENT_KIND) return null;
+  const binding = row.result as EngineQaQueueBinding | null;
+  if (!binding || binding.version !== 'vercel-qa-queue/v1' || !/^dpl_[A-Za-z0-9]+$/.test(binding.deploymentId) ||
+      !/^[a-f0-9]{64}$/.test(binding.policySha256) || row.payloadHash !== queuePaymentHash(orderId, binding)) return null;
+  return binding;
+}
+
 export async function matchesEngineQaQueuePayment(db: Pick<PrismaClient, 'atomicOperationReceipt'>, orderId: string, dispatch: EngineQaQueueBinding | null) {
   const receipt = await db.atomicOperationReceipt.findUnique({ where: { operationKey: queuePaymentKey(orderId) } });
   if (!dispatch) return receipt === null;
-  return receipt?.orderId === orderId && receipt.kind === QUEUE_PAYMENT_KIND &&
-    receipt.payloadHash === queuePaymentHash(orderId, dispatch) && canonicalHash(receipt.result) === canonicalHash(dispatch);
+  if (receipt?.orderId === orderId && receipt.kind === QUEUE_PAYMENT_KIND &&
+      receipt.payloadHash === queuePaymentHash(orderId, dispatch) && canonicalHash(receipt.result) === canonicalHash(dispatch)) return true;
+  const continuation = await readStoryContinuationRecord(db, orderId);
+  if (!continuation || canonicalHash(continuation.dispatch) !== canonicalHash(dispatch)) return false;
+  const original = await originalEngineQaQueuePayment(db, orderId);
+  return original !== null && canonicalHash(original) === continuation.authority.storyContinuation?.originalPaymentSha256;
 }
 
 /**
@@ -38,7 +52,8 @@ export async function confirmEngineQaFakePayment(db: PrismaClient, orderId: stri
     if (order.paymentProvider === ENGINE_QA_FAKE_PROVIDER && engineOrderPaymentAccepted(order, order.wizardSession?.sessionId) &&
         ['paid', 'generating', 'ready', 'needs_human_qa', 'failed'].includes(order.status)) {
       // Retrying a failed enqueue cannot attach a new deployment/authority to an existing payment.
-      if (!await matchesEngineQaQueuePayment(tx, orderId, dispatch)) engineSiteFail('engine_qa_queue_payment_binding');
+      if (dispatch ? canonicalHash(await originalEngineQaQueuePayment(tx, orderId)) !== canonicalHash(dispatch) :
+          !await matchesEngineQaQueuePayment(tx, orderId, null)) engineSiteFail('engine_qa_queue_payment_binding');
       return { status: 'already_paid' as const, orderId };
     }
     if (!['draft', 'pending_payment'].includes(order.status) || order.paymentProvider !== null && order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER ||

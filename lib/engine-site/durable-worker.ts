@@ -30,6 +30,7 @@ export const ENGINE_QA_QUEUE_BUDGET_MS = 720_000;
 const MARGIN_MS = 45_000;
 const checkpointSchema = z.object({
   version: z.literal('engine-site-job/v1'), authority: engineOrderAuthoritySchema,
+  storyParentAuthority: engineOrderAuthoritySchema.optional(),
   ownerId: z.string().min(1), draftId: z.string().min(1), snapshotSha256: z.string().length(64),
   phase: z.enum(['story', 'native', 'materialize', 'accept', 'held', 'operator', 'done']),
   progressAt: z.number().int().positive().optional(),
@@ -43,7 +44,12 @@ const checkpointSchema = z.object({
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
   outputs: z.record(z.string().uuid()), waiting: z.object({ step: z.string(), requiredMs: z.number() }).strict().nullable(),
-}).strict();
+}).strict().superRefine(({ authority, storyParentAuthority }, ctx) => {
+  if (authority.storyContinuation ? !storyParentAuthority || storyParentAuthority.storyContinuation ||
+      storyParentAuthority.orderId !== authority.orderId ||
+      authorityDigest(storyParentAuthority) !== authority.storyContinuation.parentAuthoritySha256 : storyParentAuthority !== undefined)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyParentAuthority'], message: 'story_continuation_parent_changed' });
+});
 export type EngineCheckpoint = z.infer<typeof checkpointSchema>;
 export type EngineProviderResult = { output: unknown; raw: unknown; estimatedMicroUsd: number | null;
   usage?: { inputTokens: number; outputTokens: number }; model?: string; usable?: boolean; responsesOutputLimit?: true;

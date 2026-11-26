@@ -9,10 +9,11 @@ import { loadEngineOrderSnapshot } from './personal-jobs';
 import type { EnginePrivateStorage } from './private-storage';
 import type { EngineProviderPorts } from './provider-plans';
 import { qaHeldOperatorCheckpoint, readQaSettledResult } from './qa-storyboard-reviews';
-import { readEngineStoryRepair, readEngineStorySource, type EngineStoryReadingOutcome } from './story-preparation';
+import { planHeldStoryContinuation, readEngineStoryContinuation, readEngineStoryRepair, readEngineStorySource, type EngineStoryReadingOutcome } from './story-preparation';
 import { ENGINE_REPAIRED_STORY_READINGS, ENGINE_STORY_READINGS, ENGINE_STORY_REPAIR_EDITOR } from './story-content-repair-policy';
+import { STORY_CONTINUATION_EDITOR, STORY_CONTINUATION_READINGS } from './story-continuation-policy';
 
-const STEPS = [...Object.values(ENGINE_STORY_READINGS), ...Object.values(ENGINE_REPAIRED_STORY_READINGS)];
+const STEPS = [...Object.values(ENGINE_STORY_READINGS), ...Object.values(ENGINE_REPAIRED_STORY_READINGS), ...Object.values(STORY_CONTINUATION_READINGS)];
 /** A resolved citation: the page and the exact source text the engine's compiler checked (after any citation correction). */
 type Reference = { pageNumber: number; quote: string };
 export type QaStoryReadingFinding = { severity: string; kind: string; criterion: string; explanation: string;
@@ -46,7 +47,8 @@ function settledReceiptReplay(db: PrismaClient, storage: () => EnginePrivateStor
       await plan.admitSaved?.(result);
       return result;
     },
-    async load() { return unavailable(); }, async result() { return unavailable(); },
+    async load() { return unavailable(); },
+    async result(step) { return await readQaSettledResult(db, storage, orderId, checkpoint, step) ?? unavailable(); },
     async save() { unavailable(); }, async advance() { unavailable(); },
   };
 }
@@ -66,11 +68,20 @@ export async function readQaStoryReadings(db: PrismaClient, storage: () => Engin
     const loaded = await loadEngineOrderSnapshot(db, orderId);
     if (loaded.inputSha256 !== cp.authority.requestSha256) unavailable();
     const runtime = settledReceiptReplay(db, storage, orderId, cp);
+    if (cp.authority.storyContinuation) {
+      const archived = await planHeldStoryContinuation(runtime, loaded.snapshot, NO_PROVIDER, cp.authority.storyContinuation.scope);
+      outcomes = [...archived.original.outcomes, ...archived.parent.outcomes];
+      if (cp.calls[STORY_CONTINUATION_EDITOR]?.resultAssetId) {
+        const fresh = await readEngineStoryContinuation(runtime, loaded.snapshot, NO_PROVIDER).catch(() => null);
+        if (fresh) outcomes = [...outcomes, ...fresh.outcomes];
+      }
+    } else {
     const original = await readEngineStorySource(runtime, loaded.snapshot, NO_PROVIDER);
     outcomes = original.outcomes;
     if (cp.calls[ENGINE_STORY_REPAIR_EDITOR]?.resultAssetId) {
       const repaired = await readEngineStoryRepair(runtime, loaded.snapshot, NO_PROVIDER, original).catch(() => null);
       if (repaired) outcomes = [...outcomes, ...repaired.outcomes];
+    }
     }
   } catch {
     outcomes = [];

@@ -6,7 +6,8 @@ import type { PersonalWizardOptions } from './options';
 import { canonicalJson } from './request-acceptance';
 import { comparableText } from './contract';
 import { preparePersonalStory } from './story-writer';
-import { personalStoryPlanSchema, personalManuscriptSchema, personalStoryResultSchema, personalSimpleRepairResultSchema, type PersonalStoryResult, type StoryUsage } from './story-contract';
+import { personalStoryPlanSchema, personalManuscriptSchema, personalStoryResultSchema, personalSimpleRepairResultSchema,
+  personalSimpleContinuationResultSchema, type PersonalStoryResult, type StoryUsage } from './story-contract';
 import { measureStoryText } from './story-text-metrics';
 import { personalCompanionVisual } from './personal-companions';
 import { companionAppearanceStateAuthorityIssues } from '../companion-appearance-state';
@@ -373,7 +374,7 @@ const digest = (value: unknown) => createHash('sha256').update(canonicalJson(val
 
 /** Into the existing writer result contract; the page map becomes the descriptive plan. */
 export function compileSimpleStory(prepared: PreparedSimpleStory, story: SimpleStoryDraft, accounting: PersonalStoryResult['accounting'],
-  repairedDiagnostic = false): PersonalStoryResult {
+  repairedDiagnostic: boolean | 'continuation' = false): PersonalStoryResult {
   const { accepted, brief } = prepared;
   const plan = personalStoryPlanSchema.parse({ requestId: accepted.requestId, title: story.title, childGoal: story.childGoal,
     companionWant: story.companionWant, comicPromise: story.comicPromise,
@@ -382,7 +383,9 @@ export function compileSimpleStory(prepared: PreparedSimpleStory, story: SimpleS
   const planDigest = digest(plan);
   const manuscript = personalManuscriptSchema.parse({ requestId: accepted.requestId, planDigest, title: story.title,
     pages: story.pages.map((page, i) => ({ pageNumber: i + 1, text: page.text })) });
-  return (repairedDiagnostic ? personalSimpleRepairResultSchema : personalStoryResultSchema).parse({ status: 'manuscript_preview', requestId: accepted.requestId, manuscript, plan, planDigest,
+  const schema = repairedDiagnostic === 'continuation' ? personalSimpleContinuationResultSchema :
+    repairedDiagnostic ? personalSimpleRepairResultSchema : personalStoryResultSchema;
+  return schema.parse({ status: 'manuscript_preview', requestId: accepted.requestId, manuscript, plan, planDigest,
     displayPages: brief.displayPages, characterDigest: brief.companion.characterDigest, containsFixtureData: accepted.containsFixtureData,
     editorialStatus: 'pending_product_review', runtimeEligible: false, accounting });
 }

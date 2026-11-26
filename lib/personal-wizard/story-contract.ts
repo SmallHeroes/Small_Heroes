@@ -109,4 +109,9 @@ export const personalSimpleRepairResultObjectSchema = personalStoryResultObjectS
     usage: personalStoryResultObjectSchema.shape.accounting.shape.usage.max(3).length(3) }),
 });
 export const personalSimpleRepairResultSchema = personalSimpleRepairResultObjectSchema.superRefine(assertStoryResultBinding);
+export const personalSimpleContinuationResultObjectSchema = personalSimpleRepairResultObjectSchema.extend({
+  accounting: personalSimpleRepairResultObjectSchema.shape.accounting.extend({ providerCalls: z.literal(4),
+    usage: personalStoryResultObjectSchema.shape.accounting.shape.usage.max(4).length(4) }),
+});
+export const personalSimpleContinuationResultSchema = personalSimpleContinuationResultObjectSchema.superRefine(assertStoryResultBinding);
 export type PersonalStoryResult = z.infer<typeof personalStoryResultSchema>;

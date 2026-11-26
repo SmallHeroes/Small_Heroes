@@ -92,7 +92,7 @@ async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy
     }
     if (gate.status === 'busy' || gate.status === 'retry_scheduled') return BACKOFF_SECONDS;
     if (gate.status !== 'dispatch') return null;
-  } else if (engineAbsoluteDeadlineExpired(job.createdAt)) {
+  } else if (engineAbsoluteDeadlineExpired(new Date(checkpoint.authority.storyContinuation?.activatedAt ?? job.createdAt.getTime()))) {
     const fault = await recordEngineInfrastructureFault(db, id, 'fulfillment', Error('engine_qa_queue_acceptance_deadline'));
     return ['retry_scheduled', 'busy'].includes(fault.status) ? BACKOFF_SECONDS : null;
   }

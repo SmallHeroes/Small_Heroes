@@ -10,10 +10,10 @@ import {
 import { storyboardRepairFindings, type StoryboardRepairFinding } from '@/lib/personal-wizard/storyboard-repair';
 import type { CalibrationIssue } from '@/lib/personal-wizard/storyboard-calibration';
 import type { StoryboardReviewIssue } from '@/lib/personal-wizard/storyboard-review-impact';
-import { authorityDigest, ENGINE_STORYBOARD_HELD } from './contract';
+import { ENGINE_STORYBOARD_HELD } from './contract';
 import { CUSTOMER_STORYBOARD_REPAIR_STEPS } from './current-engine-policy';
 import { parseEngineCheckpoint, type EngineProviderResult } from './durable-worker';
-import { readEngineCallResult } from './order-meter';
+import { engineCallAuthorityDigest, readEngineCallResult } from './order-meter';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope } from './qa-order-policy';
@@ -84,7 +84,7 @@ export async function readQaSettledResult(db: PrismaClient, storage: () => Engin
       isStoryComparisonStep(step) && settled?.comparisonOutputLimit === true;
     if (!call?.settled || !settled || (!settled.completed && !comparisonOutputLimit) || !settled.privateResultAssetId ||
         settled.privateResultAssetId !== call.resultAssetId || settled.wireSha256 !== call.wireSha256 ||
-        settled.step !== step || settled.authoritySha256 !== authorityDigest(cp.authority) ||
+        settled.step !== step || settled.authoritySha256 !== engineCallAuthorityDigest(cp.authority, step) ||
         settled.estimatedMicroUsd === null) return null;
     const asset = await loadEnginePrivateAsset(db, settled.privateResultAssetId);
     if (asset.kind !== 'receipt' || asset.orderId !== orderId || asset.ownerId !== cp.ownerId ||

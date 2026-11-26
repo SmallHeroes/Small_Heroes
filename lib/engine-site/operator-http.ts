@@ -8,7 +8,7 @@ import { engineFulfillmentEnabled, decideEngineBook, type EngineFulfillmentPorts
 import { readEngineLaunchPolicy, changeEngineLaunchPolicy } from './launch-policy';
 import { readEngineOperatorHistory } from './operator-review-store';
 import { operatorDecisionDigest, policyDigest } from './delivery-gate';
-import { identifierSchema, digestSchema, ENGINE_STORYBOARD_HELD } from './contract';
+import { identifierSchema, digestSchema, ENGINE_STORYBOARD_HELD, ENGINE_STORY_READING_HELD } from './contract';
 import { readQaStoryboardReviews } from './qa-storyboard-reviews';
 import { readQaStoryReadings } from './qa-story-readings';
 import { readQaSavedPageHold } from './qa-saved-page';
@@ -16,6 +16,10 @@ import { readEngineInfrastructureReview,decideEngineInfrastructure,infrastructur
 import {listEngineOperatorNotices} from './operator-notices';
 import {assertEnginePrivateDatabase} from './private-assets';
 import {clearEnginePaymentProofRefusal,dismissEnginePaymentNotice,paymentNoticeDismissSchema} from './payment-proof-alert';
+import { activateEngineStoryContinuation, configuredStoryContinuationGrant } from './story-continuation';
+import { readStoryContinuationRecord } from './story-continuation-record';
+import { engineQaScope } from './qa-order-policy';
+const storyContinuationCommand = z.object({ action: z.literal('continue_story') }).strict();
 const decisionSchema = z.object({ expectedBookSha256: digestSchema, expectedPreviousDecisionSha256: digestSchema.nullable(),
   expectedPolicySha256: digestSchema, idempotencyKey: identifierSchema, decision: z.enum(['approve', 'reject']), reason: z.string().trim().min(1).max(500) }).strict();
 const policyCommand = z.object({ idempotencyKey: identifierSchema, expectedPolicySha256: digestSchema, mode: z.enum(['required', 'off']),
@@ -43,6 +47,16 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
     }
     if (req.method === 'POST') {
       const body=await readEngineJson(req,8192);
+      if (body && typeof body === 'object' && 'action' in body && body.action === 'continue_story') {
+        storyContinuationCommand.parse(body);
+        const started = await activateEngineStoryContinuation(ports.db, ports.storage, orderId, actorId, req.nextUrl.origin);
+        if (started.runnable) {
+          const { enqueueEngineQaOrder } = await import('./qa-queue');
+          try { await enqueueEngineQaOrder(orderId, started.dispatch, started.epoch); }
+          catch { return NextResponse.json({ error: 'engine_qa_queue_unavailable' }, { status: 503, headers }); }
+        }
+        return NextResponse.json({ status: 'continuation_recorded', next: `/personal/orders/${encodeURIComponent(orderId)}` }, { headers });
+      }
       if(body&&typeof body==='object'&&'action' in body&&body.action==='dismiss_payment_notice'){
         await assertEnginePrivateDatabase(ports.db);return NextResponse.json(await dismissEnginePaymentNotice(ports.db,orderId,paymentNoticeDismissSchema.parse(body),actorId),{headers});}
       if(body&&typeof body==='object'&&'action' in body)return NextResponse.json(await decideEngineInfrastructure(ports.db,orderId,
@@ -62,7 +76,11 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
       const pageHold = infrastructure.qualityHoldDomain === 'illustration'
         ? await readQaSavedPageHold(ports.db, ports.storage, orderId, actorId, req.nextUrl.origin).catch(() => undefined)
         : undefined;
-      return NextResponse.json({ ...infrastructure, paymentCases, storyboardReviews, storyReadings, pageHold }, { headers });
+      const qa = engineQaScope();
+      const grant = infrastructure.code === ENGINE_STORY_READING_HELD && actorId === qa?.parentId &&
+        req.nextUrl.origin === qa.origin ? configuredStoryContinuationGrant(orderId) : null;
+      const storyContinuationScope = grant && !await readStoryContinuationRecord(ports.db, orderId) ? grant.scope : undefined;
+      return NextResponse.json({ ...infrastructure, paymentCases, storyboardReviews, storyReadings, pageHold, storyContinuationScope }, { headers });
     }
     let context:Awaited<ReturnType<typeof loadEngineReaderBook>>;
     try{context=await loadEngineReaderBook(ports.db,ports.storage(),orderId);}catch(error){if(paymentCases.length)return NextResponse.json({kind:'payment_proof',orderId,cases:paymentCases},{headers});throw error;}

@@ -6,7 +6,8 @@ export const ENGINE_REPAIRED_STORY_READINGS = {
 } as const;
 export const ENGINE_STORY_REPAIR_EDITOR = 'story_repair_editor' as const;
 export type EngineStoryReadingStep = typeof ENGINE_STORY_READINGS[keyof typeof ENGINE_STORY_READINGS] |
-  typeof ENGINE_REPAIRED_STORY_READINGS[keyof typeof ENGINE_REPAIRED_STORY_READINGS];
+  typeof ENGINE_REPAIRED_STORY_READINGS[keyof typeof ENGINE_REPAIRED_STORY_READINGS] |
+  typeof import('./story-continuation-policy').STORY_CONTINUATION_READINGS[keyof typeof import('./story-continuation-policy').STORY_CONTINUATION_READINGS];
 
 export const ENGINE_STORY_REPAIR_SLOTS = [
   ENGINE_STORY_REPAIR_EDITOR,

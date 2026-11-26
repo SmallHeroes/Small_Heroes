@@ -8,10 +8,11 @@ import type { PersonalWizardOptions } from '@/lib/personal-wizard/options';
 import { prepareSimpleStory,writeSimpleStory } from '@/lib/personal-wizard/simple-story-engine';
 import { SIMPLE_CHILD_MOMENTUM_EXPERIENCE } from '@/lib/personal-wizard/simple-story-experience';
 import { SIMPLE_WRITING_ROLES } from '@/lib/personal-wizard/simple-writing-roles';
-import { createRepairedSimpleStorySource, HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION, prepareSimpleStoryRepair,
+import { createRepairedSimpleStorySource, HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION, HOSTED_CONTINUED_SIMPLE_SOURCE_VERSION, prepareSimpleStoryRepair,
   simpleStoryReadingPackets, simpleStoryFindingIsMaterial, SimpleStorySourceError,
   type CurrentSimpleStoryResult } from '@/lib/personal-wizard/simple-story-source';
-import { STORY_CONTENT_REPAIR_RESERVE_MICRO_USD } from '@/lib/personal-wizard/story-content-repair-policy';
+import { STORY_CONTENT_REPAIR_POLICY, STORY_CONTENT_REPAIR_RANGE_POLICY, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD,
+  type StoryRepairRange } from '@/lib/personal-wizard/story-content-repair-policy';
 import { causalSourceReviewPacket,compileCausalSourceReadingWithCorrection,CausalExperimentError } from '@/lib/personal-wizard/story-causal-experiment';
 import { runSimpleStoryboardDiagnostic } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { personalBookProviderPayload,decodePersonalBookProviderOutput,BookProviderError } from '@/lib/personal-wizard/book-openai';
@@ -39,6 +40,7 @@ import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD} 
 import type {SimpleStoryboardDiagnosticCall} from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { enginePreparationContracts } from './storyboard-concurrency-policy';
 import { isCurrentCustomerEngine, usesTypedCustomerCorrections } from './current-engine-policy';
+import { HISTORICAL_STORY_STEPS, STORY_CONTINUATION_EDITOR, STORY_CONTINUATION_READINGS, STORY_CONTINUATION_STEPS } from './story-continuation-policy';
 
 export type StorySnapshot={request:ReviewedPersonalBookRequest;options:PersonalWizardOptions};
 export const engineStoryboardSupported=(status:string)=>['review_supported','review_supported_with_notes'].includes(status);
@@ -90,8 +92,10 @@ export type EngineStoryReadingOutcome={step:EngineStoryReadingStep}&(
 export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:StorySnapshot,ports:EngineProviderPorts,db?:PrismaClient){
  // The story writer's and source compiler's refusal of a saved answer, outside any call, is named (failure-policy), never a transient retry.
  return engineRefusalOutsideCalls(runtime,ENGINE_STORY_PREPARATION_REFUSED,async runtime=>{
- const original = await readEngineStorySource(runtime, snapshot, ports);
- const {source,outcomes} = await readEngineStoryRepair(runtime, snapshot, ports, original, db) ?? original;
+ const {source,outcomes} = runtime.checkpoint.authority.storyContinuation
+   ? await readEngineStoryContinuation(runtime, snapshot, ports, db)
+   : await readEngineStorySource(runtime, snapshot, ports).then(async original =>
+     await readEngineStoryRepair(runtime, snapshot, ports, original, db) ?? original);
  // A settled answer the strict compiler refuses is the same decision on every replay: a quality hold, never an infrastructure retry.
  const readings=outcomes.map(outcome=>outcome.status==='admitted'?outcome.reading:engineSiteFail(ENGINE_STORY_READING_INVALID));
  if(readings.some(reading=>reading.findings.some(simpleStoryFindingIsMaterial)))engineSiteFail(ENGINE_STORY_READING_HELD);
@@ -149,7 +153,7 @@ async function callStoryReading(runtime: EngineRuntime, step: EngineStoryReading
 }
 
 async function readStoryCandidate(runtime: EngineRuntime, snapshot: StorySnapshot, ports: EngineProviderPorts,
-  source: CurrentSimpleStoryResult, steps: typeof ENGINE_STORY_READINGS | typeof ENGINE_REPAIRED_STORY_READINGS) {
+  source: CurrentSimpleStoryResult, steps: typeof ENGINE_STORY_READINGS | typeof ENGINE_REPAIRED_STORY_READINGS | typeof STORY_CONTINUATION_READINGS) {
  const authority = runtime.checkpoint.authority, outcomes: EngineStoryReadingOutcome[] = [];
  // Each reading uses the order's pinned comparison policy and the candidate it will gate.
  const packets = simpleStoryReadingPackets(snapshot.request, source, snapshot.options, authority.storyComparisonPolicy, authority.storyContentRepairPolicy);
@@ -229,11 +233,79 @@ export async function readEngineStoryRepair(runtime: EngineRuntime, snapshot: St
   return readStoryCandidate(runtime, snapshot, ports, repaired.source, ENGINE_REPAIRED_STORY_READINGS);
 }
 
+/** The historical path can only read the seven already-settled results. Its old plans are reconstructed byte for byte. */
+export async function planHeldStoryContinuation(runtime: EngineRuntime, snapshot: StorySnapshot, ports: EngineProviderPorts,
+  scope: StoryRepairRange) {
+  const authority = runtime.checkpoint.storyParentAuthority ?? runtime.checkpoint.authority;
+  if (authority.storyContinuation || authority.storyContentRepairPolicy !== STORY_CONTENT_REPAIR_POLICY)
+    engineSiteFail('engine_story_continuation_parent_changed');
+  const originalRuntime: EngineRuntime = { ...runtime, checkpoint: { ...runtime.checkpoint, authority, storyParentAuthority: undefined },
+    async call(plan) {
+      const { step, wireSha256 } = plan.call, saved = runtime.checkpoint.calls[step];
+      plan.revalidate?.();
+      if (!HISTORICAL_STORY_STEPS.includes(step) || !saved?.settled || !saved.resultAssetId ||
+          saved.wireSha256 !== wireSha256 || canonicalHash(plan.wire) !== wireSha256)
+        engineSiteFail('engine_story_continuation_parent_wire_changed');
+      const result = await runtime.result(step);
+      if (result.estimatedMicroUsd === null || result.usable === false) engineSiteFail('engine_story_continuation_parent_result_changed');
+      await plan.admitSaved?.(result);
+      return result;
+    } };
+  const original = await readEngineStorySource(originalRuntime, snapshot, ports);
+  const parent = await readEngineStoryRepair(originalRuntime, snapshot, ports, original);
+  const readings = parent?.outcomes.flatMap(outcome => outcome.status === 'admitted' ? [outcome.reading] : []) ?? [];
+  if (!parent || readings.length !== 2 || !readings.some(reading => reading.findings.some(simpleStoryFindingIsMaterial)))
+    engineSiteFail('engine_story_continuation_parent_not_held');
+  const ready = prepareSimpleStoryRepair(snapshot.request, parent.source, readings, snapshot.options,
+    STORY_CONTENT_REPAIR_RANGE_POLICY, scope);
+  return { ...ready, original, parent, sourceSha256: canonicalHash(parent.source), inputSha256: canonicalHash(JSON.parse(ready.call.input)) };
+}
+
+export async function readEngineStoryContinuation(runtime: EngineRuntime, snapshot: StorySnapshot, ports: EngineProviderPorts, db?: PrismaClient) {
+  const { authority, storyParentAuthority, calls } = runtime.checkpoint, binding = authority.storyContinuation;
+  if (!binding || !storyParentAuthority || canonicalHash(storyParentAuthority) !== binding.parentAuthoritySha256)
+    engineSiteFail('engine_story_continuation_parent_changed');
+  const ready = await planHeldStoryContinuation(runtime, snapshot, ports, binding.scope);
+  if (ready.sourceSha256 !== binding.targetSourceSha256 || ready.inputSha256 !== binding.editorInputSha256)
+    engineSiteFail('engine_story_continuation_plan_changed');
+  if (!calls[STORY_CONTINUATION_EDITOR]) {
+    if (!db) engineSiteFail('engine_story_content_repair_meter_required');
+    const meter = await inspectEngineOrderMeter(db, authority);
+    const reserve = STORY_CONTINUATION_STEPS.reduce((total, slot) => total + slot.maximumMicroUsd, 0);
+    if (meter.blocked || meter.logicalCalls + STORY_CONTINUATION_STEPS.length > authority.budget.maximumCalls ||
+        meter.accountedMicroUsd + reserve > authority.budget.maximumMicroUsd)
+      throw Object.assign(new EngineSiteError(ENGINE_STORY_CONTENT_REPAIR_REFUSED),
+        { cause: new EngineSiteError('engine_story_content_repair_budget') });
+  }
+  const plan = prepareEngineResponse(authority, STORY_CONTINUATION_EDITOR, prepareSolWritingWire(ready.call).payload,
+    value => ready.call.schema.parse(value), ports);
+  const answer = await runtime.call(plan);
+  try {
+    const { source } = createRepairedSimpleStorySource(snapshot.request, ready.parent.source, ready.readings, engineSolStoryEditorRecord(answer),
+      snapshot.options, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD / 1e6, STORY_CONTENT_REPAIR_RANGE_POLICY, binding.scope);
+    return await readStoryCandidate(runtime, snapshot, ports, source, STORY_CONTINUATION_READINGS);
+  } catch (error) {
+    if (error instanceof SimpleStorySourceError && !runtime.signal.aborted)
+      throw Object.assign(new EngineSiteError(ENGINE_STORY_CONTENT_REPAIR_REFUSED), { cause: error });
+    throw error;
+  }
+}
+
 /** A saved repaired source reaches illustration only on the same authority with its settled fresh readings. */
 export function assertEngineStoryRepairLineage(runtime: EngineRuntime, source: unknown) {
-  const simpleSource = (source as { simpleSource?: { version?: string; repair?: { policy?: unknown } } } | null)?.simpleSource;
-  if (simpleSource?.version !== HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION) return;
+  const simpleSource = (source as { simpleSource?: { version?: string; repair?: { policy?: unknown; prior?: unknown; continuationRange?: unknown } } } | null)?.simpleSource;
   const { authority, calls } = runtime.checkpoint;
+  if (authority.storyContinuation || simpleSource?.version === HOSTED_CONTINUED_SIMPLE_SOURCE_VERSION) {
+    const binding = authority.storyContinuation;
+    if (!binding || simpleSource?.version !== HOSTED_CONTINUED_SIMPLE_SOURCE_VERSION ||
+        simpleSource.repair?.policy !== STORY_CONTENT_REPAIR_RANGE_POLICY ||
+        canonicalHash(simpleSource.repair?.prior ?? null) !== binding.targetSourceSha256 ||
+        canonicalHash(simpleSource.repair?.continuationRange ?? null) !== canonicalHash(binding.scope) ||
+        [STORY_CONTINUATION_EDITOR, ...Object.values(STORY_CONTINUATION_READINGS)].some(step => !calls[step]?.settled || !calls[step]?.resultAssetId))
+      engineSiteFail('engine_story_content_repair_lineage');
+    return;
+  }
+  if (simpleSource?.version !== HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION) return;
   if (!authority.storyContentRepairPolicy || authority.storyContentRepairPolicy !== simpleSource.repair?.policy ||
     [ENGINE_STORY_REPAIR_EDITOR, ...Object.values(ENGINE_REPAIRED_STORY_READINGS)].some(step => !calls[step]?.settled || !calls[step]?.resultAssetId))
     engineSiteFail('engine_story_content_repair_lineage');

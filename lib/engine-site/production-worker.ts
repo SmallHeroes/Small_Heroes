@@ -9,6 +9,7 @@ import { engineSiteFail } from './contract';
 import { createEngineMaterializer } from './materialize';
 import { engineFulfillmentEnabled, reconcileEngineBook, failEngineOrder, engineSiteOrigin } from './fulfillment';
 import { assertEnvSeparation, assertProdGenerationAllowed } from '@/lib/generation-chunked/env-separation-guard';
+import { engineAbsoluteDeadlineExpired } from './execution-deadlines';
 
 export async function startProductionPersonalJob(db: PrismaClient, orderId: string) {
   const policy = configuredEngineSpendPolicy();
@@ -59,6 +60,8 @@ async function runWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 
     assertAdmission: async authority => {
       assertEnginePolicyCurrent(authority);
       if (authority.requestSha256 !== loaded.inputSha256) engineSiteFail('engine_worker_input_changed');
+      if (authority.storyContinuation && (!queued || engineAbsoluteDeadlineExpired(new Date(authority.storyContinuation.activatedAt))))
+        engineSiteFail('engine_story_continuation_deadline');
     } });
   // The paid worker lease is released before free acceptance/publication takes its Order/policy locks.
   if (engineFulfillmentEnabled()) {
