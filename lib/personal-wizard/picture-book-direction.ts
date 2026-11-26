@@ -123,19 +123,38 @@ function subjectRef(t: readonly string[], j: number): Referent {
   if (!isWord(s) || PRONOUN.has(s) || DET.has(s) || STOP.has(s)) return 'contested';
   return PART.has(s) && !ownedPart(t, k) ? 'contested' : 'foreign';
 }
+// Prepositions whose phrase modifies a subject or the viewpoint ("the stone bridge at the bend", "from this angle"); `with` is not one: it
+// introduces its own subject ("with the mill gate out of view").
+const MODIFIER_PREP = set('at from in on near by of beside behind under over above below along across around inside within through toward towards beyond past opposite outside into onto upon among amid between alongside');
 /**
- * Who a camera cue at `j` (an off-frame phrase or a visibility predicate) is about, read back over auxiliaries and negations: the
- * landmark (its marker, an opening attached to it, or a token of its bound noun phrase), another named object (`foreign`), or a pronoun or
- * no stated object (`contested`: "keep it out of frame", "keep out of frame"). `negated` is set when a negation was crossed.
+ * Who a camera cue at `j` (an off-frame phrase or a visibility predicate) is about, read back over auxiliaries and negations to its
+ * subject, skipping prepositional modifiers on the way ("the stone bridge at the bend", "which from this angle"):
+ * - `landmark`: its marker, an ambiguous mention, an opening attached to it, or a token of its bound noun phrase;
+ * - `foreign`: only on affirmative evidence of another subject: another landmark's label, or a noun phrase that opens with a determiner or
+ *   carries a possessive owner ("the mill gate", "the mill yard's doorway"), with no possessive pronoun and no bare opening;
+ * - `contested`: anything else (a pronoun, "which", no stated object, a bare word).
+ * `effective` is the direction the cue asks for once a crossed negation is applied: an off-frame phrase under negation asks for
+ * visibility ("make sure it is not out of frame") and a negated visibility asks for off-frame ("it is never visible").
  */
 function cameraReferent(t: readonly string[], j: number, bound: ReadonlySet<number> = new Set()) {
   let k = j - 1, negated = false;
   while (k >= 0 && (AUX.has(t[k]) || NEGATION.has(t[k]))) { negated = negated || NEGATION.has(t[k]); k -= 1; }
-  const s = t[k];
-  const ref: 'landmark' | Referent = s === LANDMARK || s === AMBIGUOUS || bound.has(k) || (PART.has(s) && (t[k - 1] === LANDMARK || t[k - 1] === AMBIGUOUS))
-    ? 'landmark' : s === OTHER ? 'foreign' : !isWord(s) || PRONOUN.has(s) || DET.has(s) || STOP.has(s) ? 'contested'
-    : PART.has(s) && !ownedPart(t, k) ? 'contested' : 'foreign';
-  return { ref, negated };
+  const effective: 'off' | 'visible' = (t[j] === OFF) !== negated ? 'off' : 'visible';
+  let ref: 'landmark' | Referent = 'contested';
+  for (let hops = 0; hops < 4; hops += 1) {
+    const s = t[k];
+    if (s === LANDMARK || s === AMBIGUOUS || bound.has(k) || (PART.has(s) && (t[k - 1] === LANDMARK || t[k - 1] === AMBIGUOUS))) { ref = 'landmark'; break; }
+    if (s !== OTHER && (!isWord(s) || PRONOUN.has(s) || DET.has(s) || STOP.has(s))) break;
+    // The noun phrase ending at `k`: its determiners and modifiers.
+    let a = k;
+    for (let n = 0; n < 4 && a > 0 && (DET.has(t[a - 1]) || (isWord(t[a - 1]) && !STOP.has(t[a - 1]))); n += 1) a -= 1;
+    if (MODIFIER_PREP.has(t[a - 1])) { k = a - 2; continue; }
+    const phrase = t.slice(a, k + 1);
+    const affirmative = s === OTHER || DET.has(t[a]) || phrase.some(possessive);
+    if (affirmative && !phrase.some(word => POSSESSIVE_DET.has(word)) && !(PART.has(s) && !ownedPart(t, k))) ref = 'foreign';
+    break;
+  }
+  return { ref, negated, effective };
 }
 /** A visibility predicate at `j` ("is visible", "in view"); an attributive use after a determiner ("the visible doorway") is not one. */
 const visibilityAt = (t: readonly string[], j: number) => (VIS.has(t[j]) && !DET.has(t[j - 1])) || (t[j] === 'in' && IN_VIEW.has(t[j + 1]));
@@ -200,7 +219,7 @@ function sentenceRelation(t: readonly string[]): ViewRelation | null {
     // A bound required view conflicts with an off-frame or adjacency cue that is about the landmark or could be; a cue that names another
     // object ("keep the mill gate out of frame", "beside the mill gate") leaves the landmark's decision alone.
     const conflict = boundOff || t.some((token, j) => !consumed.has(j) && (
-      (token === OFF && cameraReferent(t, j, consumed).ref !== 'foreign') ||
+      (token === OFF && (cue => cue.ref !== 'foreign' && cue.effective === 'off')(cameraReferent(t, j, consumed))) ||
       (ADJ_GOV2.has(`${token} ${t[j + 1]}`) && governedRef(t, j + 2) !== 'foreign') ||
       (ADJ_GOV.has(token) && !consumed.has(j + 1) && governedRef(t, j + 1) !== 'foreign') ||
       (ADJACENT.has(token) && !ADJ_GOV.has(token))));
@@ -234,10 +253,13 @@ function viewRelation(viewDesign: string, landmark: SheetLandmark, landmarks: re
   const classes = sentences.map(sentenceRelation).filter((value): value is ViewRelation => value !== null);
   if (!classes.length) return 'unmentioned';
   // A camera cue in a sentence that does not name the landmark ("Keep it out of frame in this view") may refer back to it. Unless it names
-  // another object, it leaves the view unresolved; only an off-frame back-reference in a view that already frames the landmark out agrees
-  // whichever object it means.
-  const backReferences = sentences.filter(t => !t.includes(LANDMARK) && !t.includes(AMBIGUOUS)).flatMap(t => t.flatMap((token, j) =>
-    (token === OFF || visibilityAt(t, j)) && cameraReferent(t, j).ref === 'contested' ? [token === OFF ? 'off' : 'visible'] : []));
+  // another object, it leaves the view unresolved; only a back-reference whose effective direction is off-frame, in a view that already
+  // frames the landmark out, agrees whichever object it means ("Make sure it is not out of frame" asks for visibility and does not).
+  const backReferences = sentences.filter(t => !t.includes(LANDMARK) && !t.includes(AMBIGUOUS)).flatMap(t => t.flatMap((token, j) => {
+    if (token !== OFF && !visibilityAt(t, j)) return [];
+    const cue = cameraReferent(t, j);
+    return cue.ref === 'foreign' ? [] : [cue.effective];
+  }));
   if (backReferences.length && !(backReferences.every(cue => cue === 'off') && classes.every(value => value === 'off_frame'))) return 'unresolved';
   if (classes.includes('unresolved') || (classes.includes('required_view') && classes.includes('off_frame'))) return 'unresolved';
   if (classes.includes('required_view')) return 'required_view';
@@ -252,10 +274,9 @@ function viewRelation(viewDesign: string, landmark: SheetLandmark, landmarks: re
  */
 function statesOffFrame(viewDesign: string, landmark: SheetLandmark, landmarks: readonly SheetLandmark[]) {
   return viewDesign.split(/(?<=[.;!?])\s+/).map(sentence => markedTokens(sentence, landmark, landmarks)).some(t => t.some((token, j) => {
-    if (token === OFF) return cameraReferent(t, j).ref !== 'foreign';
-    if (!visibilityAt(t, j)) return false;
+    if (token !== OFF && !visibilityAt(t, j)) return false;
     const cue = cameraReferent(t, j);
-    return cue.negated && cue.ref !== 'foreign';
+    return cue.ref !== 'foreign' && cue.effective === 'off';
   }));
 }
 

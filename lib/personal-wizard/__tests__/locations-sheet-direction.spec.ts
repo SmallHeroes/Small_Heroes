@@ -328,6 +328,52 @@ describe('source-required views of a landmark owned elsewhere (C10-F1)', () => {
       .toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['orchard'], main: 'south_bank' });
   });
 
+  // C14-F1 (Codex): a camera cue is foreign only on affirmative evidence of another subject. Modifiers ("at the bend", "from this angle")
+  // are skipped on the way back to the subject, and the cue's effective direction (after a negation) decides agreement.
+  it.each([
+    ['an angle modifier (Codex C14 case)', 'The mill yard is reached via the stone bridge, which from this angle is out of view.'],
+    ['a bare word before the cue', `${ROUTE} Mostly out of view.`],
+    ['a possessive pronoun', `${ROUTE} Keep its arch out of frame.`],
+  ])('never gives the reached view the landmark when the camera cue\'s subject is not affirmatively another object: %s', (_name, yard) => {
+    const { row, firstDraw, edit } = decisionFor(bridgeDesign(yard, 'An orchard near the stone bridge.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'], main: 'south_bank' });
+    expect(firstDraw).toBe('');
+    expect(ownLine(edit, 'stone_bridge')).toBe(HISTORICAL);
+    expect(edit).not.toMatch(/stone_bridge (?:only )?in mill_yard/);
+  });
+
+  it('keeps the qualified route when a modified noun phrase affirmatively names another object (Codex C14 control)', () => {
+    const { row, firstDraw, edit } = decisionFor(bridgeDesign('The mill yard is reached via the stone bridge, with the mill gate at the bend out of view.', 'An orchard near the stone bridge.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: 'mill_yard', partial: ['south_bank'], absent: ['orchard'] });
+    expect(firstDraw).toContain('- stone_bridge: only in mill_yard;');
+    expect(ownLine(edit, 'stone_bridge')).toMatch(/^Draw stone_bridge only in mill_yard, once and complete\./);
+  });
+
+  it('never gives the placed location the landmark when a location modifier sits between them and the cue (Codex C14 case)', () => {
+    const { row, firstDraw, edit } = decisionFor(bridgeDesign('The mill yard is a flat open court around the old mill.', 'An orchard near the stone bridge.',
+      'The stone bridge at the bend is out of view from the south bank.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['south_bank'], main: undefined });
+    expect(firstDraw).toBe('');
+    expect(edit).not.toMatch(/stone_bridge (?:only )?in south_bank/);
+  });
+
+  it('reads the effective direction of a negated off-frame cue at the placed location', () => {
+    const { row } = decisionFor(bridgeDesign('The mill yard is a flat open court around the old mill.', 'An orchard near the stone bridge.',
+      'The south bank, where the stone bridge is never out of view.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: 'south_bank', partial: [], absent: ['mill_yard', 'orchard'] });
+  });
+
+  it('keeps an agreeing off-frame back-reference and refuses one whose negation asks for visibility (Codex C14 pair)', () => {
+    const yard = 'The mill yard is a flat open court around the old mill.';
+    const matching = decisionFor(bridgeDesign(yard, 'An orchard near the stone bridge. Keep it out of frame.'));
+    expect(matching.row).toEqual({ landmarkId: 'stone_bridge', owner: 'south_bank', partial: [], absent: ['mill_yard', 'orchard'] });
+    const opposing = decisionFor(bridgeDesign(yard, 'An orchard near the stone bridge. Make sure it is not out of frame.'));
+    expect(opposing.row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['orchard'], main: 'south_bank' });
+    expect(opposing.firstDraw).toBe('');
+    expect(opposing.edit).not.toMatch(/Remove every other depiction of it from [^.]*orchard/);
+    expect(ownLine(opposing.edit, 'stone_bridge')).toBe(HISTORICAL);
+  });
+
   it('keeps the historical route-derived text without the policy (Codex C12 cases)', () => {
     for (const yard of [ROUTE, 'The mill yard cannot be reached via the stone bridge. The stone bridge is out of view from the yard.',
       'The mill yard is reached via the stone bridge. The stone bridge must stay out of view from the yard.']) {
