@@ -75,10 +75,12 @@ const completed = (estimatedMicroUsd: number | null = 20): Answer => ({ kind: 'c
 async function harness() {
   const o = await settledOrder();
   const execute = vi.fn<PreparedEngineCall['execute']>(async () => completed());
+  const admitSaved = vi.fn<NonNullable<PreparedEngineCall['admitSaved']>>();
   const plan = (runtime: EngineRuntime, step: string, extra: Record<string, unknown>): PreparedEngineCall => {
     const wire = { synthetic: true, step, authoritySha256: authorityDigest(runtime.checkpoint.authority), ...extra };
     return { wire, call: { step, wireSha256: canonicalHash(wire),
-      maximumMicroUsd: runtime.checkpoint.authority.budget.steps.find(slot => slot.id === step)!.maximumMicroUsd }, requiredMs: 20_000, execute };
+      maximumMicroUsd: runtime.checkpoint.authority.budget.steps.find(slot => slot.id === step)!.maximumMicroUsd }, requiredMs: 20_000, execute,
+      ...(step === LOCATION_STATE_PLAN_STEP.id ? { admitSaved } : {}) };
   };
   const recipeFor = (steps: readonly string[], extra: Record<string, unknown> = {}) => {
     selected.recipe = async runtime => { for (const step of steps) await runtime.call(plan(runtime, step, extra)); };
@@ -98,7 +100,7 @@ async function harness() {
   const files = () => existsSync(ledgerDir) ? readdirSync(ledgerDir).sort() : [];
   const claims = () => files().filter(name => name.endsWith('.claim.json'));
   return { ...o, reservation: (step: string) => o.budget.find(slot => slot.id === step)!.maximumMicroUsd,
-    execute, recipeFor, settings, ledgerDir, files, claims };
+    execute, admitSaved, recipeFor, settings, ledgerDir, files, claims };
 }
 
 describe('locations-sheet proof boundary (C10-F2)', () => {
@@ -138,6 +140,37 @@ describe('locations-sheet proof boundary (C10-F2)', () => {
     expect(paid.attempts?.[0].wireSha256).toBe(dry.stop?.wireSha256);
     await runLocationsSheetProof(v3());
     expect(h.execute).toHaveBeenCalledTimes(2);
+  }, 60_000);
+
+  it('revalidates the sole unusable v3 projection from its exact claim, wire and immutable artifacts', async () => {
+    const h = await harness();
+    const step = LOCATION_STATE_PLAN_STEP.id, draw = 'sheet_locations_0';
+    h.recipeFor([step, draw, 'page_0_0']);
+    h.execute.mockResolvedValueOnce({ kind: 'completed', result: { output: null,
+      raw: { output_text: '{"syntheticProjection":true}' }, estimatedMicroUsd: 20, usable: false } });
+    h.admitSaved.mockImplementation(result => expect(result).toMatchObject({ output: { syntheticProjection: true }, usable: true, estimatedMicroUsd: 20 }));
+    const profile = { locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION_V3 };
+    const first = { ...h.settings({ steps: [step, draw] }), profile };
+    const failed = await runLocationsSheetProof(first);
+    expect(failed).toMatchObject({ status: 'failed', code: 'engine_worker_provider_result_unusable', spentMicroUsd: 20, liveSteps: [step] });
+    const oldOutcome = join(first.live!.outDir, 'OUTCOME.json'), oldReceipt = join(first.live!.outDir, step + '.result.json');
+    writeFileSync(oldOutcome, JSON.stringify({ ...failed, orderId: first.evidence.orderId }), { flag: 'wx' });
+    const sha = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex');
+    const pins = { receiptSha256: sha(oldReceipt), outcomeSha256: sha(oldOutcome) };
+    const next = (capMicroUsd?: number) => ({ ...h.settings({ steps: [draw], ...(capMicroUsd ? { capMicroUsd } : {}) }), profile, settledProjection: pins });
+    expect(await runLocationsSheetProof({ ...next(), settledProjection: { ...pins, receiptSha256: '0'.repeat(64) } })).toMatchObject({
+      status: 'evidence_refused', code: 'projection_replay_bytes', liveSteps: [] });
+    const dry = await runLocationsSheetProof({ ...next(), mode: 'plan', live: undefined });
+    expect(dry).toMatchObject({ status: 'stopped', stop: { at: 'unsettled_call', step: draw }, spentMicroUsd: 20,
+      settledProjection: { claimSha256: failed.attempts![0].claimSha256, estimatedMicroUsd: 20 }, liveSteps: [] });
+    expect(await runLocationsSheetProof(next(h.reservation(draw) + 19))).toMatchObject({ stop: { at: 'cap', step: draw }, liveSteps: [] });
+    const resumed = await runLocationsSheetProof(next());
+    expect(resumed).toMatchObject({ status: 'stopped', stop: { at: 'unsettled_call', step: 'page_0_0' },
+      replayedSteps: [step], liveSteps: [draw], spentMicroUsd: 40, settledProjection: dry.settledProjection });
+    expect(h.execute).toHaveBeenCalledTimes(2);
+    expect(h.claims()).toHaveLength(2);
+    expect(sha(oldReceipt)).toBe(pins.receiptSha256);
+    expect(sha(oldOutcome)).toBe(pins.outcomeSha256);
   }, 60_000);
 
   it('dispatches at a cap equal to the full reservation and refuses one microUSD less before any provider call', async () => {

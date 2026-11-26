@@ -1,6 +1,6 @@
 import 'server-only';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { PrismaClient } from '@prisma/client';
 import { z } from 'zod';
@@ -13,7 +13,7 @@ import { HOSTED_LOCATIONS_EDIT, HOSTED_LOCATIONS_REVIEW, LOCATIONS_SHEET_DIRECTI
 import { locationsProofLedgerRoot } from './locations-proof-ledger';
 import { createEngineNativeRecipe, type EngineNativeSheetObservation } from './native-recipe';
 import type { EnginePrivateStorage } from './private-storage';
-import type { EngineProviderPorts } from './provider-plans';
+import { engineResponseText, type EngineProviderPorts } from './provider-plans';
 import { admitReplayEvidence, ReplayEvidenceRefused, type ReplayEvidence, type ReplayReceipt } from './receipt-replay';
 
 /**
@@ -71,6 +71,8 @@ export type LocationsProofInput = {
    * They are never answered here: the native phase reads its prepared source, and a recipe call to one of them stops the proof.
    */
   priorCalls?: readonly { step: string; wireSha256: string; resultAssetId: string }[];
+  /** Revalidate the sole settled projection of the same proof after a deterministic admission fix. */
+  settledProjection?: { receiptSha256: string; outcomeSha256: string };
 };
 export type LocationsProofAttempt = {
   step: string; claimSha256: string; wireSha256: string; reservedMicroUsd: number; polls: number; pendingId?: string;
@@ -89,6 +91,7 @@ export type LocationsProofOutcome = {
   /** Proof: the order's claim ledger, derived from the fixed root and the order. */
   ledgerDir?: string;
   attempts?: LocationsProofAttempt[];
+  settledProjection?: Pick<LocationsProofAttempt, 'claimSha256' | 'wireSha256'> & { estimatedMicroUsd: number };
   locationsSheetHold?: unknown; sheets: { role: string; attempt: number; status: string; findings: unknown; imageSha?: string }[];
   savedParentMatches?: boolean;
 };
@@ -120,11 +123,14 @@ const scopeSchema = z.object({
   orderTotals: z.object({ logicalCalls: count, accountedMicroUsd: count }).strict(),
   priorCalls: z.array(z.object({ step: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/), wireSha256: hex64, resultAssetId: z.string().min(1).max(200) }).strict())
     .max(64).optional(),
+  settledProjection: z.object({ receiptSha256: hex64, outcomeSha256: hex64 }).strict().optional(),
 }).strict().superRefine((value, ctx) => {
   const issue = (message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, message });
   if (value.mode === 'fidelity' && (value.live || value.profile)) issue('fidelity_scope');
   if (value.mode === 'plan' && (value.live || !value.profile)) issue('plan_scope');
   if (value.mode === 'proof' && (!value.live || !value.profile)) issue('proof_scope');
+  if (value.settledProjection && (value.mode === 'fidelity' || value.profile?.locationsSheetDirectionPolicy !== LOCATIONS_SHEET_DIRECTION_V3 ||
+      value.live?.steps.includes(LOCATION_STATE_PLAN_STEP.id))) issue('projection_replay_scope');
 });
 
 /** The order's claim ledger: `<fixed root>/<orderId>`, independent of every path the input supplies. */
@@ -136,7 +142,7 @@ function orderLedgerDir(orderId: string) {
 
 function admitScope(input: LocationsProofInput) {
   const scope = scopeSchema.safeParse({ mode: input.mode, profile: input.profile, live: input.live, orderTotals: input.orderTotals,
-    priorCalls: input.priorCalls });
+    priorCalls: input.priorCalls, settledProjection: input.settledProjection });
   if (!scope.success) {
     const first = scope.error.issues[0];
     refuse(first.code === z.ZodIssueCode.custom && /_scope$/.test(first.message) ? first.message : `proof_input:${first.path.join('.') || first.message}`);
@@ -148,12 +154,13 @@ function admitScope(input: LocationsProofInput) {
     if (!fromRoot || (!fromRoot.startsWith('..') && !path.isAbsolute(fromRoot))) refuse('output_in_ledger');
     return orderLedgerDir(input.evidence.orderId);
   }
-  return undefined;
+  return input.settledProjection ? orderLedgerDir(input.evidence.orderId) : undefined;
 }
 
 export async function runLocationsSheetProof(input: LocationsProofInput): Promise<LocationsProofOutcome> {
   const replayedSteps: string[] = [], liveSteps: string[] = [], sheets: LocationsProofOutcome['sheets'] = [];
   const attempts: LocationsProofAttempt[] = [];
+  let settledProjection: LocationsProofOutcome['settledProjection'];
   let committed = 0, savedParentMatches: boolean | undefined;
   const base = { mode: input.mode, replayedSteps, liveSteps, sheets } as const;
   let admitted: ReturnType<typeof admitReplayEvidence>, prepared: unknown, ledgerDir: string | undefined;
@@ -185,6 +192,44 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
   const checkpoint = { ...admitted.checkpoint, authority, phase: 'native', calls, outputs: { prepared_source: input.prepared.assetId } } as EngineCheckpoint;
   const memory = new Map<string, unknown>();
   const signal = new AbortController().signal;
+  const usedCalls = () => input.orderTotals.logicalCalls + attempts.length + (settledProjection ? 1 : 0);
+
+  async function replayProjection(plan: PreparedEngineCall) {
+    const { step, wireSha256, maximumMicroUsd } = plan.call;
+    const orderId = input.evidence.orderId;
+    const claimSha256 = locationsProofClaimSha256({ orderId, authoritySha256: proofDigest, step, wireSha256 });
+    if (!ledgerDir || !input.settledProjection || !plan.admitSaved || checkpoint.calls[step] || settledProjection) refuse('projection_replay_scope');
+    const read = (file: string, expectedSha256?: string) => {
+      const bytes = readFileSync(file);
+      if (expectedSha256 && sha256(bytes) !== expectedSha256) refuse('projection_replay_bytes');
+      return JSON.parse(bytes.toString('utf8'));
+    };
+    const claim = read(path.join(ledgerDir!, `${claimSha256}.claim.json`));
+    const closed = read(path.join(ledgerDir!, `${claimSha256}.settled.json`));
+    if (claim.version !== LOCATIONS_PROOF_CLAIM || claim.orderId !== orderId || claim.authoritySha256 !== proofDigest ||
+        claim.step !== step || claim.wireSha256 !== wireSha256 || claim.reservedMicroUsd !== maximumMicroUsd ||
+        !absolute.safeParse(claim.outDir).success || closed.claimSha256 !== claimSha256 || closed.step !== step || closed.usable !== false ||
+        !Number.isSafeInteger(closed.estimatedMicroUsd) || closed.estimatedMicroUsd < 0 || closed.estimatedMicroUsd > maximumMicroUsd)
+      refuse('projection_replay_claim');
+    const previous = read(path.join(claim.outDir, 'OUTCOME.json'), input.settledProjection!.outcomeSha256);
+    const record = read(path.join(claim.outDir, `${step}.result.json`), input.settledProjection!.receiptSha256);
+    const prior = previous.attempts?.[0];
+    if (previous.orderId !== orderId || previous.mode !== 'proof' || previous.authoritySha256 !== proofDigest ||
+        previous.status !== 'failed' || previous.code !== 'engine_worker_provider_result_unusable' || previous.attempts?.length !== 1 ||
+        previous.liveSteps?.length !== 1 || previous.liveSteps[0] !== step || previous.spentMicroUsd !== closed.estimatedMicroUsd ||
+        prior?.status !== 'settled' || prior.claimSha256 !== claimSha256 || prior.step !== step || prior.wireSha256 !== wireSha256 ||
+        prior.estimatedMicroUsd !== closed.estimatedMicroUsd || record.claimSha256 !== claimSha256 || record.wireSha256 !== wireSha256 ||
+        record.step !== step || record.result?.usable !== false || record.result.output !== null || record.result.estimatedMicroUsd !== closed.estimatedMicroUsd)
+      refuse('projection_replay_record');
+    // The identical response and its original settlement remain frozen. The current native call must validate the same raw answer.
+    const successor = { ...record.result, output: JSON.parse(engineResponseText(record.result.raw)), usable: true } as EngineProviderResult;
+    await plan.admitSaved!(successor);
+    settledProjection = { claimSha256, wireSha256, estimatedMicroUsd: closed.estimatedMicroUsd };
+    committed += closed.estimatedMicroUsd;
+    checkpoint.calls[step] = { wireSha256, requestAssetId: 'proof', settled: true, polls: 0, deadlineAt: 0 } as never;
+    replayedSteps.push(step);
+    return successor;
+  }
 
   /** One dispatch of an allowed locations step, inside the claim, the cap and the result slot. */
   async function dispatch(live: LocationsProofLive, ledger: string, plan: PreparedEngineCall) {
@@ -193,7 +238,7 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
       throw new ProofStop({ at: 'unsettled_call', step, wireSha256 });
     if (!Number.isSafeInteger(reservation) || reservation <= 0) throw new ProofStop({ at: 'reservation_invalid', step });
     if (committed + reservation > live.capMicroUsd || authority.locationsSheetDirectionPolicy === LOCATIONS_SHEET_DIRECTION_V3 &&
-        (input.orderTotals.logicalCalls + attempts.length + 1 > authority.budget.maximumCalls ||
+        (usedCalls() + 1 > authority.budget.maximumCalls ||
           input.orderTotals.accountedMicroUsd + committed + reservation > authority.budget.maximumMicroUsd)) throw new ProofStop({ at: 'cap', step });
     const claimSha256 = locationsProofClaimSha256({ orderId: input.evidence.orderId, authoritySha256: proofDigest, step, wireSha256 });
     const claimFile = path.join(ledger, `${claimSha256}.claim.json`);
@@ -267,6 +312,7 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
       plan.revalidate?.();
       const step = plan.call.step;
       if (canonicalHash(plan.wire) !== plan.call.wireSha256) refuse('planned_wire_hash');
+      if (input.settledProjection && step === LOCATION_STATE_PLAN_STEP.id) return replayProjection(plan);
       const receipt = saved.get(step);
       if (!receipt && (input.priorCalls ?? []).some(prior => prior.step === step)) throw new ProofStop({ at: 'prior_call', step });
       if (receipt) {
@@ -300,7 +346,7 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
   };
   // The focused edit's meter pre-check: the order's real totals before the sheet plus every attempted dispatch and everything committed
   // here; never blocked unless a live answer left usage unknown (that stops the proof first).
-  const meterDb = { $transaction: async () => ({ blocked: false, logicalCalls: input.orderTotals.logicalCalls + attempts.length,
+  const meterDb = { $transaction: async () => ({ blocked: false, logicalCalls: usedCalls(),
     accountedMicroUsd: input.orderTotals.accountedMicroUsd + committed }) } as unknown as PrismaClient;
   const recipe = createEngineNativeRecipe({ db: meterDb, storage: DENIED_STORAGE, snapshot: admitted.snapshot,
     ports: input.mode === 'proof' && input.live ? input.live.ports : DENIED_PORTS,
@@ -309,6 +355,7 @@ export async function runLocationsSheetProof(input: LocationsProofInput): Promis
       findings: value.attempt.assessment?.findings.filter(f => f.impact !== 'detail').map(f => ({ requirement: f.requirement, impact: f.impact, note: f.note })) }) });
   // Plan and proof name the authority their claims carry; fidelity runs the order's own authority and keeps its historical outcome shape.
   const done = () => ({ spentMicroUsd: committed, ...(input.mode !== 'fidelity' ? { authoritySha256: proofDigest } : {}),
+    ...(settledProjection ? { settledProjection } : {}),
     ...(input.mode === 'proof' ? { ledgerDir, attempts } : {}),
     ...(savedParentMatches !== undefined ? { savedParentMatches } : {}) });
   try {

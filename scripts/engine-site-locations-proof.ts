@@ -8,7 +8,8 @@
  *   manifest: [{ step, asset_id, wire_sha, receipt_sha, bytes_sha, bytes }], prepared: { asset_id, bytes_sha, bytes },
  *   savedParent?: { name, bytes_sha, bytes }, objectsDir, outDir, mode: 'fidelity'|'plan'|'proof',
  *   orderTotals: { logicalCalls, accountedMicroUsd }, priorCalls?: [{ step, wireSha256, resultAssetId }],
- *   profile?: { locationsSheetDirectionPolicy }, live?: { capMicroUsd, steps, keyEnvFile, pollMs?, pendingDeadlineMs? } }
+ *   profile?: { locationsSheetDirectionPolicy }, live?: { capMicroUsd, steps, keyEnvFile, pollMs?, pendingDeadlineMs? },
+ *   settledProjection?: { receiptSha256, outcomeSha256 } }
  * - orderCoreFile: the exported order fields and its wizard data without `options`; the options are the engine's own resolved options,
  *   and the order's own hashes (inputSha256, requestSha256, optionsSha256) must accept the rebuilt data.
  * - objectsDir: private-bucket objects named by their bytes sha256 (optionally + .json).
@@ -44,6 +45,7 @@ const inputSchema = z.object({
   orderTotals: z.object({ logicalCalls: count, accountedMicroUsd: count }).strict(),
   priorCalls: z.array(z.object({ step, wireSha256: sha, resultAssetId: id }).strict()).max(64).optional(),
   profile: z.object({ locationsSheetDirectionPolicy: locationsSheetDirectionPolicySchema }).strict().optional(),
+  settledProjection: z.object({ receiptSha256: sha, outcomeSha256: sha }).strict().optional(),
   live: z.object({
     capMicroUsd: z.number().int().positive().max(LOCATIONS_PROOF_MAX_CAP_MICRO_USD),
     steps: z.array(z.enum(LOCATIONS_PROOF_STEPS)).min(1).max(LOCATIONS_PROOF_STEPS.length),
@@ -77,6 +79,7 @@ async function main() {
       read: () => read(input.prepared.bytes_sha) },
     ...(input.savedParent && parentBytes ? { savedParent: { name: input.savedParent.name, value: JSON.parse(parentBytes.toString('utf8')) } } : {}),
     mode: input.mode, orderTotals: input.orderTotals, ...(input.priorCalls ? { priorCalls: input.priorCalls } : {}),
+    ...(input.settledProjection ? { settledProjection: input.settledProjection } : {}),
     ...(input.profile ? { profile: input.profile } : {}),
     ...(input.live ? { live: { capMicroUsd: input.live.capMicroUsd, steps: input.live.steps, outDir: out,
       ...(input.live.pollMs ? { pollMs: input.live.pollMs } : {}),

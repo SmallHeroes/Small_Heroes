@@ -85,7 +85,7 @@ export function admitLocationsOpeningState(input: OpeningInput, value: unknown):
         later.push({ section: entry.section, id: entry.id, attribute: entry.attribute, quote: part.quote, pages: part.pages, evidence: proof });
       } else if (part.evidence !== null) invalid();
     }
-    if (entry.section === 'location') {
+    if (entry.section === 'location' && entry.visibleOn.length) {
       if (!result.parts.length || entry.visibleOn.some(p => !result.parts.some(part => part.phase === 'fixed' || part.pages.includes(p)))) invalid();
       if (result.parts.some(part => part.phase !== 'later')) openingLocations++;
     }
@@ -96,6 +96,7 @@ export function admitLocationsOpeningState(input: OpeningInput, value: unknown):
     value(section, id, attribute, pageNumber) {
       const field = byKey.get(fieldKey(section, id, attribute));
       if (!field) return undefined;
+      if (section === 'location' && field.entry.visibleOn.length === 0) return '';
       return field.parts.filter(part => pageNumber === undefined ? part.phase !== 'later' :
         (part.phase === 'fixed' && field.entry.visibleOn.includes(pageNumber)) || part.pages.includes(pageNumber))
         .map(part => part.quote.trim()).join(' ');

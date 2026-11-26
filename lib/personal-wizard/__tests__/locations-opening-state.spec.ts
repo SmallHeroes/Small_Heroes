@@ -81,4 +81,15 @@ describe('source-bound location state', () => {
       expect(() => admitLocationsOpeningState(f.input, answer)).toThrow('engine_locations_opening_state_invalid');
     }
   });
+
+  it('admits an empty field for a setting absent from every illustration', async () => {
+    const f = await fixture();
+    const unused = { id: 'offstage_port', design: 'A port described in the story but not drawn.' };
+    const design = { ...f.design, locations: [...f.design.locations, unused] };
+    const input = locationsOpeningInput(f.book, design, f.result.manuscript.pages.map(page => page.text));
+    const fields = input.fields.map(entry => entry.id === unused.id ? { field: entry.field, parts: [] } :
+      { ...f.answer.fields.find(row => row.field === f.input.fields.find(old => old.id === entry.id && old.attribute === entry.attribute)?.field)!, field: entry.field });
+    const state = admitLocationsOpeningState(input, { inputSha256: canonicalHash(input), fields });
+    expect(projectLocationDesign(design, state).locations.map(l => l.id)).toEqual(f.design.locations.map(l => l.id));
+  });
 });
