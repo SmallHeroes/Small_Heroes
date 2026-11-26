@@ -274,6 +274,60 @@ describe('source-required views of a landmark owned elsewhere (C10-F1)', () => {
     expect(ownLine(edit, 'stone_bridge')).toBe(HISTORICAL);
   });
 
+  // C13-F1 (Codex): both candidate checks bind a camera cue (an off-frame phrase or a visibility predicate) to the object it is about. A cue
+  // that names another object leaves the decision alone; one about the landmark, or a pronoun or unstated object that may be it, counts.
+  it.each([
+    ['a camera instruction referring back with "it"', `${ROUTE} Keep it out of frame in this view.`],
+    ['a camera instruction with no stated object', `${ROUTE} Keep out of frame.`],
+    ['a pronoun that must stay hidden', `${ROUTE} It must stay hidden from view.`],
+    ['a pronoun visibility in another sentence', `${ROUTE} It is never visible from the yard.`],
+  ])('never gives the reached view the landmark after %s, in the first draw and in the edit', (_name, yard) => {
+    const { row, firstDraw, edit } = decisionFor(bridgeDesign(yard, 'An orchard near the stone bridge.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['mill_yard'], main: 'south_bank' });
+    expect(firstDraw).toBe('');
+    expect(edit).toContain(yard);
+    expect(ownLine(edit, 'stone_bridge')).toBe(HISTORICAL);
+    expect(edit).not.toMatch(/stone_bridge (?:only )?in mill_yard/);
+  });
+
+  it.each([
+    ['in another sentence', `${ROUTE} Keep the mill gate out of frame in this view.`],
+    ['in the route\'s own sentence', 'The mill yard is reached via the stone bridge, with the mill gate out of view.'],
+  ])('keeps the qualified route when the camera cue names another object %s (Codex C13 control)', (_name, yard) => {
+    const { row, firstDraw, edit } = decisionFor(bridgeDesign(yard, 'An orchard near the stone bridge.'));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: 'mill_yard', partial: ['south_bank'], absent: ['orchard'] });
+    expect(firstDraw).toContain('- stone_bridge: only in mill_yard;');
+    expect(ownLine(edit, 'stone_bridge')).toMatch(/^Draw stone_bridge only in mill_yard, once and complete\./);
+  });
+
+  it('keeps the placed location when another object alone is out of view, in one sentence or two (Codex C13 case)', () => {
+    const yard = 'The mill yard is a flat open court around the old mill.';
+    const split = decisionFor(bridgeDesign(yard, 'An orchard near the stone bridge.', 'The south bank view shows the whole stone bridge clearly. The mill gate is out of view.'));
+    const joined = decisionFor(bridgeDesign(yard, 'An orchard near the stone bridge.', 'The south bank view shows the whole stone bridge clearly, but the mill gate is out of view.'));
+    expect(split.row).toEqual({ landmarkId: 'stone_bridge', owner: 'south_bank', partial: [], absent: ['mill_yard', 'orchard'] });
+    expect(joined.row).toEqual(split.row);
+    expect(joined.firstDraw).toBe(split.firstDraw);
+    expect(joined.edit).toBe(split.edit);
+    expect(ownLine(joined.edit, 'stone_bridge')).toMatch(/^Draw stone_bridge only in south_bank, once and complete\./);
+  });
+
+  it.each([
+    ['the landmark itself out of view (Codex C13 control)', 'The south bank view shows the mill gate clearly, but the stone bridge is out of view.'],
+    ['a back-reference with "it"', 'The south bank beside the stone bridge. Keep it out of frame.'],
+  ])('leaves the placed location unqualified for %s, with no main view named', (_name, bank) => {
+    const { row, firstDraw, edit } = decisionFor(bridgeDesign('The mill yard is a flat open court around the old mill.', 'An orchard near the stone bridge.', bank));
+    expect(row).toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['south_bank'], main: undefined });
+    expect(firstDraw).toBe('');
+    expect(ownLine(edit, 'stone_bridge')).toBe('Show one readable main depiction of stone_bridge. Remove other full depictions from the other tiles. Preserve a source-required opening or endpoint as a small partial view of this same connected feature.');
+  });
+
+  it('lets an off-frame back-reference stand in a view that already frames the landmark out, but not a visibility one', () => {
+    expect(locationLandmarkOwnership(bridgeDesign(THROUGH, 'An orchard near the stone bridge. Keep it out of view.'), placed)[0])
+      .toEqual({ landmarkId: 'stone_bridge', owner: 'south_bank', partial: ['mill_yard'], absent: ['orchard'] });
+    expect(locationLandmarkOwnership(bridgeDesign(THROUGH, 'An orchard near the stone bridge. It is visible from the rows.'), placed)[0])
+      .toEqual({ landmarkId: 'stone_bridge', owner: undefined, partial: [], absent: [], unresolved: ['orchard'], main: 'south_bank' });
+  });
+
   it('keeps the historical route-derived text without the policy (Codex C12 cases)', () => {
     for (const yard of [ROUTE, 'The mill yard cannot be reached via the stone bridge. The stone bridge is out of view from the yard.',
       'The mill yard is reached via the stone bridge. The stone bridge must stay out of view from the yard.']) {

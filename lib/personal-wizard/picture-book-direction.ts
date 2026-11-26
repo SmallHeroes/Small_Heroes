@@ -98,6 +98,48 @@ function markedTokens(sentence: string, landmark: SheetLandmark, landmarks: read
   return text.replace(OFF_FRAME, ` ${OFF} `).toLowerCase().match(/\u0001[laof]|[a-z]+(?:['’][a-z]+)?|[,;:]/g) ?? [];
 }
 
+type Referent = 'contested' | 'foreign';
+/** An opening whose owner is named: "the mill yard's doorway", "the rope bridge opening", "the doorway of the mill". */
+function ownedPart(t: readonly string[], j: number): boolean {
+  return possessive(t[j - 1]) || t[j - 1] === OTHER || (t[j + 1] === 'of' && governedRef(t, j + 2) === 'foreign');
+}
+/** The noun phrase a cue governs, from `j`: `foreign` when it names something else, `contested` when it could be the landmark. */
+function governedRef(t: readonly string[], j: number): Referent {
+  let k = j, own = false;
+  for (; k < j + 3 && DET.has(t[k]); k += 1) own = own || POSSESSIVE_DET.has(t[k]);
+  const start = k;
+  while (k < t.length && k - start < 4 && isWord(t[k]) && !STOP.has(t[k])) k += 1;
+  if (k === start) return t[k] === OTHER ? 'foreign' : 'contested';
+  if (own || t[k] === LANDMARK || t[k] === AMBIGUOUS) return 'contested';
+  if (!PART.has(t[k - 1]) || t.slice(start, k - 1).some(possessive)) return 'foreign';
+  // An opening is foreign only when its owner is named: "the doorway of the mill", not "the opening" or "the opening of it".
+  return t[k] === 'of' ? governedRef(t, k + 1) : 'contested';
+}
+/** The subject of a predicate at `j`, read back over auxiliaries. */
+function subjectRef(t: readonly string[], j: number): Referent {
+  let k = j - 1; while (k >= 0 && AUX.has(t[k])) k -= 1;
+  const s = t[k];
+  if (s === OTHER || s === OFF) return 'foreign';
+  if (!isWord(s) || PRONOUN.has(s) || DET.has(s) || STOP.has(s)) return 'contested';
+  return PART.has(s) && !ownedPart(t, k) ? 'contested' : 'foreign';
+}
+/**
+ * Who a camera cue at `j` (an off-frame phrase or a visibility predicate) is about, read back over auxiliaries and negations: the
+ * landmark (its marker, an opening attached to it, or a token of its bound noun phrase), another named object (`foreign`), or a pronoun or
+ * no stated object (`contested`: "keep it out of frame", "keep out of frame"). `negated` is set when a negation was crossed.
+ */
+function cameraReferent(t: readonly string[], j: number, bound: ReadonlySet<number> = new Set()) {
+  let k = j - 1, negated = false;
+  while (k >= 0 && (AUX.has(t[k]) || NEGATION.has(t[k]))) { negated = negated || NEGATION.has(t[k]); k -= 1; }
+  const s = t[k];
+  const ref: 'landmark' | Referent = s === LANDMARK || s === AMBIGUOUS || bound.has(k) || (PART.has(s) && (t[k - 1] === LANDMARK || t[k - 1] === AMBIGUOUS))
+    ? 'landmark' : s === OTHER ? 'foreign' : !isWord(s) || PRONOUN.has(s) || DET.has(s) || STOP.has(s) ? 'contested'
+    : PART.has(s) && !ownedPart(t, k) ? 'contested' : 'foreign';
+  return { ref, negated };
+}
+/** A visibility predicate at `j` ("is visible", "in view"); an attributive use after a determiner ("the visible doorway") is not one. */
+const visibilityAt = (t: readonly string[], j: number) => (VIS.has(t[j]) && !DET.has(t[j - 1])) || (t[j] === 'in' && IN_VIEW.has(t[j + 1]));
+
 /**
  * One sentence's relation to the landmark. Only cues bound to the landmark's own mention count: a preposition or verb governing it
  * ("through the stone bridge", "near the nest"), an opening or endpoint attached to it ("the stone bridge opening", "the endpoints of
@@ -115,7 +157,7 @@ function sentenceRelation(t: readonly string[]): ViewRelation | null {
   const clauseOf: number[] = [];
   t.forEach((token, i) => { clauseOf[i] = (clauseOf[i - 1] ?? 0) + (/^[,;:]$/.test(token) || CLAUSE.has(token) ? 1 : 0); });
   const consumed = new Set<number>(), landmarkClauses = new Set<number>();
-  let required = false, unresolved = false;
+  let required = false, unresolved = false, boundOff = false;
   t.forEach((token, i) => {
     if (token !== LANDMARK) return;
     landmarkClauses.add(clauseOf[i]);
@@ -150,30 +192,24 @@ function sentenceRelation(t: readonly string[]): ViewRelation | null {
     if (after) consumed.add(k);
     if (after === 'presence' || (governor === 'presence' && !part)) unresolved = true;
     if (part || governor === 'required' || after === 'required') required = true;
+    if (after === 'off' || governor === 'adjacent') boundOff = true;
   });
   const offFrame = t.some((token, i) => token === OFF || ADJACENT.has(token) || ADJ_GOV2.has(`${token} ${t[i + 1]}`));
   if (unresolved) return 'unresolved';
-  if (required) return offFrame ? 'unresolved' : 'required_view';
+  if (required) {
+    // A bound required view conflicts with an off-frame or adjacency cue that is about the landmark or could be; a cue that names another
+    // object ("keep the mill gate out of frame", "beside the mill gate") leaves the landmark's decision alone.
+    const conflict = boundOff || t.some((token, j) => !consumed.has(j) && (
+      (token === OFF && cameraReferent(t, j, consumed).ref !== 'foreign') ||
+      (ADJ_GOV2.has(`${token} ${t[j + 1]}`) && governedRef(t, j + 2) !== 'foreign') ||
+      (ADJ_GOV.has(token) && !consumed.has(j + 1) && governedRef(t, j + 1) !== 'foreign') ||
+      (ADJACENT.has(token) && !ADJ_GOV.has(token))));
+    return conflict ? 'unresolved' : 'required_view';
+  }
   // Required-view cues not bound to the landmark: `contested` when they could refer to it, `foreign` when they name something else.
-  const owned = (j: number) => possessive(t[j - 1]) || t[j - 1] === OTHER || (t[j + 1] === 'of' && governed(j + 2) === 'foreign');
-  function governed(j: number): 'contested' | 'foreign' {
-    let k = j, own = false;
-    for (; k < j + 3 && DET.has(t[k]); k += 1) own = own || POSSESSIVE_DET.has(t[k]);
-    const start = k;
-    while (k < t.length && k - start < 4 && isWord(t[k]) && !STOP.has(t[k])) k += 1;
-    if (k === start) return t[k] === OTHER ? 'foreign' : 'contested';
-    if (own || t[k] === LANDMARK) return 'contested';
-    if (!PART.has(t[k - 1]) || t.slice(start, k - 1).some(possessive)) return 'foreign';
-    // An opening is foreign only when its owner is named: "the doorway of the mill", not "the opening" or "the opening of it".
-    return t[k] === 'of' ? governed(k + 1) : 'contested';
-  }
-  function subject(j: number): 'contested' | 'foreign' {
-    let k = j - 1; while (k >= 0 && AUX.has(t[k])) k -= 1;
-    const s = t[k];
-    if (s === OTHER || s === OFF) return 'foreign';
-    if (!isWord(s) || PRONOUN.has(s) || DET.has(s) || STOP.has(s)) return 'contested';
-    return PART.has(s) && !owned(k) ? 'contested' : 'foreign';
-  }
+  const owned = (j: number) => ownedPart(t, j);
+  const governed = (j: number) => governedRef(t, j);
+  const subject = (j: number) => subjectRef(t, j);
   for (let j = 0; j < t.length; j += 1) {
     if (consumed.has(j)) continue;
     const token = t[j], cues: ('contested' | 'foreign')[] = [];
@@ -194,23 +230,33 @@ function sentenceRelation(t: readonly string[]): ViewRelation | null {
  * another, leaves the view unresolved; an `unstated` mention takes the relation another sentence of the same view states.
  */
 function viewRelation(viewDesign: string, landmark: SheetLandmark, landmarks: readonly SheetLandmark[]): ViewRelation {
-  const classes = viewDesign.split(/(?<=[.;!?])\s+/).map(sentence => sentenceRelation(markedTokens(sentence, landmark, landmarks)))
-    .filter((value): value is ViewRelation => value !== null);
+  const sentences = viewDesign.split(/(?<=[.;!?])\s+/).map(sentence => markedTokens(sentence, landmark, landmarks));
+  const classes = sentences.map(sentenceRelation).filter((value): value is ViewRelation => value !== null);
   if (!classes.length) return 'unmentioned';
+  // A camera cue in a sentence that does not name the landmark ("Keep it out of frame in this view") may refer back to it. Unless it names
+  // another object, it leaves the view unresolved; only an off-frame back-reference in a view that already frames the landmark out agrees
+  // whichever object it means.
+  const backReferences = sentences.filter(t => !t.includes(LANDMARK) && !t.includes(AMBIGUOUS)).flatMap(t => t.flatMap((token, j) =>
+    (token === OFF || visibilityAt(t, j)) && cameraReferent(t, j).ref === 'contested' ? [token === OFF ? 'off' : 'visible'] : []));
+  if (backReferences.length && !(backReferences.every(cue => cue === 'off') && classes.every(value => value === 'off_frame'))) return 'unresolved';
   if (classes.includes('unresolved') || (classes.includes('required_view') && classes.includes('off_frame'))) return 'unresolved';
   if (classes.includes('required_view')) return 'required_view';
   return classes.includes('off_frame') ? 'off_frame' : 'unstated';
 }
 
 /**
- * Whether a view's own description puts the landmark out of the picture: a sentence that mentions it (plainly or ambiguously) with an
- * off-frame phrase, or with a negated visibility ("can never be seen"). Adjacency alone does not: the placed location of a landmark often
+ * Whether a view's own description puts the landmark out of the picture: an off-frame phrase, or a negated visibility ("can never be
+ * seen"), about the landmark or about a pronoun or unstated object that may be it ("keep it out of frame"), in any of its sentences. A cue
+ * that names another object ("but the mill gate is out of view") does not; nor does adjacency, since the placed location of a landmark often
  * describes it beside or separating its own features.
  */
 function statesOffFrame(viewDesign: string, landmark: SheetLandmark, landmarks: readonly SheetLandmark[]) {
-  return viewDesign.split(/(?<=[.;!?])\s+/).map(sentence => markedTokens(sentence, landmark, landmarks)).some(t =>
-    (t.includes(LANDMARK) || t.includes(AMBIGUOUS)) &&
-    (t.includes(OFF) || (t.some(token => NEGATION.has(token)) && t.some(token => VIS.has(token) || IN_VIEW.has(token)))));
+  return viewDesign.split(/(?<=[.;!?])\s+/).map(sentence => markedTokens(sentence, landmark, landmarks)).some(t => t.some((token, j) => {
+    if (token === OFF) return cameraReferent(t, j).ref !== 'foreign';
+    if (!visibilityAt(t, j)) return false;
+    const cue = cameraReferent(t, j);
+    return cue.negated && cue.ref !== 'foreign';
+  }));
 }
 
 /**
