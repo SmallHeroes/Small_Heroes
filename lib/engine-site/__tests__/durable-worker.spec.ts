@@ -71,7 +71,8 @@ const responseId = 'resp_synthetic_hosted_wait';
 async function setupResponseWait(approvedPolicy = hostedPolicy) {
   const s = await setup(approvedPolicy);
   const fetch = vi.fn<typeof globalThis.fetch>();
-  const ports = { fetch, openAIKey: () => 'SYNTHETIC_ONLY', anthropicKey: () => 'SYNTHETIC_ONLY' };
+  const openAIKey = vi.fn(() => 'SYNTHETIC_ONLY');
+  const ports = { fetch, openAIKey, anthropicKey: () => 'SYNTHETIC_ONLY' };
   const plan = () => prepareEngineResponse(s.checkpoint.authority, 'page_0_0_qa', {
     model: 'gpt-6.1-sol', service_tier: 'default', reasoning: { effort: 'medium' },
     instructions: 'Synthetic QA only', input: 'Synthetic data', max_output_tokens: 1000,
@@ -82,7 +83,7 @@ async function setupResponseWait(approvedPolicy = hostedPolicy) {
   const pending = (status = 'queued') => new Response(JSON.stringify({ id: responseId, status }));
   const checkpoint = async () => parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
   const meter = () => inspectEngineOrderMeter(s.db, s.checkpoint.authority);
-  return { ...s, fetch, plan, pending, checkpoint, meter };
+  return { ...s, fetch, openAIKey, plan, pending, checkpoint, meter };
 }
 
 describe('saved illustration recovery in the durable worker', () => {
@@ -199,6 +200,85 @@ describe('saved illustration recovery in the durable worker', () => {
 });
 
 describe('hosted QA Responses wait', () => {
+  function responseCompleted() {
+    return Response.json({ id: responseId, status: 'completed', model: 'gpt-6.1-sol', service_tier: 'default',
+      usage: { input_tokens: 100, output_tokens: 100 }, output_text: '{"answer":"synthetic"}' });
+  }
+  const poolerFailure = () => Object.assign(Error('synthetic pooler failure'), { code: 'P2028' });
+
+  it.each(['lease transfer', 'operator hold'])('fences a %s between claim commit and transport', async change => {
+    const s = await setupResponseWait(), orderId = 'synthetic_order', transact = s.db.$transaction;
+    const run = () => s.invoke(async r => { await r.call(s.plan()); });
+    let changed = false;
+    s.db.$transaction = (async (...args: unknown[]) => {
+      const result = await Reflect.apply(transact, s.db, args);
+      if (!changed && await s.db.atomicOperationReceipt.findFirst({ where: { orderId, kind: 'engine_site_call_claim_v1' } })) {
+        changed = true;
+        await transact.call(s.db, async tx => {
+          await tx.$queryRaw`SELECT id FROM "Order" WHERE id=${orderId} FOR UPDATE`;
+          if (change === 'lease transfer')
+            await tx.generationJob.update({ where: { orderId }, data: { lockedBy: 'synthetic_successor', leaseExpiresAt: new Date(Date.now() + 60_000) } });
+          else await tx.order.update({ where: { id: orderId }, data: { manualReviewRequired: true } });
+        });
+      }
+      return result;
+    }) as typeof transact;
+    try {
+      expect(await run()).toMatchObject({ kind: 'held', code: change === 'lease transfer' ? 'engine_worker_lease_lost' : 'engine_worker_order_ineligible',
+        terminalWritten: false, operatorParked: false });
+    } finally { s.db.$transaction = transact; }
+    expect(changed).toBe(true);
+    expect(s.openAIKey).not.toHaveBeenCalled();
+    expect(s.fetch).not.toHaveBeenCalled();
+    expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 1, accountedMicroUsd: s.plan().call.maximumMicroUsd });
+  });
+
+  it('rechecks the committed claim once after a transient final lease read', async () => {
+    const s = await setupResponseWait(), transact = s.db.$transaction;
+    s.fetch.mockImplementationOnce(async () => responseCompleted());
+    let afterClaim = false, fault = false;
+    s.db.$transaction = (async (...args: unknown[]) => {
+      if (afterClaim && !fault) { fault = true; throw poolerFailure(); }
+      const result = await Reflect.apply(transact, s.db, args);
+      afterClaim ||= !!await s.db.atomicOperationReceipt.findFirst({ where: { kind: 'engine_site_call_claim_v1' } });
+      return result;
+    }) as typeof transact;
+    try {
+      expect(await s.invoke(async r => { await r.call(s.plan()); })).toMatchObject({ kind: 'progress' });
+    } finally { s.db.$transaction = transact; }
+    expect(fault).toBe(true);
+    expect(s.fetch.mock.calls.map(([, options]) => options?.method)).toEqual(['POST']);
+    expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 0, knownEstimateMicroUsd: 1200 });
+  });
+
+  it.each([
+    ['pending', 'fence'], ['result', 'fence'], ['pending', 'acknowledgement'], ['result', 'acknowledgement'],
+  ] as const)('redelivers from a durable %s after losing its %s', async (receipt, failure) => {
+    const s = await setupResponseWait(), start = Date.now(), transact = s.db.$transaction;
+    const pending = receipt === 'pending';
+    s.fetch.mockImplementationOnce(async () => pending ? s.pending() : responseCompleted());
+    if (pending) s.fetch.mockImplementationOnce(async () => responseCompleted());
+    const run = (time: number) => s.invoke(async r => { await r.save('checked', (await r.call(s.plan())).output); }, { now: () => time });
+    let recorded = false, faults = 0;
+    const kind = pending ? 'engine_site_call_pending_v1' : 'engine_site_call_result_v1';
+    s.db.$transaction = (async (...args: unknown[]) => {
+      if (recorded && failure === 'fence' && faults++ === 0) throw poolerFailure();
+      const result = await Reflect.apply(transact, s.db, args);
+      recorded ||= !!await s.db.atomicOperationReceipt.findFirst({ where: { kind } });
+      if (recorded && failure === 'acknowledgement' && faults++ < 3) throw poolerFailure();
+      return result;
+    }) as typeof transact;
+    try {
+      expect(await run(start)).toMatchObject({ kind: 'held', terminalWritten: false, operatorParked: false });
+    } finally { s.db.$transaction = transact; }
+    expect(faults).toBeGreaterThan(0);
+    expect(await run(start + 60_000)).toMatchObject({ kind: 'progress' });
+    expect(s.fetch.mock.calls.map(([url, options]) => [String(url), options?.method])).toEqual([
+      [responsesUrl, 'POST'], ...(pending ? [[responsesUrl + '/' + responseId, 'GET']] : []),
+    ]);
+    expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 0, knownEstimateMicroUsd: 1200 });
+  });
+
   it('restores an accepted response ID after worker cancellation and polls it without a new POST', async () => {
     const s = await setupResponseWait(), interrupted = new AbortController();
     const start = Date.now(), plan = s.plan(), step = plan.call.step;
@@ -213,9 +293,9 @@ describe('hosted QA Responses wait', () => {
     expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 1, knownEstimateMicroUsd: 0, accountedMicroUsd: plan.call.maximumMicroUsd });
     const receipts = await s.db.atomicOperationReceipt.findMany({ where: { orderId: 'synthetic_order', kind: 'engine_site_call_pending_v1' } });
     expect(receipts).toHaveLength(1);
-    expect(receipts[0].result).toMatchObject({ value: { providerId: responseId, step, wireSha256: plan.call.wireSha256 } });
+    expect(receipts[0].result).toMatchObject({ value: { providerId: responseId, step, wireSha256: plan.call.wireSha256, deadlineAt: before.deadlineAt } });
     await expect(recordEngineCallPending(s.db, (await s.checkpoint()).authority,
-      step, plan.call.wireSha256, 'resp_different')).rejects.toThrow('payloadHash mismatch');
+      step, plan.call.wireSha256, 'resp_different', before.deadlineAt)).rejects.toThrow('payloadHash mismatch');
     expect(await invoke()).toMatchObject({ kind: 'progress' });
     expect(s.fetch.mock.calls.map(([url, options]) => [String(url), options?.method])).toEqual([
       [responsesUrl, 'POST'], [responsesUrl + '/' + responseId, 'GET'],
@@ -260,17 +340,42 @@ describe('hosted QA Responses wait', () => {
     expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 0, knownEstimateMicroUsd: 1200 });
   });
 
-  it('parks a changed accepted response ID without polling it or spending a second slot', async () => {
+  it.each([true, false])('parks a changed accepted response ID (prepared marker: %s)', async prepared => {
     const s = await setupResponseWait(), plan = s.plan();
     const run = () => s.invoke(async r => { await r.call(plan); });
     s.fetch.mockImplementationOnce(async () => s.pending());
     expect(await run()).toMatchObject({ kind: 'pending' });
     const checkpoint = await s.checkpoint();
     checkpoint.calls[plan.call.step].pendingId = 'resp_synthetic_other';
+    if (!prepared) delete checkpoint.calls[plan.call.step].preparedBeforeClaim;
     await s.db.generationJob.update({ where: { orderId: 'synthetic_order' }, data: { pipelineCache: { engineSite: checkpoint } } });
     expect(await run()).toMatchObject({ kind: 'held', code: 'engine_worker_pending_id_changed', operatorParked: true });
     expect(s.fetch.mock.calls.map(([, options]) => options?.method)).toEqual(['POST']);
+    expect(s.openAIKey).toHaveBeenCalledTimes(1);
     expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 1, blocked: true, accountedMicroUsd: plan.call.maximumMicroUsd });
+  });
+
+  it.each([true, false])('reads a historical cache-only handle only with the matching claim (claim: %s)', async claimed => {
+    const s = await setupResponseWait(), interrupted = new AbortController(), plan = s.plan();
+    const prepare = { ...plan, async execute(_id: string | undefined, _signal: AbortSignal, guard: () => Promise<void>) {
+      interrupted.abort();
+      await guard();
+      throw Error('synthetic dispatch should be fenced');
+    } };
+    expect(await s.invoke(async r => { await r.call(prepare); }, { signal: interrupted.signal }))
+      .toMatchObject({ kind: 'held', code: 'engine_worker_cancelled' });
+    const state = await s.checkpoint(), call = state.calls[plan.call.step];
+    if (claimed) await reserveEngineCall(s.db, { authority: state.authority, call: plan.call });
+    call.pendingId = responseId;
+    delete call.preparedBeforeClaim;
+    await s.db.generationJob.update({ where: { orderId: 'synthetic_order' }, data: { pipelineCache: { engineSite: state } } });
+    if (claimed) s.fetch.mockImplementationOnce(async () => responseCompleted());
+    expect(await s.invoke(async r => { await r.call(plan); })).toMatchObject(claimed
+      ? { kind: 'progress' } : { kind: 'held', code: 'engine_result_without_claim' });
+    expect(s.fetch.mock.calls.map(([url, options]) => [String(url), options?.method]))
+      .toEqual(claimed ? [[responsesUrl + '/' + responseId, 'GET']] : []);
+    expect(s.openAIKey).toHaveBeenCalledTimes(claimed ? 1 : 0);
+    expect(await s.meter()).toMatchObject({ logicalCalls: claimed ? 1 : 0, pendingCalls: 0 });
   });
 
   it('stops exactly at the original one-hour boundary and leaves the full paid reserve counted', async () => {
@@ -282,10 +387,14 @@ describe('hosted QA Responses wait', () => {
     expect(await run()).toMatchObject({ kind: 'pending' });
     time += 3_599_000;
     expect(await run()).toMatchObject({ kind: 'pending' });
+    const state = await s.checkpoint();
+    state.calls[plan.call.step].deadlineAt += 90_000;
+    await s.db.generationJob.update({ where: { orderId: 'synthetic_order' }, data: { pipelineCache: { engineSite: state } } });
     time += 1000;
     expect(await run()).toMatchObject({ kind: 'held', code: 'engine_worker_pending_deadline' });
     expect(await run()).toMatchObject({ kind: 'busy' });
     expect(s.fetch.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET']);
+    expect(s.openAIKey).toHaveBeenCalledTimes(2);
     expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 1, blocked: true,
       accountedMicroUsd: plan.call.maximumMicroUsd, knownEstimateMicroUsd: 0 });
     const checkpoint = await s.checkpoint();

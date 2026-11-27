@@ -5,7 +5,8 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
 import { authorityDigest, engineOrderAuthoritySchema, engineQualityHoldDomain, engineSiteFail, EngineSiteError, type EngineOrderAuthority } from './contract';
 import {
-  engineCallAuthorityDigest, hasEngineCallClaim, inspectEngineOrderMeter, readEngineCallPending, readEngineCallResult,
+  engineCallAuthorityDigest, hasEngineCallClaim, inspectEngineOrderMeter, readEngineCallPending, readEngineCallPendingLocked,
+  readEngineCallResult, readEngineCallResultLocked,
   recordEngineCallPending, reserveEngineCall, settleEngineCall, type EngineCall,
 } from './order-meter';
 import { isRetryablePoolerError } from '@/lib/generation-pipeline/atomic-operation';
@@ -122,9 +123,10 @@ async function lockJobLease(tx: Prisma.TransactionClient, orderId: string, worke
 export async function engineLeaseWrite(db: PrismaClient, orderId: string, workerId: string,
   work: (tx: Prisma.TransactionClient) => Promise<void>, now = new Date()) {
   return db.$transaction(async tx => {
-    const orders = await tx.$queryRaw<Array<{ status: string; deliveryHoldReason: string | null }>>`
-      SELECT "status"::text AS status, "deliveryHoldReason" FROM "Order" WHERE id=${orderId} FOR UPDATE`;
-    if (orders.length !== 1 || !['paid', 'generating'].includes(orders[0].status) || orders[0].deliveryHoldReason !== null)
+    const orders = await tx.$queryRaw<Array<{ status: string; deliveryHoldReason: string | null; manualReviewRequired: boolean }>>`
+      SELECT "status"::text AS status, "deliveryHoldReason", "manualReviewRequired" FROM "Order" WHERE id=${orderId} FOR UPDATE`;
+    if (orders.length !== 1 || !['paid', 'generating'].includes(orders[0].status) || orders[0].deliveryHoldReason !== null ||
+        orders[0].manualReviewRequired)
       engineSiteFail('engine_worker_order_ineligible');
     await lockJobLease(tx, orderId, workerId, now);
     await work(tx);
@@ -283,15 +285,16 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       if (settlement) engineSiteFail(settlement.estimatedMicroUsd === null
         ? 'engine_worker_provider_cost_unknown' : 'engine_worker_private_result_persistence_failed');
       const claimedAlready = !prior?.pendingId && await hasEngineCallClaim(db, orderId, step);
-      const recordedPending = prior && (claimedAlready || prior.preparedBeforeClaim && prior.pendingId)
-        ? await readEngineCallPending(db, authority, step, wireSha256) : null;
-      if (prior?.preparedBeforeClaim && prior.pendingId && prior.pendingId !== recordedPending)
+      const recordedPending = prior && (claimedAlready || prior.pendingId)
+        ? await readEngineCallPending(db, authority, step, wireSha256, prior.pendingId) : null;
+      if (prior?.preparedBeforeClaim && prior.pendingId && !recordedPending)
         engineSiteFail('engine_worker_pending_id_changed');
-      const pendingId = prior?.pendingId ?? recordedPending ?? undefined;
+      const pendingId = recordedPending?.providerId ?? prior?.pendingId;
       if (!pendingId && (claimedAlready || prior && !prior.preparedBeforeClaim))
         engineSiteFail('engine_worker_dispatch_outcome_unknown');
       if (prior && pendingId) {
         prior.pendingId = pendingId;
+        prior.deadlineAt = Math.min(prior.deadlineAt, recordedPending?.deadlineAt ?? prior.deadlineAt);
         if (now() >= prior.deadlineAt) engineSiteFail('engine_worker_pending_deadline');
       }
       const remaining = maximumMs - (now() - start);
@@ -320,14 +323,14 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         await persist();
       }
       const checkResponseDeadline = () => {
-        if (hostedWait && now() >= checkpoint.calls[step].deadlineAt) engineSiteFail('engine_worker_pending_deadline');
+        if ((hostedWait || pendingId) && now() >= checkpoint.calls[step].deadlineAt) engineSiteFail('engine_worker_pending_deadline');
       };
       const timeoutMs = hostedWait
         ? Math.min(maximumMs - (now() - start) - MARGIN_MS, checkpoint.calls[step].deadlineAt - now())
         : maximumMs - (now() - start) - MARGIN_MS;
       if (timeoutMs <= 0) engineSiteFail('engine_worker_pre_dispatch_timeout');
       const providerSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-      const dispatch: { gate: 'waiting' | 'checking' | 'open'; claimed: boolean } = { gate: 'waiting', claimed: false };
+      const dispatch: { gate: 'waiting' | 'checking' | 'open' } = { gate: 'waiting' };
       const dispatchFence = async () => {
         if (dispatch.gate !== 'waiting') engineSiteFail('engine_worker_dispatch_gate_reentered');
         dispatch.gate = 'checking';
@@ -339,7 +342,12 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
             if (providerSignal.aborted) engineSiteFail('engine_worker_pre_dispatch_timeout');
           } });
           if (!grant.dispatchGranted) engineSiteFail('engine_worker_dispatch_outcome_unknown');
-          dispatch.claimed = true;
+          // The claim can be acknowledged after the lease has been transferred. Recheck before credentials or transport.
+          await fence().catch(error => {
+            if (isRetryablePoolerError(error) && !signal.aborted && !providerSignal.aborted) return fence();
+            throw error;
+          });
+          checkResponseDeadline(); validatePlan();
         }
         check();
         if (providerSignal.aborted) engineSiteFail('engine_worker_pre_dispatch_timeout');
@@ -349,7 +357,7 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       let answer: Awaited<ReturnType<PreparedEngineCall['execute']>>;
       try { answer = await plan.execute(pendingId, providerSignal, dispatchFence); }
       catch (cause) {
-        if (!pendingId && !dispatch.claimed) throw cause;
+        if (dispatch.gate !== 'open') throw cause;
         checkResponseDeadline();
         throw Object.assign(new EngineSiteError('engine_worker_provider_outcome_unknown'), { cause });
       }
@@ -359,10 +367,10 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         if (!pendingId) {
           const evidence = answer.raw as { id?: unknown } | null;
           if (evidence?.id !== answer.id) engineSiteFail('engine_worker_pending_id_invalid');
-          await recordEngineCallPending(db, authority, step, wireSha256, answer.id);
+          await recordEngineCallPending(db, authority, step, wireSha256, answer.id, checkpoint.calls[step].deadlineAt);
         }
-        await fence();
         checkpoint.calls[step].pendingId = answer.id; checkpoint.calls[step].polls += 1;
+        await fence();
         await persist(); checkResponseDeadline(); pause = 'pending'; throw yielded;
       }
       const completed = answer.result.usable !== false;
@@ -381,9 +389,9 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       const recovery = recoverableResponseFailure(authority, step, completed, answer.result, wireSha256);
       await settleEngineCall(db, { authority, step, wireSha256, completed,
         estimatedMicroUsd: answer.result.estimatedMicroUsd, receiptSha256: valueHash(saved), privateResultAssetId, ...recovery });
-      await fence();
       checkpoint.calls[step].resultAssetId = privateResultAssetId;
-      checkpoint.calls[step].settled = true; progress(); await persist();
+      checkpoint.calls[step].settled = true;
+      await fence(); progress(); await persist();
       // Unknown usage stops here, except an evidenced transient narration failure: its debit is the meter's whole reservation.
       if (answer.result.estimatedMicroUsd === null && !recovery.narrationTransientFailure) engineSiteFail('engine_worker_provider_cost_unknown');
       if (!completed) throw engineUnusableResult('engine_worker_provider_result_unusable', answer.result, !!recovery.narrationTransientFailure);
@@ -421,8 +429,16 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         'engine_worker_pending_id_changed', 'engine_worker_pending_id_invalid', 'engine_worker_pending_request_changed'].includes(code);
       for (const [step, call] of Object.entries(checkpoint.calls)) {
         if (needsCallReconciliation) break;
-        if (!call.settled && !call.pendingId && (!call.preparedBeforeClaim || await hasEngineCallClaim(tx, orderId, step)))
-          needsCallReconciliation = true;
+        if (call.settled || call.pendingId) continue;
+        const claimed = await hasEngineCallClaim(tx, orderId, step);
+        if (!claimed) {
+          needsCallReconciliation = !call.preparedBeforeClaim;
+          continue;
+        }
+        const settled = await readEngineCallResultLocked(tx, authority, step, call.wireSha256);
+        needsCallReconciliation = settled
+          ? !settled.privateResultAssetId || (settled.estimatedMicroUsd === null && !settled.narrationTransientFailure)
+          : !await readEngineCallPendingLocked(tx, authority, step, call.wireSha256);
       }
       const failures = (checkpoint.recovery?.failures ?? 0) + 1;
       const operator = !terminal && (qualityDomain !== undefined || needsCallReconciliation || failures >= ENGINE_INFRA_MAX_FAILURES);

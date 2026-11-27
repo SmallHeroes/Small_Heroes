@@ -49,8 +49,11 @@ const resultSchema = z.object({
   narrationTransientFailure: z.literal(true).optional(),
 }).strict();
 export type EngineCallResult = z.infer<typeof resultSchema>;
+const pendingProviderId = z.string().max(200).regex(/^(?:resp_|msgbatch_)[A-Za-z0-9_-]+$/);
 const pendingSchema = resultSchema.pick({ step: true, wireSha256: true, authoritySha256: true }).extend({
-  providerId: z.string().max(200).regex(/^(?:resp_|msgbatch_)[A-Za-z0-9_-]+$/),
+  providerId: pendingProviderId,
+  // The older receipt shape remains readable. Every new receipt pins the admitted deadline.
+  deadlineAt: z.number().int().positive().optional(),
 });
 const unwrap = <T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> => z.object({ value: schema }).strict().parse(input).value;
 export function engineCallAuthorityDigest(authority: EngineOrderAuthority, step: string) {
@@ -320,9 +323,10 @@ async function requireBoundClaim(tx: Tx, orderId: string, binding: Pick<EngineCa
 }
 
 /** An accepted asynchronous request can be recorded even after the writer loses its lease. No progress or cost is updated. */
-export async function recordEngineCallPending(db: PrismaClient, authority: EngineOrderAuthority, step: string, wireSha256: string, providerId: string) {
+export async function recordEngineCallPending(db: PrismaClient, authority: EngineOrderAuthority, step: string, wireSha256: string,
+  providerId: string, deadlineAt: number) {
   if (authority.coverContinuation?.historicalSteps.includes(step)) engineSiteFail('engine_cover_continuation_parent_closed');
-  const pending = pendingSchema.parse({ step, wireSha256, authoritySha256: authorityDigest(authority), providerId });
+  const pending = pendingSchema.required().parse({ step, wireSha256, authoritySha256: authorityDigest(authority), providerId, deadlineAt });
   return runAtomicOperation(db, {
     operationKey: callKey(authority.orderId, step, 'pending'), orderId: authority.orderId, kind: KINDS.pending,
     payloadHash: hashOperationPayload(pending),
@@ -337,18 +341,30 @@ export async function recordEngineCallPending(db: PrismaClient, authority: Engin
   });
 }
 
-export async function readEngineCallPending(db: PrismaClient, authority: EngineOrderAuthority, step: string, wireSha256: string) {
+export async function readEngineCallPending(db: PrismaClient, authority: EngineOrderAuthority, step: string, wireSha256: string,
+  cachedProviderId?: string) {
   return db.$transaction(async tx => {
-    await lockOrder(tx, authority.orderId); await requireAuthority(tx, authority);
-    const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(authority.orderId, step, 'pending') } });
-    if (!row) return null;
-    const pending = unwrap(pendingSchema, row.result);
-    if (row.kind !== KINDS.pending || row.orderId !== authority.orderId || pending.step !== step || pending.wireSha256 !== wireSha256 ||
-        pending.authoritySha256 !== authorityDigest(authority) || row.payloadHash !== hashOperationPayload(pending))
-      engineSiteFail('engine_worker_pending_request_changed');
-    await requireBoundClaim(tx, authority.orderId, pending);
-    return pending.providerId;
+    await lockOrder(tx, authority.orderId);
+    return readEngineCallPendingLocked(tx, authority, step, wireSha256, cachedProviderId);
   });
+}
+
+/** The caller holds the Order lock, including when classifying recovery after an ambiguous database acknowledgement. */
+export async function readEngineCallPendingLocked(tx: Tx, authority: EngineOrderAuthority, step: string, wireSha256: string,
+  cachedProviderId?: string) {
+  await requireAuthority(tx, authority);
+  const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(authority.orderId, step, 'pending') } });
+  const binding = { step, wireSha256, authoritySha256: authorityDigest(authority) };
+  const pending = row ? unwrap(pendingSchema, row.result) : null;
+  if (row && pending && (row.kind !== KINDS.pending || row.orderId !== authority.orderId || pending.step !== step ||
+      pending.wireSha256 !== wireSha256 || pending.authoritySha256 !== binding.authoritySha256 ||
+      row.payloadHash !== hashOperationPayload(pending)))
+    engineSiteFail('engine_worker_pending_request_changed');
+  if (cachedProviderId !== undefined && (!pendingProviderId.safeParse(cachedProviderId).success ||
+      pending && pending.providerId !== cachedProviderId))
+    engineSiteFail('engine_worker_pending_id_changed');
+  if (pending || cachedProviderId !== undefined) await requireBoundClaim(tx, authority.orderId, binding);
+  return pending;
 }
 
 /**
@@ -397,13 +413,23 @@ export async function settleEngineCall(db: PrismaClient, input: {
 /** Recover the same settled bytes after a crash between settlement and the job checkpoint write. */
 export async function readEngineCallResult(db: PrismaClient, authority: EngineOrderAuthority, step: string) {
   return db.$transaction(async tx => {
-    await lockOrder(tx, authority.orderId); await requireAuthority(tx, authority);
-    const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(authority.orderId, step, 'result') } });
-    if (!row) return null;
-    const result = unwrap(resultSchema, row.result);
-    const expected = engineCallAuthorityDigest(authority, step);
-    if (row.kind !== KINDS.result || row.orderId !== authority.orderId || result.step !== step || result.authoritySha256 !== expected ||
-        row.payloadHash !== hashOperationPayload(result)) engineSiteFail('engine_result_binding');
-    return result;
+    await lockOrder(tx, authority.orderId);
+    return readEngineCallResultLocked(tx, authority, step);
   });
+}
+
+/** The caller holds the Order lock. Recovery checks also bind the result to the reserved wire. */
+export async function readEngineCallResultLocked(tx: Tx, authority: EngineOrderAuthority, step: string, wireSha256?: string) {
+  await requireAuthority(tx, authority);
+  const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(authority.orderId, step, 'result') } });
+  if (!row) return null;
+  const result = unwrap(resultSchema, row.result);
+  const expected = engineCallAuthorityDigest(authority, step);
+  if (row.kind !== KINDS.result || row.orderId !== authority.orderId || result.step !== step || result.authoritySha256 !== expected ||
+      row.payloadHash !== hashOperationPayload(result)) engineSiteFail('engine_result_binding');
+  if (wireSha256 !== undefined) {
+    if (result.wireSha256 !== wireSha256) engineSiteFail('engine_result_binding');
+    await requireBoundClaim(tx, authority.orderId, result);
+  }
+  return result;
 }
