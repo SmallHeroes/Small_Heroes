@@ -1,4 +1,4 @@
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
 import type { SavedSheet } from '../simple-book-reviewed-audition';
 import { companionScaleAuthority } from '../companion-scale-authority';
@@ -3383,6 +3383,63 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       h.args.render.mock.calls.map(([step]) => step);
     const judged = (h: Awaited<ReturnType<typeof proofInput>>['h']) =>
       h.args.judge.mock.calls.map(([step]) => step);
+
+    it('draws a new cover view in the existing correction slot for a confirmed cover scene defect', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      const result = await runNativeBookFrames({ ...input, ...recoveryOptions, coverCameraRecovery: COVER_CAMERA_RECOVERY,
+        judge: async (...args) => {
+          const reply = await input.judge(...args);
+          return args[0] === 'page_0_0_qa' ? findingReply(reply, 'defect') : reply;
+        },
+      });
+      const first = h.args.render.mock.calls.find(([step]) => step === 'page_0_0')!;
+      const second = h.args.render.mock.calls.find(([step]) => step === 'page_0_1')!;
+      expect(second[1]).toContain('FRESH COVER COMPOSITION');
+      expect(second[1]).not.toContain('UNTRUSTED REVIEW SENTENCE');
+      expect(second[2]).toEqual(first[2]);
+      expect(second[3]).toBe('book_identity');
+      expect(drawn(h)).not.toContain('page_0_2');
+      expect(result.status).toBe('qa_supported_audition');
+    });
+
+    it.each(['pass', 'changed_parent', 'same_pixels', 'unusable', 'identity', 'third_hold'] as const)(
+      'recovers an exact two-attempt cover with one new view and handles %s', async scenario => {
+        const { h, input } = await proofInput(within, BOOK);
+        const priorHash = image('page_0_1').imageSha;
+        const result = runNativeBookFrames({ ...input, ...recoveryOptions, coverCameraRecovery: COVER_CAMERA_RECOVERY,
+          coverContinuation: { version: SAVED_PAGE_RECOVERY, pageNumber: 0, attempts: 2, reason: 'edit_exhausted',
+            candidateSha: scenario === 'changed_parent' ? 'a'.repeat(64) : priorHash,
+            rechecked: false, reviewEndedAtOutputLimit: false, requirements: ['scene_plan'] },
+          render: async (...args) => {
+            const candidate = await input.render(...args);
+            return scenario === 'same_pixels' && args[0] === 'page_0_2' ? { ...candidate, imageSha: priorHash } : candidate;
+          },
+          judge: async (...args) => {
+            const step = args[0], reply = await input.judge(...args);
+            if (/^page_0_[01]_qa$/.test(step) || step === 'page_0_2_qa' && scenario === 'third_hold')
+              return findingReply(reply, 'defect');
+            return step === 'page_0_2_qa' && scenario === 'unusable' ? null : reply;
+          },
+          identity: async (step) => step === 'page_0_2_identity' && scenario === 'identity' ? identity(.69) : input.identity(step),
+        });
+        if (scenario === 'pass') {
+          expect((await result).status).toBe('qa_supported_audition');
+          expect(h.saved.get('page_0')).toMatchObject({ chosen: { attempt: 2 }, attempts: { length: 3 } });
+          expect(drawn(h).slice(3)).toEqual(BOOK.slice(1).map(n => 'page_' + n + '_0'));
+        } else if (scenario === 'changed_parent') {
+          await expect(result).rejects.toThrow('audition_cover_continuation_parent');
+          expect(drawn(h)).toEqual(['page_0_0', 'page_0_1']);
+        } else {
+          await expect(result).rejects.toThrow('audition_saved_page_held');
+          expect(h.saved.get(COVER_CONTINUATION_HOLD_OUTPUT)).toMatchObject({ attempts: 3, pageNumber: 0,
+            reason: scenario === 'unusable' ? 'unusable_evidence' : scenario === 'identity' ? 'identity' : 'edit_exhausted' });
+          expect(drawn(h)).toEqual(['page_0_0', 'page_0_1', 'page_0_2']);
+        }
+        expect(h.prompts.get('page_0_1')).toContain('Edit the first image in place');
+        expect(judged(h)).not.toContain('page_0_2_qa2');
+        if (scenario === 'same_pixels') expect(judged(h)).not.toContain('page_0_2_qa');
+      },
+    );
 
     it('rechecks the exact paid candidate, context, references and predecessor once, then finishes all nine frames', async () => {
       const { h, input } = await proofInput(within, BOOK);

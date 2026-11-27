@@ -1,5 +1,6 @@
 import 'server-only';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, SAVED_PAGE_HOLD_OUTPUT, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, SAVED_PAGE_HOLD_OUTPUT, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { coverPlanningAuthority } from './cover-continuation-record';
 import { readFileSync } from 'fs';
 import { createHash } from 'crypto';
 import sharp from 'sharp';
@@ -160,10 +161,10 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     const render = async (step: string, prompt: string, refs: AuditionImage[], mode: GenerateGPTImageInput['referenceMode'], roles?: readonly BookDesignReferenceRole[]) => {
       runtime.check(); const bytes = refs.map(bytesOf);
       const portrait = /^page_[0-8]_[0-2]$/.test(step) || (recovery && step === 'page_'+recovery.edit.page+'_'+(recovery.edit.redraw?4:3));
-      const preparedImage = prepareEngineImage(authority, step, { finalPrompt: prompt, referenceMode: mode,
+      const preparedImage = prepareEngineImage(coverPlanningAuthority(runtime.checkpoint, step), step, { finalPrompt: prompt, referenceMode: mode,
         ...(roles ? { referenceRoles: roles } : {}), size: portrait ? '1024x1536' : '1024x1024',
         referenceImages: bytes.map(dataURL), exactReferenceBytes: bytes, requireReferenceEdit: bytes.length > 0 }, ports);
-      const frame = boundPageRetry && /^page_([0-8])_[01]$/.exec(step);
+      const frame = boundPageRetry && /^page_([0-8])_[012]$/.exec(step);
       if (frame) checkRepeatedPageDraw(pageDraws, frame[1], preparedImage);
       const result = await runtime.call(preparedImage);
       const output = z.object({ b64: z.string(), imageSha: z.string().length(64) }).parse(result.output);
@@ -173,8 +174,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     };
     const identity = async (step: string, child: AuditionImage, candidate: AuditionImage) => {
       const body = planPageChildResemblanceVisionRequest(dataURL(bytesOf(child)), dataURL(bytesOf(candidate)), 'gpt-4o');
-      const slot = authority.budget.steps.find(s => s.id === step); if (!slot) engineSiteFail('engine_step_not_authorized');
-      const wire = { version: 'engine-site-identity/v1', step, authoritySha256: canonicalHash(authority), body, maxRetries: 0 };
+      const planAuthority = coverPlanningAuthority(runtime.checkpoint, step);
+      const slot = planAuthority.budget.steps.find(s => s.id === step); if (!slot) engineSiteFail('engine_step_not_authorized');
+      const wire = { version: 'engine-site-identity/v1', step, authoritySha256: canonicalHash(planAuthority), body, maxRetries: 0 };
       const result = await runtime.call({ wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: slot.maximumMicroUsd }, requiredMs: 60_000,
         admitSaved: async answer => {
           const raw = answer.raw as any;
@@ -214,6 +216,11 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     };
     if(args.locationsRepairPreparation&&args.locationsV2RepairPreparation)engineSiteFail('local_locations_v2_preparation_changed');
     let prepared: any = await runtime.load('prepared_source');
+    const cover = authority.coverContinuation;
+    const coverParentHold = cover ? savedPageHoldSchema.parse(await runtime.load(SAVED_PAGE_HOLD_OUTPUT)) : undefined;
+    if (cover && (!prepared || snapshot.appearance.kind !== 'description' ||
+        canonicalHash(prepared) !== cover.preparedSourceSha256 || canonicalHash(coverParentHold) !== cover.savedPageHoldSha256))
+      engineSiteFail('engine_cover_continuation_evidence_changed');
     if (prepared && authority.storyContinuation) await verifySavedStoryContinuation(runtime, snapshot, ports, prepared);
     const locationCap=args.locationsV2RepairPreparation??args.locationsRepairPreparation;
     if(args.currentLocationsRepair&&(!prepared||locationCap||args.childBindingPreparation||args.initialPreparation))
@@ -390,7 +397,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
           const body = { model: 'gpt-6.1-sol', store: false, service_tier: 'default', reasoning: { effort: 'medium' },
             instructions: LOCATIONS_OPENING_INSTRUCTION, input: canonicalJson({ ...input, inputSha256: canonicalHash(input) }),
             max_output_tokens: 12_000, text: { format: zodTextFormat(locationsOpeningAnswerSchema, 'locations_opening_state') } };
-          const result = await runtime.call(prepareEngineResponse(authority, LOCATION_STATE_PLAN_STEP.id, body, value => {
+          const result = await runtime.call(prepareEngineResponse(coverPlanningAuthority(runtime.checkpoint, LOCATION_STATE_PLAN_STEP.id), LOCATION_STATE_PLAN_STEP.id, body, value => {
             admitLocationsOpeningState(input, value);
             return value;
           }, ports));
@@ -512,6 +519,8 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         const prior = await runtime.load(`native_page_${n}`) as SavedPage | null;
         if (!prior) break;
         if (prior.pageNumber !== n || prior.status !== 'qa_supported') engineSiteFail('engine_native_checkpoint_invalid');
+        if (cover && n === 0 && (prior.chosen.attempt !== 2 || prior.attempts.length !== 3 ||
+            prior.chosen.candidate.imageName !== 'page_0_2.png')) engineSiteFail('engine_native_checkpoint_invalid');
         resumePages[n] = prior; saved[`page_${n}`] = prior;
         const step = prior.chosen.candidate.imageName.replace(/\.png$/, '');
         const result = await runtime.result(step);
@@ -528,6 +537,8 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(boundPageRetry ? { pageRetryPolicy: BOUND_PAGE_RETRY_POLICY } : {}),
         ...(authority.savedPageRecoveryPolicy ? { savedPageRecovery: authority.savedPageRecoveryPolicy } : {}),
         ...(authority.savedPageRecoveryPolicy && authority.pageRedrawRecoveryPolicy ? { pageRedraw: authority.pageRedrawRecoveryPolicy } : {}),
+        ...(authority.coverCameraRecoveryPolicy ? { coverCameraRecovery: authority.coverCameraRecoveryPolicy } : {}),
+        ...(coverParentHold ? { coverContinuation: coverParentHold } : {}),
         ...(spentReviewReasks===undefined?{}:{spentReviewReasks}),
         ...(replayAttempts?{replayAttempts}:{}),
         ...(recovery?{exhaustedFrameEdit:recovery.edit,usedCurrentCorrection:recovery.usedCurrentCorrection}:{}),
@@ -555,6 +566,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         }, judge: judged, identity, save: (name, value) => {
           if (name === SAVED_PAGE_HOLD_OUTPUT && authority.savedPageRecoveryPolicy)
             return runtime.save(name, savedPageHoldSchema.parse(value)).then(() => engineSiteFail(ENGINE_SAVED_PAGE_HELD));
+          if (name === COVER_CONTINUATION_HOLD_OUTPUT && cover)
+            return runtime.save(name, z.union([savedPageHoldSchema, coverContinuationHoldSchema]).parse(value))
+              .then(() => engineSiteFail(ENGINE_SAVED_PAGE_HELD));
           saved[name] = value;
           if (boundPageRetry && /^page_retry_[0-8]$/.test(name)) return runtime.save(name, value);
           if (/^page_[0-8]$/.test(name)) {

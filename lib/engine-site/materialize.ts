@@ -56,6 +56,8 @@ export function createEngineMaterializer(args: { db: PrismaClient; storage: Engi
     const prepared = await runtime.load('prepared_source') as any, native = await runtime.load('native_book') as { pages: SavedPage[] } | null;
     if (!prepared || !native || native.pages.length !== 9 || native.pages.some((p, i) => p.pageNumber !== i || !p.chosen || (evaluation?.localReaderCompletion ? !localEvaluationEligible(p.chosen) : p.status !== 'qa_supported')))
       engineSiteFail('engine_materialization_incomplete');
+    if (authority.coverContinuation && (native.pages[0].attempts.length !== 3 || native.pages[0].chosen.attempt !== 2 ||
+        native.pages[0].chosen.candidate.imageName !== 'page_0_2.png')) engineSiteFail('engine_materialization_frame_changed');
     const source = prepared.source, title = source.manuscript.title as string;
     const texts = [title, ...source.manuscript.pages.map((p: { text: string }) => p.text)];
     if (texts.length !== 9 || texts.some(t => typeof t !== 'string' || !t.trim())) engineSiteFail('engine_materialization_texts');

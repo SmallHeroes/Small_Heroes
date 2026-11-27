@@ -58,6 +58,7 @@ export async function GET() {
       } : {}),
       ...(policy.engineProfile?.savedPageRecoveryPolicy ? { savedPageRecoveryPolicy: policy.engineProfile.savedPageRecoveryPolicy } : {}),
       ...(policy.engineProfile?.pageRedrawRecoveryPolicy ? { pageRedrawRecoveryPolicy: policy.engineProfile.pageRedrawRecoveryPolicy } : {}),
+      ...(policy.engineProfile?.coverCameraRecoveryPolicy ? { coverCameraRecoveryPolicy: policy.engineProfile.coverCameraRecoveryPolicy } : {}),
       ...(policy.engineProfile?.narrationRetryPolicy ? { narrationRetryPolicy: policy.engineProfile.narrationRetryPolicy } : {}),
       ...(policy.engineProfile?.storyComparisonOutputRetryPolicy ? {
         storyComparisonOutputRetryPolicy: policy.engineProfile.storyComparisonOutputRetryPolicy,

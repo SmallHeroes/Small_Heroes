@@ -3,6 +3,7 @@ import { ReviewedAuditionError } from '@/lib/personal-wizard/simple-book-reviewe
 import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { EngineSiteError } from './contract';
 import type { EngineRuntime } from './durable-worker';
+import { coverPlanningAuthority } from './cover-continuation-record';
 import { prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
 import { ENGINE_RESPONSES_OUTPUT_LIMIT } from './story-comparison-retry-policy';
 
@@ -13,7 +14,7 @@ export function createNativeReviewCaller(runtime: EngineRuntime, ports: EnginePr
   const truncatedReviews = new Map<string, string>();
   return async (step: string, body: Parameters<typeof prepareEngineResponse>[2], kind: 'page' | 'sheet') => {
     const originalStep = truncatedReviews.get(step);
-    const plan = prepareEngineResponse(authority, originalStep ?? step, body, x => x, ports,
+    const plan = prepareEngineResponse(coverPlanningAuthority(runtime.checkpoint, originalStep ?? step), originalStep ?? step, body, x => x, ports,
       originalStep ? { repeatPageReview: true } : undefined);
     try {
       return (await runtime.call(plan)).output;

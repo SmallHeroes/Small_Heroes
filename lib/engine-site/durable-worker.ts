@@ -31,6 +31,7 @@ const MARGIN_MS = 45_000;
 const checkpointSchema = z.object({
   version: z.literal('engine-site-job/v1'), authority: engineOrderAuthoritySchema,
   storyParentAuthority: engineOrderAuthoritySchema.optional(),
+  coverParentAuthority: engineOrderAuthoritySchema.optional(),
   ownerId: z.string().min(1), draftId: z.string().min(1), snapshotSha256: z.string().length(64),
   phase: z.enum(['story', 'native', 'materialize', 'accept', 'held', 'operator', 'done']),
   progressAt: z.number().int().positive().optional(),
@@ -44,11 +45,16 @@ const checkpointSchema = z.object({
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
   outputs: z.record(z.string().uuid()), waiting: z.object({ step: z.string(), requiredMs: z.number() }).strict().nullable(),
-}).strict().superRefine(({ authority, storyParentAuthority }, ctx) => {
+}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority }, ctx) => {
   if (authority.storyContinuation ? !storyParentAuthority || storyParentAuthority.storyContinuation ||
       storyParentAuthority.orderId !== authority.orderId ||
       authorityDigest(storyParentAuthority) !== authority.storyContinuation.parentAuthoritySha256 : storyParentAuthority !== undefined)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyParentAuthority'], message: 'story_continuation_parent_changed' });
+  if (authority.coverContinuation ? !coverParentAuthority || coverParentAuthority.coverContinuation ||
+      coverParentAuthority.orderId !== authority.orderId ||
+      authorityDigest(coverParentAuthority) !== authority.coverContinuation.parentAuthoritySha256
+    : coverParentAuthority !== undefined)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['coverParentAuthority'], message: 'cover_continuation_parent_changed' });
 });
 export type EngineCheckpoint = z.infer<typeof checkpointSchema>;
 export type EngineProviderResult = { output: unknown; raw: unknown; estimatedMicroUsd: number | null;
@@ -198,6 +204,9 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       await fence();
       const recorded = await readEngineCallResult(db, authority, step);
       if (!recorded?.completed || !recorded.privateResultAssetId || recorded.estimatedMicroUsd === null) engineSiteFail('engine_worker_result_unavailable');
+      if (authority.coverContinuation?.historicalSteps.includes(step) &&
+          (checkpoint.calls[step]?.resultAssetId !== recorded.privateResultAssetId || checkpoint.calls[step]?.wireSha256 !== recorded.wireSha256))
+        engineSiteFail('engine_cover_continuation_history_changed');
       const saved = await readJson(recorded.privateResultAssetId);
       if (valueHash(saved) !== recorded.receiptSha256 || saved.wireSha256 !== recorded.wireSha256 || !saved.completed)
         engineSiteFail('engine_worker_result_changed');
@@ -221,6 +230,13 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         engineSiteFail('engine_worker_response_wait_policy_changed');
       const prior = checkpoint.calls[step];
       if (prior && prior.wireSha256 !== wireSha256) engineSiteFail('engine_worker_call_changed');
+      if (authority.coverContinuation?.historicalSteps.includes(step)) {
+        if (!prior?.settled || !prior.resultAssetId || !plan.admitSaved) engineSiteFail('engine_cover_continuation_history_changed');
+        const result = await runtime.result(step);
+        if (!result.usable) engineSiteFail('engine_cover_continuation_history_changed');
+        await plan.admitSaved(result);
+        return result;
+      }
       const settlement = prior ? await readEngineCallResult(db, authority, step) : null;
       if (prior && settlement?.privateResultAssetId && !prior.resultAssetId) prior.resultAssetId = settlement.privateResultAssetId;
       if (prior?.resultAssetId) {

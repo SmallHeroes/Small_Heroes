@@ -322,14 +322,20 @@ const ENGINE_AUTHORITY_WRITERS: Record<string, { signatures: readonly string[]; 
     'generationJob.update[currentStage,pipelineCache]',
   ], guards: ['await runAtomicOperation(db', 'await lockEngineOrder(tx,orderId)', 'current.holdSha256!==command.expectedHoldSha256',
     'current.receiptSha256!==before.receiptSha256', "command.action==='resume'&&!resume.allowed", 'await failEngineOrder(db,orderId',
-    'engineAbsoluteDeadlineExpired(', 'current.checkpoint?.authority.storyContinuation?.activatedAt ?? current.job.createdAt.getTime()',
+    'engineAbsoluteDeadlineExpired(', 'current.checkpoint?.authority.coverContinuation?.activatedAt ??',
+    'current.checkpoint?.authority.storyContinuation?.activatedAt ?? current.job.createdAt.getTime()',
     'cp.progressAt=Date.parse(decidedAt)',
     "deliveryHoldReason!=='engine_site_hold:infrastructure'"] },
   'lib/engine-site/story-continuation.ts': { signatures: [
     'generationJob.update[currentStage,failedAt,lastError,leaseExpiresAt,lockedBy,pipelineCache,retryable,status]',
   ], guards: ['await lockEngineOrder(tx, orderId)', 'originalHoldMatches(current, grant)',
     'order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER', 'storyContinuationLedgerPin(receipts) !== grant.parentLedgerSha256',
-    'await tx.atomicOperationReceipt.create(', 'await executeQaStoryContinuationCas(tx,'] },
+    'await tx.atomicOperationReceipt.create(', 'await executeQaQualityContinuationCas(tx,', 'qualityHold: ENGINE_STORY_READING_HELD'] },
+  'lib/engine-site/cover-continuation.ts': { signatures: [
+    'generationJob.update[currentStage,failedAt,lastError,leaseExpiresAt,lockedBy,pipelineCache,retryable,status]',
+  ], guards: ['await lockEngineOrder(tx, orderId)', 'coverHoldMatches(current, grant)',
+    'order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER', 'storyContinuationLedgerPin(rows) !== grant.parentLedgerSha256',
+    'await tx.atomicOperationReceipt.create(', 'await executeQaQualityContinuationCas(tx,', 'qualityHold: ENGINE_SAVED_PAGE_HELD'] },
   'lib/engine-site/personal-orders.ts': { signatures: [
     'order.create[addonsPrice,audioEnabled,avoidItems,basePrice,bundleEnabled,challengeItems,childAge,childGender,childImageUrl,childName,childTraits,customerEmail,customerName,expectedPageCount,frozenProductVersion,helperItems,illustrationStyle,outcomeItems,pdfEnabled,selectedVoice,selectionFilename,status,storyDirection,storyLength,storySourceHash,topic,totalPrice,userId,videoEnabled,wizardSessionId]',
   ], guards: ['assertEnginePrivateDatabase(tx)', 'FOR UPDATE', 'frozenProductVersion: ENGINE_SITE_PROTOCOL', 'storySourceHash: inputSha256', 'wizardSessionId: session.id'] },

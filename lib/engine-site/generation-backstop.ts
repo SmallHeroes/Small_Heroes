@@ -27,7 +27,7 @@ export async function reconcileEngineGeneration(db: PrismaClient, orderId: strin
     const checkpoint = parseEngineCheckpoint(job.pipelineCache);
     // A long host is not deployment authority for orders belonging to another source revision.
     if(executorRevision && checkpoint.authority.sourceRevision!==executorRevision) return {status:'foreign_revision' as const};
-    const createdAt=checkpoint.authority.storyContinuation?.activatedAt ?? job.createdAt.getTime();
+    const createdAt=checkpoint.authority.coverContinuation?.activatedAt ?? checkpoint.authority.storyContinuation?.activatedAt ?? job.createdAt.getTime();
     const progressAt=Math.max(createdAt,Math.min(checkpoint.progressAt??createdAt,now.getTime()));
     let reason: string | null = now.getTime()-createdAt >= ENGINE_ORDER_ABSOLUTE_DEADLINE_MS ||
       now.getTime()-progressAt >= ENGINE_ORDER_DEADLINE_MS ? 'engine_generation_deadline' : null;

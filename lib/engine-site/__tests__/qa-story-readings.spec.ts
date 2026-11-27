@@ -6,13 +6,13 @@ import { parseEngineCheckpoint, runEngineDurableInvocation, type EngineRuntime }
 import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
 import { syntheticEngineActivationEnv, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
-import { ENGINE_STORY_COMPARISON_RETRY_HELD, ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID } from '../contract';
+import { ENGINE_SAVED_PAGE_HELD, ENGINE_STORY_COMPARISON_RETRY_HELD, ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, EngineSiteError } from '../contract';
 import { readQaStoryReadings } from '../qa-story-readings';
 import { assertEngineStoryRepairLineage, planHeldStoryContinuation, prepareEngineStorySource, verifySavedStoryContinuation } from '../story-preparation';
 import { createEngineNativeRecipe } from '../native-recipe';
 import { ENGINE_REPAIRED_STORY_READINGS, ENGINE_STORY_REPAIR_EDITOR } from '../story-content-repair-policy';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from '../story-comparison-retry-policy';
-import { inspectEngineOrderMeter, readEngineCallResult, reserveEngineCall } from '../order-meter';
+import { inspectEngineOrderMeter, readEngineCallResult, reserveEngineCall, settleEngineCall } from '../order-meter';
 import { STORY_CONTENT_REPAIR_POLICY, STORY_CONTENT_REPAIR_RANGE_POLICY, storyRepairPages,
   type StoryRepairRange } from '@/lib/personal-wizard/story-content-repair-policy';
 import type { SimpleEditorGuidance } from '@/lib/personal-wizard/simple-story-engine';
@@ -28,6 +28,10 @@ import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from 
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { SIMPLE_CHILD_MOMENTUM_VERSION } from '@/lib/personal-wizard/simple-story-experience';
 import { citationTokens } from '@/lib/personal-wizard/story-source-citations';
+import { COVER_CAMERA_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { activateEngineCoverContinuation } from '../cover-continuation';
+import { COVER_CONTINUATION, COVER_CONTINUATION_PARENT_STEPS } from '../cover-continuation-policy';
+import { readCoverContinuationRecord } from '../cover-continuation-record';
 import { addTypedFact, buildReviewedRequest, confirmFactsReview, createDraft, setChildAddress, setChildAge, setChildName,
   setChildResidence, setCompanion, setIntent, setLength, setNoDifficulty, setVoice } from '@/lib/personal-wizard/draft';
 
@@ -226,8 +230,13 @@ const admittedFinal = { step: 'story_final_review', status: 'admitted', summary:
 const quote = (u: Unit) => ({ pageNumber: 5, quote: u.text });
 
 describe('a single protected continuation on the existing held order', () => {
-  async function fixture(continuation: 'pass' | 'hold' | 'outside') {
-    const run = await heldOrder(repairEnabled, () => [], undefined, { finalFinding: 'meaningful', repair: 'scoped', stayHeld: true, continuation });
+  async function fixture(continuation: 'pass' | 'hold' | 'outside', forCover = false) {
+    const parentPolicy: EngineSpendPolicy = forCover ? { ...retryEnabled, engineProfile: { ...retryEnabled.engineProfile!,
+      savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, pageRedrawRecoveryPolicy: 'page-redraw-recovery/v1',
+      hostedLocationsRepairPolicy: 'hosted-locations-repair/v1', locationsSheetDirectionPolicy: 'locations-sheet-direction/v3',
+      hostedSheetRepairPolicy: 'hosted-sheet-repair/v2', narrationRetryPolicy: 'narration-retry/v2',
+    } } : repairEnabled;
+    const run = await heldOrder(parentPolicy, () => [], undefined, { finalFinding: 'meaningful', repair: 'scoped', stayHeld: true, continuation });
     expect(run.result).toMatchObject({ kind: 'held', code: ENGINE_STORY_READING_HELD });
     const checkpoint = await run.checkpoint(), { order } = await run.rowsNow();
     const ledger = () => run.db.atomicOperationReceipt.findMany({ where: { orderId,
@@ -237,7 +246,9 @@ describe('a single protected continuation on the existing held order', () => {
       async result(step) { return await readQaSettledResult(run.db, () => run.storage, orderId, checkpoint, step) ?? reject(); },
       call: reject, load: reject, save: reject, advance: reject }, run.loaded.snapshot,
     { fetch: reject, openAIKey: reject, anthropicKey: reject }, { firstPage: 3, lastPage: 6 });
-    const latestPolicy = { ...rangeRepairEnabled, sourceRevision: 'b'.repeat(40) };
+    const latestPolicy: EngineSpendPolicy = { ...parentPolicy, sourceRevision: 'b'.repeat(40),
+      engineProfile: { ...parentPolicy.engineProfile!, storyContentRepairPolicy: STORY_CONTENT_REPAIR_RANGE_POLICY,
+        storyComparisonOutputRetryPolicy: undefined } };
     const grant = { version: STORY_CONTINUATION_VERSION, orderId, sourceRevision: latestPolicy.sourceRevision,
       parentAuthoritySha256: canonicalHash(checkpoint.authority), parentCheckpointSha256: canonicalHash(checkpoint),
       parentLedgerSha256: storyContinuationLedgerPin(history), originalPaymentSha256: canonicalHash(run.originalDispatch),
@@ -251,7 +262,7 @@ describe('a single protected continuation on the existing held order', () => {
     vi.stubEnv('GENERATION_SECRET', 'synthetic_queue_only');
     configure();
     const activate = (actor = run.parent.id, origin = syntheticQaOrigin) => activateEngineStoryContinuation(run.db, () => run.storage, orderId, actor, origin);
-    return { ...run, ledger, history, grant, configure, activate, checkpointBefore: checkpoint, dry };
+    return { ...run, ledger, history, grant, configure, activate, checkpointBefore: checkpoint, dry, latestPolicy };
   }
 
   it('pins old receipts and payment and runs one fresh editor and two reviews through the SQL meter', async () => {
@@ -320,6 +331,85 @@ describe('a single protected continuation on the existing held order', () => {
     expect(await readStoryContinuationRecord(run.db, orderId)).toBeNull();
     expect(await run.checkpoint()).toEqual(run.checkpointBefore);
     expect(run.fetch.mock.calls).toHaveLength(count);
+  });
+
+  it('activates one held cover on the same payment, preserves both ancestor authorities and keeps historical charges in the live meter', async () => {
+    const run = await fixture('pass', true);
+    const storyStart = await run.activate();
+    expect((await run.drive()).result).toMatchObject({ kind: 'progress', phase: 'native' });
+    const originalPrepared = { source: 'synthetic fixture only' };
+    const savedHold = { version: SAVED_PAGE_RECOVERY, pageNumber: 0, attempts: 2, reason: 'edit_exhausted',
+      candidateSha: '9'.repeat(64), rechecked: false, reviewEndedAtOutputLimit: false, requirements: ['scene_plan'] };
+    let terminal;
+    for (let i = 0; i <= COVER_CONTINUATION_PARENT_STEPS.length; i++) {
+      terminal = await runEngineDurableInvocation(run.db, orderId, { executor: 'chunk', storage: run.storage,
+        assertAdmission: async authority => assertEnginePolicyCurrent(authority), recipe: async runtime => {
+          for (const step of COVER_CONTINUATION_PARENT_STEPS) {
+            const wire = { step, source: 'synthetic' };
+            const slot = runtime.checkpoint.authority.budget.steps.find(s => s.id === step)!;
+            await runtime.call({ wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: slot.maximumMicroUsd },
+              requiredMs: 1000, execute: async () => ({ kind: 'completed',
+                result: { output: 'synthetic', raw: {}, estimatedMicroUsd: 10, usable: true } }) });
+          }
+          await runtime.save('prepared_source', originalPrepared);
+          await runtime.save('page_retry_0', { decision: 'synthetic' });
+          await runtime.save(SAVED_PAGE_HOLD_OUTPUT, savedHold);
+          throw new EngineSiteError(ENGINE_SAVED_PAGE_HELD);
+        } });
+      if (terminal.kind === 'held') break;
+    }
+    expect(terminal).toMatchObject({ kind: 'held', code: ENGINE_SAVED_PAGE_HELD, operatorParked: true });
+    const parent = await run.checkpoint(), originalStory = await readStoryContinuationRecord(run.db, orderId);
+    const before = await inspectEngineOrderMeter(run.db, parent.authority);
+    const policy: EngineSpendPolicy = { ...run.latestPolicy, sourceRevision: 'c'.repeat(40),
+      engineProfile: { ...run.latestPolicy.engineProfile!, coverCameraRecoveryPolicy: COVER_CAMERA_RECOVERY } };
+    const grant = { orderId, version: COVER_CONTINUATION, sourceRevision: policy.sourceRevision,
+      parentCheckpointSha256: canonicalHash(parent), parentAuthoritySha256: canonicalHash(parent.authority),
+      parentLedgerSha256: storyContinuationLedgerPin(await run.ledger()),
+      originalPaymentSha256: canonicalHash(run.originalDispatch), parentStoryContinuationSha256: canonicalHash(originalStory),
+      preparedSourceSha256: canonicalHash(originalPrepared), savedPageHoldSha256: canonicalHash(savedHold),
+      approvedReviewSha256: '6'.repeat(64), historicalSteps: Object.keys(parent.calls).sort(),
+      expectedDeliveryFence: (await run.rowsNow()).order!.deliveryFenceVersion, expiresAt: Date.now() + 60_000 };
+    const configure = (value = grant) => vi.stubEnv('ENGINE_SITE_QA_COVER_CONTINUATION', JSON.stringify(value));
+    const activate = (actor = run.parent.id, origin = syntheticQaOrigin) => activateEngineCoverContinuation(run.db, () => run.storage, orderId, actor, origin);
+    vi.stubEnv('ENGINE_SITE_SPEND_POLICY', JSON.stringify(policy));
+    vi.stubEnv('ENGINE_SITE_SOURCE_REVISION', policy.sourceRevision);
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticCover');
+    configure();
+    await expect(activate('foreign_parent')).rejects.toMatchObject({ code: 'engine_cover_continuation_unavailable' });
+    await expect(activate(run.parent.id, 'https://foreign.example.invalid')).rejects.toMatchObject({ code: 'engine_cover_continuation_unavailable' });
+    configure({ ...grant, preparedSourceSha256: '7'.repeat(64) });
+    await expect(activate()).rejects.toMatchObject({ code: 'engine_cover_continuation_evidence_changed' });
+    configure({ ...grant, parentLedgerSha256: '7'.repeat(64) });
+    await expect(activate()).rejects.toMatchObject({ code: 'engine_cover_continuation_parent_ledger_changed' });
+    expect(await readCoverContinuationRecord(run.db, orderId)).toBeNull();
+    configure();
+    const first = await activate();
+    expect(await activate()).toEqual(first);
+    expect(await matchesEngineQaQueuePayment(run.db, orderId, first.dispatch)).toBe(true);
+    expect(await matchesEngineQaQueuePayment(run.db, orderId, storyStart.dispatch)).toBe(false);
+    expect(await matchesEngineQaQueuePayment(run.db, orderId, run.originalDispatch)).toBe(false);
+    const current = await run.checkpoint();
+    expect(current.phase).toBe('native');
+    expect(current.outputs).toEqual(parent.outputs);
+    expect(current.calls).toEqual(parent.calls);
+    expect(await readStoryContinuationRecord(run.db, orderId)).toEqual(originalStory);
+    expect(storyContinuationLedgerPin(await run.ledger())).toBe(grant.parentLedgerSha256);
+    expect(await inspectEngineOrderMeter(run.db, current.authority)).toEqual(before);
+    const coverDraw = { step: 'page_0_2', wireSha256: 'a'.repeat(64),
+      maximumMicroUsd: current.authority.budget.steps.find(s => s.id === 'page_0_2')!.maximumMicroUsd };
+    const unspentOld = { step: 'page_1_0', wireSha256: 'b'.repeat(64),
+      maximumMicroUsd: parent.authority.budget.steps.find(s => s.id === 'page_1_0')!.maximumMicroUsd };
+    await expect(reserveEngineCall(run.db, { authority: parent.authority, call: unspentOld }))
+      .rejects.toMatchObject({ code: 'engine_cover_continuation_parent_closed' });
+    expect((await reserveEngineCall(run.db, { authority: current.authority, call: coverDraw })).dispatchGranted).toBe(true);
+    expect((await reserveEngineCall(run.db, { authority: current.authority, call: coverDraw })).dispatchGranted).toBe(false);
+    await settleEngineCall(run.db, { authority: current.authority, ...coverDraw, completed: false,
+      estimatedMicroUsd: null, receiptSha256: 'd'.repeat(64) });
+    await expect(reserveEngineCall(run.db, { authority: current.authority, call: unspentOld }))
+      .rejects.toMatchObject({ code: 'engine_previous_call_unresolved_or_failed' });
+    expect(await inspectEngineOrderMeter(run.db, current.authority))
+      .toMatchObject({ logicalCalls: before.logicalCalls + 1, unknownCalls: 1, blocked: true });
   });
 
   it.each([['hold', ENGINE_STORY_READING_HELD, 3], ['outside', ENGINE_STORY_CONTENT_REPAIR_REFUSED, 1]] as const)(

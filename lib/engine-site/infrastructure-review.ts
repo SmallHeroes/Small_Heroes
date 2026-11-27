@@ -34,7 +34,8 @@ async function resumeAllowed(db:PrismaClient,s:Awaited<ReturnType<typeof state>>
   // Replaying a saved quality decision reaches the same decision: no resume, only the documented fail path.
   if (engineQualityHoldDomain(s.order.lastError)) return {allowed:false,reason:s.order.lastError!};
   try {
-    if(s.job&&engineAbsoluteDeadlineExpired(new Date(s.checkpoint?.authority.storyContinuation?.activatedAt ?? s.job.createdAt.getTime())))
+    if(s.job&&engineAbsoluteDeadlineExpired(new Date(s.checkpoint?.authority.coverContinuation?.activatedAt ??
+      s.checkpoint?.authority.storyContinuation?.activatedAt ?? s.job.createdAt.getTime())))
       return {allowed:false,reason:'engine_operator_absolute_deadline'};
     if(s.job?.lockedBy&&s.job.leaseExpiresAt&&s.job.leaseExpiresAt>new Date())return {allowed:false,reason:'engine_operator_active_lease'};
     // On the hosted QA queue only the deployment the payment receipt names can run the order: never resume it elsewhere.
@@ -70,7 +71,8 @@ export async function decideEngineInfrastructure(db:PrismaClient,orderId:string,
         current.order.deliveryHoldReason!=='engine_site_hold:infrastructure'||current.job?.lockedBy&&current.job.leaseExpiresAt&&current.job.leaseExpiresAt>new Date())
         engineSiteFail('engine_operator_hold_changed');
       if(command.action==='resume'&&current.job&&engineAbsoluteDeadlineExpired(
-        new Date(current.checkpoint?.authority.storyContinuation?.activatedAt ?? current.job.createdAt.getTime())))
+        new Date(current.checkpoint?.authority.coverContinuation?.activatedAt ??
+          current.checkpoint?.authority.storyContinuation?.activatedAt ?? current.job.createdAt.getTime())))
         engineSiteFail('engine_operator_absolute_deadline');
       if(command.action==='resume'&&!resume.allowed)engineSiteFail(resume.reason??'engine_operator_unsettled_call');
       const sent=await tx.deliveryOutbox.findFirst({where:{orderId,sendAttempted:true}});

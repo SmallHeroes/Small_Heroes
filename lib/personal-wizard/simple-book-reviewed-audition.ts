@@ -1,6 +1,6 @@
 import { companionScaleFromContext, withCompanionScaleReview, assessCompanionScale, scaleRenderAppendix, scaleCoverage, SCALE_IMAGE_RULES, COMPANION_SCALE_SAMPLE_GATE, type CompanionScaleAuthority, type ScaleEvidence } from './companion-scale';
 import type { SparseLandmarkEvidence } from './landmark-topology';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
 import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
   sceneRelationRenderInstructions, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
@@ -1410,6 +1410,18 @@ export function planBoundPageCorrection(prior: AuditionAttempt, context: unknown
     roles: ['scene_edit_target', 'child_design_authority', 'companion_design_authority', 'entity_design_authority'] as const } };
 }
 
+/** The cover's story, references and judge context stay fixed. Only the camera and staging may reframe what those references show. */
+export function coverCameraRedrawPrompt(base: string, prior: AuditionAttempt) {
+  return base + '\n' + [
+    'FRESH COVER COMPOSITION. Move the camera well to one side for an oblique three-quarter view at the planned height and scale.',
+    'Use the side where the foreground overlaps any area that must stay concealed. Keep the cast faces readable and aim their gaze at the planned subject.',
+    'All references establish designs only. Show clear foreground-to-background depth in the new composition.',
+    'Check the sightline from that viewpoint. Keep explicitly concealed features outside the view or behind a natural foreground edge.',
+    'Keep the established place and object positions. Where visible, make principal landmarks distinct from readable background objects.',
+    'Simplify background silhouettes where they would be mistaken for a repeated landmark. Keep the cover legible and leave title space.',
+  ].join('\n') + auditionCorrections(prior, 'page', TYPED_PAGE_CORRECTION_VERSION);
+}
+
 export function referenceStatus(sheets: Record<'entities' | 'locations', Pick<SavedSheet, 'chosen' | 'status'>>): ReferenceStatus {
   const one = (s: Pick<SavedSheet, 'chosen' | 'status'>) => ({ image: s.chosen.candidate,
     status: s.status === 'qa_supported' ? 'approved_reference' as const : 'diagnostic_candidate' as const,
@@ -1618,6 +1630,8 @@ export async function illustrateReviewedAudition(args: {
   typedCorrections?: typeof TYPED_PAGE_CORRECTION_VERSION;
   pageRetryPolicy?: typeof BOUND_PAGE_RETRY_POLICY;
   savedPageRecovery?: SavedPageRecovery;
+  coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY;
+  coverContinuation?: SavedPageHold;
 }) {
   if (args.typedCorrections !== undefined && (args.typedCorrections !== TYPED_PAGE_CORRECTION_VERSION || args.scenePreservation || args.recovery)) fail('audition_typed_corrections_scope');
   const continuation = args.topologyContinuation, coverage = args.coverageContinuation, calibration = args.calibration ?? continuation ?? coverage;
@@ -1695,6 +1709,9 @@ export async function illustrateReviewedAudition(args: {
   if (args.savedPageRecovery && (args.savedPageRecovery.version !== SAVED_PAGE_RECOVERY || !args.pageRetryPolicy || !args.reviewReask ||
       (args.savedPageRecovery.redraw !== undefined && args.savedPageRecovery.redraw !== PAGE_REDRAW_RECOVERY)))
     fail('audition_saved_page_recovery_scope');
+  if ((args.coverCameraRecovery !== undefined || args.coverContinuation) &&
+      (args.coverCameraRecovery !== COVER_CAMERA_RECOVERY || !args.savedPageRecovery))
+    fail('audition_cover_camera_scope');
   if (args.book.sceneRelations && args.pageRetryPolicy !== BOUND_PAGE_RETRY_POLICY) fail('audition_scene_relation_scope');
   const reusedRoles = (['entities', 'locations'] as const).filter(role => args.reuseSheets?.[role] !== undefined);
   const frames = [...new Set(args.pages ?? [0, 1, 2, 3, 4, 5, 6, 7, 8])].sort((a, b) => a - b);
@@ -1764,7 +1781,8 @@ export async function illustrateReviewedAudition(args: {
   } else args.save('audition_sheet_designs', { policy, designs });
   const attemptOnce = async (phase: 'sheet' | 'page', name: string, attempt: number, prompt: string, refs: AuditionImage[],
     mode: 'book_identity' | 'book_design' | 'book_scene_edit' | 'book_scene_render' | 'book_scene_edit_v2', roles: readonly BookDesignReferenceRole[] | undefined, context: unknown, contextSha: string,
-    requirementIds: string[], judgeRefs: AuditionImage[], predecessor: AuditionImage | null, landmarks?: readonly AuditionLandmark[]): Promise<AuditionAttempt> => {
+    requirementIds: string[], judgeRefs: AuditionImage[], predecessor: AuditionImage | null, landmarks?: readonly AuditionLandmark[],
+    replacedHashes?: readonly string[]): Promise<AuditionAttempt> => {
     args.check();
     const step = `${prefix}${phase}_${name}_${attempt}`;
     const full = prompt + materialRenderAppendix(context) + scaleRenderAppendix(context);
@@ -1774,6 +1792,8 @@ export async function illustrateReviewedAudition(args: {
     if ('error' in rendered) return { attempt, candidate: null, review: null, assessment: null, status: 'unavailable', error: rendered.error };
     if (args.savedPageRecovery && phase === 'page' && mode === 'book_scene_edit' && rendered.value.imageSha === refs[0]?.imageSha)
       return { attempt, candidate: rendered.value, review: null, assessment: null, status: 'unavailable', error: 'audition_page_edit_unchanged' };
+    if (replacedHashes?.includes(rendered.value.imageSha))
+      return { attempt, candidate: rendered.value, review: null, assessment: null, status: 'unavailable', error: 'audition_cover_redraw_unchanged' };
     return judgeCandidate(phase, name, attempt, rendered.value, context, contextSha, requirementIds, judgeRefs, predecessor, landmarks);
   };
   /** The judged half of an attempt (its review, then the identity measurement a page's gate needs), on a drawn candidate. */
@@ -1782,7 +1802,8 @@ export async function illustrateReviewedAudition(args: {
     return judgeReviewedAuditionCandidate({ phase, step: `${prefix}${phase}_${name}_${attempt}`, attempt, candidate, context, contextSha,
       requirementIds, judgeRefs, predecessor, landmarks, child: args.child, judge: args.judge, identity: args.identity, check: args.check,
       pictureBookReview: args.pictureBookReview, ...(phase === 'page' && args.savedPageRecovery ? { savedPageRecovery: args.savedPageRecovery } : {}),
-      ...(args.reviewReask === true && !(args.exhaustedFrameEdit?.page === Number(name) && attempt >= pageAttempts) ? { reaskUnusable: true as const } : {}) });
+      ...(args.reviewReask === true && !(args.coverContinuation && name === '0' && attempt === 2) &&
+        !(args.exhaustedFrameEdit?.page === Number(name) && attempt >= pageAttempts) ? { reaskUnusable: true as const } : {}) });
   };
   const pageAttempt = async (page: number, attempt: number, prior: AuditionAttempt | undefined, prompt: string, strategy: string,
     context: unknown, contextSha: string, checks: ReturnType<typeof auditionPageChecks>, canonical: AuditionImage[], predecessor: AuditionImage | null) => {
@@ -2116,18 +2137,22 @@ export async function illustrateReviewedAudition(args: {
     const base = `${packet.render.prompt}${suffix}\n${pageChecksPrompt(checks, refs)}${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}`;
     const diagnoses: NonNullable<SavedPage['recovery']>['diagnoses'] = [];
     if (args.pageRetryPolicy) {
-      const park = async (outcome: AuditionAttempt, reason: SavedPageHold['reason'], correctionBudgetExhausted = false) => {
+      const holdEvidence = (outcome: AuditionAttempt, reason: SavedPageHold['reason'], correctionBudgetExhausted = false) => {
         const requirements = (outcome.assessment ?? attempts[0]?.assessment)?.findings.filter(f => f.bound && f.impact !== 'detail' &&
           f.requirement.length <= 160 && FRAME_REQUIREMENT_ID.test(f.requirement)).map(f => f.requirement) ?? [];
         const reviewBudgetExhausted = stoppedBeforeReviewRecheck(outcome);
-        const evidence = savedPageHoldSchema.parse({ version: SAVED_PAGE_RECOVERY, pageNumber, attempts: attempts.length,
+        const schema = attempts.length === 3 && args.coverContinuation && pageNumber === 0 ? coverContinuationHoldSchema : savedPageHoldSchema;
+        return schema.parse({ version: SAVED_PAGE_RECOVERY, pageNumber, attempts: attempts.length,
           reason, candidateSha: outcome.candidate?.imageSha ?? null,
           rechecked: attempts.some(a => !!a.reviewReask && !stoppedBeforeReviewRecheck(a)),
           ...(reviewBudgetExhausted ? { reviewBudgetExhausted: true } : {}),
           ...(correctionBudgetExhausted ? { correctionBudgetExhausted: true } : {}),
           reviewEndedAtOutputLimit: [outcome.error, outcome.reviewReask?.firstError, outcome.reviewReask?.recoveryError].includes(AUDITION_PIXEL_OUTPUT_LIMIT),
           requirements: [...new Set(requirements)].sort().slice(0, 32) });
-        await args.save(SAVED_PAGE_HOLD_OUTPUT, evidence);
+      };
+      const park = async (outcome: AuditionAttempt, reason: SavedPageHold['reason'], correctionBudgetExhausted = false) => {
+        const name = args.coverContinuation ? COVER_CONTINUATION_HOLD_OUTPUT : SAVED_PAGE_HOLD_OUTPUT;
+        await args.save(name, holdEvidence(outcome, reason, correctionBudgetExhausted));
         fail('audition_saved_page_held');
       };
       const first = await attemptOnce('page', String(pageNumber), 0, base, canonical, 'book_identity', undefined,
@@ -2139,6 +2164,8 @@ export async function illustrateReviewedAudition(args: {
       finish('page', String(pageNumber), attempts);
       if (first.status === 'unavailable') fail(first.error ?? 'audition_page_unavailable');
       const plan = planBoundPageCorrection(first, context, contextSha, canonical, args.savedPageRecovery?.version);
+      const cameraRedraw = !!args.coverCameraRecovery && !args.coverContinuation && pageNumber === 0 &&
+        plan.decision.action === 'edit_once' && plan.decision.requirements.includes('scene_plan');
       // page-redraw-recovery/v1: a frame the edit may not fix gets one fresh drawing in its existing second slot, from the same
       // references, with the canonical typed corrections. Safety, invalid citations and unusable evidence still park, and so does a
       // frame whose focused recheck the budget refused: its saved hold names that reason, and no further render or review is bought.
@@ -2148,14 +2175,17 @@ export async function illustrateReviewedAudition(args: {
         ? plan.decision.reason : null;
       await args.save('page_retry_' + pageNumber, { version: BOUND_PAGE_RETRY_POLICY, contextSha,
         parentImageSha: first.candidate?.imageSha ?? null, decision: plan.decision,
+        ...(cameraRedraw ? { cameraRedraw: COVER_CAMERA_RECOVERY } : {}),
         ...(redraw ? { redraw: { version: PAGE_REDRAW_RECOVERY, reason: redraw } } : {}) });
       if (args.savedPageRecovery && plan.decision.action === 'hold' && !redraw) await park(first, plan.decision.reason);
-      const correction = plan.render ?? (redraw ? { mode: 'book_identity' as const,
+      const correction = cameraRedraw ? { mode: 'book_identity' as const,
+        prompt: coverCameraRedrawPrompt(base, first), references: canonical, roles: undefined } : plan.render ?? (redraw ? { mode: 'book_identity' as const,
         prompt: base + auditionCorrections(first, 'page', TYPED_PAGE_CORRECTION_VERSION), references: canonical, roles: undefined } : null);
       if (correction) {
         const edit = correction;
         const corrected = await attemptOnce('page', String(pageNumber), 1, edit.prompt, edit.references, edit.mode, edit.roles,
-          context, contextSha, checks.requirementIds, canonical, predecessor, checks.uniqueLandmarks);
+          context, contextSha, checks.requirementIds, canonical, predecessor, checks.uniqueLandmarks,
+          cameraRedraw ? [first.candidate!.imageSha, ...canonical.map(ref => ref.imageSha)] : undefined);
         // The meter refused the correction drawing before dispatch: nothing new exists, so the first saved frame keeps its own reason.
         if (args.savedPageRecovery && corrected.status === 'unavailable' && !corrected.candidate &&
             corrected.error === AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED)
@@ -2166,9 +2196,31 @@ export async function illustrateReviewedAudition(args: {
         if (args.savedPageRecovery) {
           if (corrected.status === 'ineligible_safety' || corrected.status === 'review_invalid') await park(corrected, 'unsafe_or_invalid');
           if (corrected.status === 'identity_unusable' || corrected.assessment && !identityPassed(corrected.identity)) await park(corrected, 'identity');
-          if (corrected.error === 'audition_page_edit_unchanged') await park(corrected, 'edit_exhausted');
+          if (corrected.error === 'audition_page_edit_unchanged' || corrected.error === 'audition_cover_redraw_unchanged')
+            await park(corrected, 'edit_exhausted');
           if (corrected.status === 'unavailable' || corrected.status === 'review_unusable') await park(corrected, 'unusable_evidence');
-          if (corrected.status !== 'qa_supported' || scaleNotVerified) await park(corrected, 'edit_exhausted');
+          if (corrected.status !== 'qa_supported' || scaleNotVerified) {
+            if (!args.coverContinuation || pageNumber !== 0) await park(corrected, 'edit_exhausted');
+            else {
+              // Recover only the prior, fully judged cover. Re-derive its terminal hold before the third drawing.
+              if (corrected.status !== 'held' || scaleNotVerified || !identityPassed(corrected.identity) ||
+                  !corrected.assessment?.findings.some(f => f.bound && f.impact === 'story' && f.verdict === 'defect' && f.requirement === 'scene_plan') ||
+                  corrected.assessment.findings.some(retryHardFinding) ||
+                  canonicalJson(holdEvidence(corrected, 'edit_exhausted')) !== canonicalJson(args.coverContinuation))
+                fail('audition_cover_continuation_parent');
+              const used = [first.candidate!.imageSha, corrected.candidate!.imageSha, ...canonical.map(ref => ref.imageSha)];
+              const last = await attemptOnce('page', '0', 2, coverCameraRedrawPrompt(base, corrected), canonical, 'book_identity', undefined,
+                context, contextSha, checks.requirementIds, canonical, predecessor, checks.uniqueLandmarks, used);
+              attempts.push(last); report('page', '0', last);
+              if (last.status !== 'qa_supported') {
+                const reason = last.status === 'ineligible_safety' || last.status === 'review_invalid' ? 'unsafe_or_invalid'
+                  : last.status === 'identity_unusable' || last.assessment && !identityPassed(last.identity) ? 'identity'
+                  : last.status === 'unavailable' && last.error !== 'audition_cover_redraw_unchanged' || last.status === 'review_unusable'
+                    ? 'unusable_evidence' : 'edit_exhausted';
+                await park(last, reason);
+              }
+            }
+          } else if (args.coverContinuation && pageNumber === 0) fail('audition_cover_continuation_parent');
         }
         finish('page', String(pageNumber), attempts);
         if (corrected.status === 'unavailable') fail(corrected.error ?? 'audition_page_unavailable');

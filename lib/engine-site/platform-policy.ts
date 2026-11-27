@@ -1,5 +1,5 @@
 import 'server-only';
-import { PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { COVER_CAMERA_RECOVERY, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
 import { renderMaximum, IDENTITY_MAXIMUM_MICRO_USD } from '@/scripts/personal-simple-book-reviewed-audition';
@@ -50,6 +50,7 @@ export const engineSpendPolicySchema = z.object({
     storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
     savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
     pageRedrawRecoveryPolicy: z.literal(PAGE_REDRAW_RECOVERY).optional(),
+    coverCameraRecoveryPolicy: z.literal(COVER_CAMERA_RECOVERY).optional(),
     narrationRetryPolicy: z.literal(NARRATION_RETRY_POLICY).optional(),
     storyboardRequirementShapePolicy: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
     storyboardRefusalRepairPolicy: z.literal(STORYBOARD_REFUSAL_REPAIR_VERSION).optional(),
@@ -61,7 +62,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
   if (!policy.engineProfile) return {};
   const { hostedResponsesWaitPolicy, hostedLocationsRepairPolicy, locationsSheetDirectionPolicy, hostedSheetRepairPolicy, materialFunctionPolicy, storyComparisonPolicy, storyContentRepairPolicy,
     storyComparisonOutputRetryPolicy, savedPageRecoveryPolicy, pageRedrawRecoveryPolicy, narrationRetryPolicy,
-    storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy } = policy.engineProfile;
+    storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy, coverCameraRecoveryPolicy } = policy.engineProfile;
   return { currentEngine: policy.engineProfile.version, authorTransport: ENGINE_AUTHOR_BATCH,
     responseSchemaPolicy: ENGINE_RESPONSE_SCHEMA_POLICY, storyboardBindingPolicy: ENGINE_STORYBOARD_BINDING,
     locationSheetPolicy: LOCATION_SHEET_PROJECTION_V2, storyboardConcurrencyPolicy: ENGINE_SOURCE_CONCURRENCY_POLICY,
@@ -76,6 +77,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
     ...(storyComparisonOutputRetryPolicy ? { storyComparisonOutputRetryPolicy } : {}),
     ...(savedPageRecoveryPolicy ? { savedPageRecoveryPolicy } : {}),
     ...(pageRedrawRecoveryPolicy ? { pageRedrawRecoveryPolicy } : {}),
+    ...(coverCameraRecoveryPolicy ? { coverCameraRecoveryPolicy } : {}),
     ...(narrationRetryPolicy ? { narrationRetryPolicy } : {}),
     ...(storyboardRequirementShapePolicy ? { storyboardRequirementShapePolicy } : {}),
     ...(storyboardRefusalRepairPolicy ? { storyboardRefusalRepairPolicy } : {}) } as const;
@@ -172,6 +174,8 @@ export function configuredEngineSpendPolicy(env: Readonly<Record<string, string 
     engineSiteFail('engine_saved_page_recovery_scope_required');
   if (policy.engineProfile?.pageRedrawRecoveryPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy))
     engineSiteFail('engine_page_redraw_scope_required');
+  if (policy.engineProfile?.coverCameraRecoveryPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy))
+    engineSiteFail('engine_cover_camera_scope_required');
   if (policy.engineProfile?.narrationRetryPolicy && (!policy.qaWorkerDispatch || engineOrderSteps(policy).length > policy.maximumCalls))
     engineSiteFail('engine_narration_retry_scope_required');
   if (policy.engineProfile?.storyboardRequirementShapePolicy && !policy.qaWorkerDispatch)
@@ -206,6 +210,7 @@ export function assertEnginePolicyCurrent(authority: EngineOrderAuthority, env: 
   if (authority.policySha256 !== enginePolicyDigest(policy) || authority.sourceRevision !== policy.sourceRevision)
     engineSiteFail('engine_runtime_policy_changed');
   const profile = engineProfileAuthority(policy) as Record<string, unknown>;
+  if (authority.coverCameraRecoveryPolicy !== profile.coverCameraRecoveryPolicy) engineSiteFail('engine_runtime_policy_changed');
   for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy', 'hostedResponsesWaitPolicy', 'hostedLocationsRepairPolicy', 'locationsSheetDirectionPolicy', 'hostedSheetRepairPolicy', 'materialFunctionPolicy', 'storyComparisonPolicy', 'storyContentRepairPolicy', 'storyComparisonOutputRetryPolicy', 'savedPageRecoveryPolicy', 'pageRedrawRecoveryPolicy', 'narrationRetryPolicy', 'storyboardRequirementShapePolicy', 'storyboardRefusalRepairPolicy'] as const)
     if (canonicalHash(authority[key] ?? null) !== canonicalHash(profile[key] ?? null)) engineSiteFail('engine_runtime_policy_changed');
   digestSchema.parse(authority.policySha256);

@@ -60,8 +60,9 @@ async function runWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 
     assertAdmission: async authority => {
       assertEnginePolicyCurrent(authority);
       if (authority.requestSha256 !== loaded.inputSha256) engineSiteFail('engine_worker_input_changed');
-      if (authority.storyContinuation && (!queued || engineAbsoluteDeadlineExpired(new Date(authority.storyContinuation.activatedAt))))
-        engineSiteFail('engine_story_continuation_deadline');
+      const continuation = authority.coverContinuation ?? authority.storyContinuation;
+      if (continuation && (!queued || engineAbsoluteDeadlineExpired(new Date(continuation.activatedAt))))
+        engineSiteFail(authority.coverContinuation ? 'engine_cover_continuation_deadline' : 'engine_story_continuation_deadline');
     } });
   // The paid worker lease is released before free acceptance/publication takes its Order/policy locks.
   if (engineFulfillmentEnabled()) {

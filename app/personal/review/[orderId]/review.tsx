@@ -67,6 +67,7 @@ type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];hol
   qualityHoldDomain:'story'|'storyboard'|'illustration'|null;
   pageHold?: SavedPageHold;
   storyContinuationScope?: { firstPage: number; lastPage: number };
+  coverContinuationAvailable?: boolean;
   diagnosis?:StopDiagnosis|null;
   storyboardReviews?: QaStoryboardReview[]; storyReadings?: QaStoryReading[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
@@ -93,13 +94,14 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       .then(async r => { if (!r.ok) throw Error('denied'); setData(await r.json()); }).catch(() => { if (!abort.signal.aborted) setMessage('אין גישה לבדיקה, או שהספר טרם מוכן.'); });
     return () => abort.abort();
   }, [orderId]);
-  async function continueStory() {
-    if (busy || data?.kind !== 'infrastructure' || !data.storyContinuationScope) return;
+  async function continueQualityHold(action: 'continue_story' | 'continue_cover') {
+    if (busy || data?.kind !== 'infrastructure' ||
+        !(action === 'continue_cover' ? data.coverContinuationAvailable : data.storyContinuationScope)) return;
     setBusy(true);
-    setMessage('בודקים את הטקסט ואת הקבלות מההרצה הקודמת…');
+    setMessage(action === 'continue_cover' ? 'בודקים את הכריכה ואת הקבלות מההרצה הקודמת…' : 'בודקים את הטקסט ואת הקבלות מההרצה הקודמת…');
     try {
       const result = await fetch(`/api/engine-site/v1/review/${encodeURIComponent(orderId)}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'continue_story' }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }),
       });
       if (!result.ok) throw Error('continuation_unavailable');
       window.location.assign(`/personal/orders/${encodeURIComponent(orderId)}`);
@@ -160,7 +162,7 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
   if(data?.kind==='infrastructure' && data.qualityHoldDomain==='story')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
     <h1>{holdCopy?.title ?? 'הסיפור דורש בדיקה'}</h1>{notices}<p role="status">{message}</p>
     <p>{holdCopy?.reason ?? 'המנוע עצר בשלב הכנת הסיפור.'} העצירה קרתה לפני לוח האיורים. חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
-    {data.storyContinuationScope && <p><button disabled={busy} onClick={() => void continueStory()}>
+    {data.storyContinuationScope && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_story')}>
       המשך מאושר לכפולות {data.storyContinuationScope.firstPage}–{data.storyContinuationScope.lastPage}
     </button></p>}
     {data.storyReadings?.length ? data.storyReadings.map(reading =>
@@ -191,6 +193,9 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
   if(data?.kind==='infrastructure')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
     <h1>{data.qualityHoldDomain === 'illustration' ? 'ביקורת האיור עצרה את הספר' : 'הזמנה שממתינה לטיפול בתקלת תשתית'}</h1>
     {notices}<p role="status">{message}</p>
+    {data.coverContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_cover')}>
+      ניסיון כריכה אחד מזווית חדשה
+    </button></p>}
     {data.pageHold && <section aria-label="פרטי האיור">
       <h2>{data.pageHold.pageNumber === 0 ? 'כריכה' : 'עמוד ' + data.pageHold.pageNumber}</h2>
       <p>{pageHoldReasons[data.pageHold.reason]}</p>

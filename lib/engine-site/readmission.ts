@@ -12,7 +12,7 @@ import { HOSTED_ENTITIES_REPAIR_PARENT } from './hosted-entities-policy';
 import { createEngineNativeRecipe } from './native-recipe';
 import { engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
-import { readEngineCallResult } from './order-meter';
+import { engineCallAuthorityDigest, readEngineCallResult } from './order-meter';
 import type { EnginePrivateStorage } from './private-storage';
 import type { EngineReaderContext } from './reader';
 import { engineResponseText } from './provider-plans';
@@ -64,7 +64,9 @@ export async function admitEngineBookEvidence(db: PrismaClient, storage: EngineP
 export async function replayEngineRecordedBook(context: Pick<EngineReaderContext, 'checkpoint' | 'snapshot' | 'book'>,
   evidence: { readJson: (id: string) => Promise<any>; result: (step: string) => Promise<EngineProviderResult> },
   privatePhoto?: { db: PrismaClient; storage: EnginePrivateStorage },initialPreparation?:AdmittedEngineInitialPreparation,childBindingPreparation?:AdmittedEngineChildBindingPreparation,locationsRepairPreparation?:AdmittedEngineLocationRepairPreparation,locationsV2RepairPreparation?:AdmittedEngineLocationV2RepairPreparation,entitiesContinuation?:LocalEntitiesPreparation) {
-  const checkpoint = structuredClone(context.checkpoint); checkpoint.phase = entitiesContinuation ? 'native' : 'story';
+  const checkpoint = structuredClone(context.checkpoint);
+  const cover = checkpoint.authority.coverContinuation;
+  checkpoint.phase = entitiesContinuation || cover ? 'native' : 'story';
   const denied = (): never => engineSiteFail('engine_readmission_dispatch_forbidden');
   if (!privatePhoto && context.snapshot.appearance.kind !== 'description') engineSiteFail('engine_readmission_private_photo_required');
   const db = privatePhoto?.db ?? new Proxy({}, { get: denied }) as PrismaClient;
@@ -86,7 +88,8 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
   const runtime: EngineRuntime = {
     checkpoint, signal: new AbortController().signal, check() {}, result,
     async load(name) {
-      if (name === 'prepared_source' && !entitiesContinuation) return null;
+      if (name === 'prepared_source' && !entitiesContinuation && !cover) return null;
+      if (name === 'native_page_0' && cover) return null;
       // Reconstruct the recovered review from both receipts, starting at the first frame that used a re-ask.
       const frame = checkpoint.authority.savedPageRecoveryPolicy && /^native_page_([0-8])$/.exec(name);
       if (frame && [0, 1].some(attempt => checkpoint.calls[`page_${frame[1]}_${attempt}_qa2`])) return null;
@@ -126,7 +129,8 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       if (name === 'prepared_source' && prior === null) engineSiteFail('engine_readmission_source_missing');
       if (name === HOSTED_LOCATIONS_REPAIR_PARENT && prior === null) engineSiteFail('engine_readmission_locations_parent_missing');
       // A re-derived frame decision must match its recorded decision; under page-redraw-recovery an unrecorded one fails too.
-      if (/^page_retry_[0-8]$/.test(name) && prior === null && checkpoint.authority.pageRedrawRecoveryPolicy)
+      if (/^page_retry_[0-8]$/.test(name) && prior === null &&
+          (checkpoint.authority.pageRedrawRecoveryPolicy || checkpoint.authority.coverCameraRecoveryPolicy))
         engineSiteFail('engine_readmission_page_retry_missing');
       if (name === HOSTED_ENTITIES_REPAIR_PARENT && prior === null) engineSiteFail('engine_readmission_entities_parent_missing');
     },
@@ -159,7 +163,7 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       const qa = oldQa?.result ?? await result(qaStep), rawQa = qa.raw as any;
       const claim = checkpoint.calls[qaStep], request = oldQa?.request ?? await readJson(claim.requestAssetId);
       const expectedReviewWire = oldQa ? oldQa.request.call.wireSha256 : claim.wireSha256;
-      if ((!oldQa && request.authoritySha256 !== canonicalHash(checkpoint.authority)) || request.call?.step !== qaStep ||
+      if ((!oldQa && request.authoritySha256 !== engineCallAuthorityDigest(checkpoint.authority, qaStep)) || request.call?.step !== qaStep ||
           canonicalHash(request.wire) !== expectedReviewWire || request.call.wireSha256 !== expectedReviewWire)
         engineSiteFail('engine_readmission_review_wire_changed');
       const content = request.wire?.body?.input?.[0]?.content;
@@ -190,7 +194,7 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       const candidateUrl = `data:image/png;base64,${output.b64}`;
       const body = planPageChildResemblanceVisionRequest(childUrl, candidateUrl, 'gpt-4o');
       const wire = { version: 'engine-site-identity/v1', step: identityStep,
-        authoritySha256: oldIdentity?.request.authoritySha256 ?? canonicalHash(checkpoint.authority), body, maxRetries: 0 };
+        authoritySha256: oldIdentity?.request.authoritySha256 ?? engineCallAuthorityDigest(checkpoint.authority, identityStep), body, maxRetries: 0 };
       if (canonicalHash(wire) !== (oldIdentity?.request.call.wireSha256 ?? checkpoint.calls[identityStep].wireSha256))
         engineSiteFail('engine_readmission_identity_wire_changed');
       const projected = await evaluatePageChildResemblanceVision({ referenceImageUrl: childUrl, candidateImageUrl: candidateUrl, threshold: PAGE_CHILD_RESEMBLANCE_MIN_THRESHOLD,

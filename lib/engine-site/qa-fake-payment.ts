@@ -7,6 +7,7 @@ import { engineSiteCheckoutPricing } from './offer';
 import { assertEnginePrivateDatabase } from './private-assets';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaFakePaymentId, engineQaScope, isEngineQaOrder } from './qa-order-policy';
 import { readStoryContinuationRecord } from './story-continuation-record';
+import { readCoverContinuationRecord } from './cover-continuation-record';
 
 const QUEUE_PAYMENT_KIND = 'engine_site_qa_queue_payment_v1';
 const queuePaymentKey = (orderId: string) => `engine-site/v1/${orderId}/qa-queue-payment`;
@@ -22,6 +23,14 @@ export async function originalEngineQaQueuePayment(db: Pick<PrismaClient, 'atomi
 }
 
 export async function matchesEngineQaQueuePayment(db: Pick<PrismaClient, 'atomicOperationReceipt'>, orderId: string, dispatch: EngineQaQueueBinding | null) {
+  const cover = await readCoverContinuationRecord(db, orderId);
+  if (cover) {
+    if (!dispatch || canonicalHash(cover.dispatch) !== canonicalHash(dispatch)) return false;
+    const [story, payment] = await Promise.all([readStoryContinuationRecord(db, orderId), originalEngineQaQueuePayment(db, orderId)]);
+    const binding = cover.authority.coverContinuation!;
+    return !!story && !!payment && canonicalHash(story) === binding.parentStoryContinuationSha256 &&
+      canonicalHash(payment) === binding.originalPaymentSha256;
+  }
   const receipt = await db.atomicOperationReceipt.findUnique({ where: { operationKey: queuePaymentKey(orderId) } });
   if (!dispatch) return receipt === null;
   if (receipt?.orderId === orderId && receipt.kind === QUEUE_PAYMENT_KIND &&

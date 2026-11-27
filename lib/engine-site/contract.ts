@@ -1,5 +1,5 @@
 import 'server-only';
-import { PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { COVER_CAMERA_RECOVERY, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
@@ -20,6 +20,8 @@ import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparis
 import { storyContentRepairPolicySchema } from '@/lib/personal-wizard/story-content-repair-policy';
 import { STORY_CONTENT_REPAIR_RANGE_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
 import { HISTORICAL_STORY_STEPS, STORY_CONTINUATION_STEPS, storyContinuationAuthoritySchema } from './story-continuation-policy';
+import { COVER_CONTINUATION_PARENT_STEPS, COVER_CONTINUATION_STEPS, coverContinuationAuthoritySchema,
+  coverContinuationReplaces, isCoverContinuationStep } from './cover-continuation-policy';
 import { ENGINE_STORY_REPAIR_SLOTS } from './story-content-repair-policy';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
@@ -103,10 +105,12 @@ export const engineOrderAuthoritySchema = z.object({
   /** Prospective QA orders reserve one editor and fresh evidence under the same order meter. */
   storyContentRepairPolicy: storyContentRepairPolicySchema.optional(),
   storyContinuation: storyContinuationAuthoritySchema.optional(),
+  coverContinuation: coverContinuationAuthoritySchema.optional(),
   storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
   savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: such holds park. */
   pageRedrawRecoveryPolicy: z.literal(PAGE_REDRAW_RECOVERY).optional(),
+  coverCameraRecoveryPolicy: z.literal(COVER_CAMERA_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: a failed narration page has no repeat. */
   narrationRetryPolicy: z.literal(NARRATION_RETRY_POLICY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: the historical flat planner requirement wire. */
@@ -174,6 +178,18 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['narrationRetryPolicy'], message: 'narration_retry_bundle_incomplete' });
   if (value.pageRedrawRecoveryPolicy && value.savedPageRecoveryPolicy !== SAVED_PAGE_RECOVERY)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['pageRedrawRecoveryPolicy'], message: 'page_redraw_requires_saved_page_recovery' });
+  if (value.coverCameraRecoveryPolicy && value.savedPageRecoveryPolicy !== SAVED_PAGE_RECOVERY)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['coverCameraRecoveryPolicy'], message: 'cover_camera_requires_saved_page_recovery' });
+  if (value.coverContinuation) {
+    const steps = new Map(value.budget.steps.map(step => [step.id, step.maximumMicroUsd]));
+    const history = new Set(value.coverContinuation.historicalSteps);
+    if (!value.storyContinuation || !value.coverCameraRecoveryPolicy || value.budget.steps.length !== 121 ||
+        value.budget.steps.some(slot => coverContinuationReplaces(slot.id)) ||
+        [...history].some(step => !steps.has(step) || isCoverContinuationStep(step)) ||
+        [...HISTORICAL_STORY_STEPS, ...COVER_CONTINUATION_PARENT_STEPS].some(step => !history.has(step)) ||
+        COVER_CONTINUATION_STEPS.some(step => !steps.has(step) || steps.get(step) !== steps.get(step.replace('page_0_2', 'page_0_1'))))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['coverContinuation'], message: 'cover_continuation_bundle_incomplete' });
+  }
   if (value.storyboardRequirementShapePolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRequirementShapePolicy'], message: 'requirement_shape_current_engine_only' });
   if (value.storyboardRefusalRepairPolicy !== undefined && !current)

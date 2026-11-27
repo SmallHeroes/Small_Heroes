@@ -3,6 +3,7 @@ import 'server-only';
 import { randomUUID } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
+import { canonicalHash } from '@/lib/canonical-json';
 import { pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { NATIVE_BOOK_REVIEW_REASKS } from '@/lib/personal-wizard/native-page-proof';
 import {
@@ -17,6 +18,8 @@ import { isStoryComparisonStep, STORY_COMPARISON_RETRY_SLOT, STORY_COMPARISON_ST
 import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT, isNarrationPageStep } from './narration-retry-policy';
 import { HISTORICAL_STORY_STEPS, storyContinuationKey } from './story-continuation-policy';
 import { readStoryContinuationRecord, storyContinuationLedgerPin } from './story-continuation-record';
+import { coverContinuationKey } from './cover-continuation-policy';
+import { readCoverContinuationRecord } from './cover-continuation-record';
 
 const KINDS = {
   authority: 'engine_site_authority_v1', claim: 'engine_site_call_claim_v1', result: 'engine_site_call_result_v1',
@@ -47,8 +50,9 @@ const resultSchema = z.object({
 export type EngineCallResult = z.infer<typeof resultSchema>;
 const unwrap = <T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> => z.object({ value: schema }).strict().parse(input).value;
 export function engineCallAuthorityDigest(authority: EngineOrderAuthority, step: string) {
-  return authority.storyContinuation && HISTORICAL_STORY_STEPS.includes(step)
-    ? authority.storyContinuation.parentAuthoritySha256 : authorityDigest(authority);
+  if (authority.storyContinuation && HISTORICAL_STORY_STEPS.includes(step)) return authority.storyContinuation.parentAuthoritySha256;
+  if (authority.coverContinuation?.historicalSteps.includes(step)) return authority.coverContinuation.parentAuthoritySha256;
+  return authorityDigest(authority);
 }
 
 type LockedOrder = {
@@ -85,15 +89,20 @@ async function assertDispatchable(tx: Tx, order: LockedOrder) {
 }
 
 async function requireAuthority(tx: Tx, authority: EngineOrderAuthority) {
-  if (authority.storyContinuation) {
+  const cover = authority.coverContinuation && await readCoverContinuationRecord(tx, authority.orderId);
+  if (authority.coverContinuation && (!cover || authorityDigest(cover.authority) !== authorityDigest(authority)))
+    engineSiteFail('engine_authority_missing_or_changed');
+  const storyAuthority = cover ? cover.parentCheckpoint.authority : authority;
+  if (storyAuthority.storyContinuation) {
     const registered = await readStoryContinuationRecord(tx, authority.orderId);
-    if (!registered || authorityDigest(registered.authority) !== authorityDigest(authority))
+    if (!registered || authorityDigest(registered.authority) !== authorityDigest(storyAuthority) ||
+        authority.coverContinuation && canonicalHash(registered) !== authority.coverContinuation.parentStoryContinuationSha256)
       engineSiteFail('engine_authority_missing_or_changed');
     const original = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: authorityKey(authority.orderId) } });
     const parent = original && unwrap(engineOrderAuthoritySchema, original.result);
     if (!original || !parent || parent.storyContinuation || parent.orderId !== authority.orderId || original.orderId !== authority.orderId ||
         original.kind !== KINDS.authority || original.payloadHash !== hashOperationPayload(parent) ||
-        authorityDigest(parent) !== authority.storyContinuation.parentAuthoritySha256)
+        authorityDigest(parent) !== storyAuthority.storyContinuation.parentAuthoritySha256)
       engineSiteFail('engine_authority_missing_or_changed');
     return;
   }
@@ -142,13 +151,13 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
     select: { operationKey: true, kind: true, payloadHash: true, result: true },
   });
   const claims = new Map<string, z.infer<typeof claimSchema>>(), results = new Map<string, EngineCallResult>();
-  const digest = authorityDigest(authority);
   const continuation = authority.storyContinuation;
-  const historical: typeof rows = [];
+  const cover = authority.coverContinuation;
+  const historical: typeof rows = [], coverHistory: typeof rows = [];
   const stepAuthority = (step: string, row: typeof rows[number]) => {
-    if (!continuation || !HISTORICAL_STORY_STEPS.includes(step)) return digest;
-    historical.push(row);
-    return continuation.parentAuthoritySha256;
+    if (continuation && HISTORICAL_STORY_STEPS.includes(step)) historical.push(row);
+    if (cover?.historicalSteps.includes(step)) coverHistory.push(row);
+    return engineCallAuthorityDigest(authority, step);
   };
   for (const row of rows) {
     // runAtomicOperation owns an unfilled receipt for the CURRENT fresh operation inside this transaction.
@@ -172,6 +181,9 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   if (continuation && (storyContinuationLedgerPin(historical) !== continuation.parentLedgerSha256 ||
       HISTORICAL_STORY_STEPS.some(step => !results.get(step)?.completed || results.get(step)?.estimatedMicroUsd === null ||
         !results.get(step)?.privateResultAssetId))) engineSiteFail('engine_story_continuation_parent_ledger_changed');
+  if (cover && (storyContinuationLedgerPin(coverHistory) !== cover.parentLedgerSha256 ||
+      cover.historicalSteps.some(step => !results.get(step)?.completed || results.get(step)?.estimatedMicroUsd === null ||
+        !results.get(step)?.privateResultAssetId))) engineSiteFail('engine_cover_continuation_parent_ledger_changed');
   if ([...results.values()].some(result => claims.get(result.step)?.wireSha256 !== result.wireSha256)) {
     engineSiteFail('engine_result_without_claim');
   }
@@ -255,7 +267,9 @@ export async function reserveEngineCall(db: PrismaClient, input: {
   const digest = authorityDigest(authority), invocationId = randomUUID();
   const slot = authority.budget.steps.find(step => step.id === call.step);
   // A caller cannot lower a claim below the approved worst-case reserve to squeeze in more calls.
-  if (!slot || call.maximumMicroUsd !== slot.maximumMicroUsd || authority.storyContinuation && HISTORICAL_STORY_STEPS.includes(call.step))
+  if (!slot || call.maximumMicroUsd !== slot.maximumMicroUsd ||
+      authority.storyContinuation && HISTORICAL_STORY_STEPS.includes(call.step) ||
+      authority.coverContinuation?.historicalSteps.includes(call.step))
     engineSiteFail('engine_step_not_authorized');
   const key = callKey(authority.orderId, call.step, 'claim');
   const claim = await runAtomicOperation(db, {
@@ -265,6 +279,8 @@ export async function reserveEngineCall(db: PrismaClient, input: {
       await assertDispatchable(tx, await lockOrder(tx, authority.orderId)); await requireAuthority(tx, authority);
       if (!authority.storyContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: storyContinuationKey(authority.orderId) } }))
         engineSiteFail('engine_story_continuation_parent_closed');
+      if (!authority.coverContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: coverContinuationKey(authority.orderId) } }))
+        engineSiteFail('engine_cover_continuation_parent_closed');
     },
     run: async tx => {
       const state = await snapshot(tx, authority, key, call);
@@ -294,6 +310,7 @@ export async function settleEngineCall(db: PrismaClient, input: {
   narrationTransientFailure?: true;
 }, deps?: AtomicOperationDeps) {
   const authority = engineOrderAuthoritySchema.parse(input.authority);
+  if (authority.coverContinuation?.historicalSteps.includes(input.step)) engineSiteFail('engine_cover_continuation_parent_closed');
   const result = resultSchema.parse({ step: input.step, wireSha256: input.wireSha256,
     authoritySha256: authorityDigest(authority), receiptSha256: input.receiptSha256,
     completed: input.completed, estimatedMicroUsd: input.estimatedMicroUsd,
@@ -335,7 +352,7 @@ export async function readEngineCallResult(db: PrismaClient, authority: EngineOr
     const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(authority.orderId, step, 'result') } });
     if (!row) return null;
     const result = unwrap(resultSchema, row.result);
-    if (authority.storyContinuation) {
+    if (authority.storyContinuation || authority.coverContinuation) {
       const expected = engineCallAuthorityDigest(authority, step);
       if (row.kind !== KINDS.result || row.orderId !== authority.orderId || result.step !== step || result.authoritySha256 !== expected ||
           row.payloadHash !== hashOperationPayload(result)) engineSiteFail('engine_result_binding');

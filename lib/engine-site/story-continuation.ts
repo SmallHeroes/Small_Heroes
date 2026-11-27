@@ -2,7 +2,7 @@ import 'server-only';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
 import { hashOperationPayload } from '@/lib/generation-pipeline/atomic-operation';
-import { executeQaStoryContinuationCas } from '@/lib/generation-pipeline/order-authority';
+import { executeQaQualityContinuationCas } from '@/lib/generation-pipeline/order-authority';
 import { STORY_CONTENT_REPAIR_RANGE_POLICY } from '@/lib/personal-wizard/story-content-repair-policy';
 import { engineOrderAuthoritySchema, engineSiteFail, ENGINE_SITE_PROTOCOL, ENGINE_STORY_READING_HELD, type EngineOrderAuthority } from './contract';
 import { parseEngineCheckpoint, type EngineCheckpoint, type EngineRuntime } from './durable-worker';
@@ -146,7 +146,7 @@ export async function activateEngineStoryContinuation(db: PrismaClient, storage:
     await tx.generationJob.update({ where: { orderId }, data: { status: 'pending', currentStage: 'engine_site_story',
       lockedBy: null, leaseExpiresAt: null, retryable: true, lastError: null, failedAt: null,
       pipelineCache: { engineSite: successor } as unknown as Prisma.InputJsonValue } });
-    if (await executeQaStoryContinuationCas(tx, { orderId, ownerId: actorId,
+    if (await executeQaQualityContinuationCas(tx, { orderId, ownerId: actorId, qualityHold: ENGINE_STORY_READING_HELD,
       deliveryFence: grant.expectedDeliveryFence, inputVersion: order.inputVersion,
       paymentId: engineQaFakePaymentId(orderId) }) !== 1)
       engineSiteFail('engine_story_continuation_hold_changed');

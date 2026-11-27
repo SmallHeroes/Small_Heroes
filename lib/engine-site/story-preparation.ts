@@ -314,6 +314,12 @@ export function assertEngineStoryRepairLineage(runtime: EngineRuntime, source: u
 /** Cached preparation is usable only while the exact approved manuscript and both readings can still be rebuilt. */
 export async function verifySavedStoryContinuation(runtime: EngineRuntime, snapshot: StorySnapshot, ports: EngineProviderPorts,
   prepared: { source: unknown; readings: unknown }) {
+  // The later cover admission cannot alter the already settled story compiler or its request authority.
+  if (runtime.checkpoint.authority.coverContinuation) {
+    const { coverParentAuthority } = runtime.checkpoint;
+    if (!coverParentAuthority) engineSiteFail('engine_story_content_repair_lineage');
+    runtime = { ...runtime, checkpoint: { ...runtime.checkpoint, authority: coverParentAuthority, coverParentAuthority: undefined } };
+  }
   assertEngineStoryRepairLineage(runtime, prepared.source);
   const settled: EngineRuntime = {
     ...runtime,

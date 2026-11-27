@@ -7,6 +7,7 @@ export const SAVED_PAGE_RECOVERY = 'saved-page-recovery/v1' as const;
  * same references and the typed correction wording. No slot, threshold or re-ask allowance changes.
  */
 export const PAGE_REDRAW_RECOVERY = 'page-redraw-recovery/v1' as const;
+export const COVER_CAMERA_RECOVERY = 'cover-camera-recovery/v1' as const;
 export const PAGE_REDRAW_REASONS = ['identity', 'protected_finding', 'no_confirmed_defect'] as const;
 export const AUDITION_PIXEL_OUTPUT_LIMIT = 'audition_pixel_output_limit' as const;
 export const AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED = 'audition_page_recheck_budget_exhausted' as const;
@@ -14,6 +15,7 @@ export const AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED = 'audition_page_recheck_bud
 export const AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED = 'audition_page_correction_budget_exhausted' as const;
 export const pageReviewRetrySlot = (step: string) => /^page_[0-8]_[01]_qa$/.test(step) ? step + '2' : undefined;
 export const SAVED_PAGE_HOLD_OUTPUT = 'saved_page_hold' as const;
+export const COVER_CONTINUATION_HOLD_OUTPUT = 'cover_continuation_hold' as const;
 export const savedPageHoldSchema = z.object({
   version: z.literal(SAVED_PAGE_RECOVERY),
   pageNumber: z.number().int().min(0).max(8),
@@ -27,3 +29,4 @@ export const savedPageHoldSchema = z.object({
   requirements: z.array(z.string().regex(/^[a-z][a-z0-9_]*(?::[A-Za-z0-9_.-]+)*$/).max(160)).max(32),
 }).strict();
 export type SavedPageHold = z.infer<typeof savedPageHoldSchema>;
+export const coverContinuationHoldSchema = savedPageHoldSchema.extend({ pageNumber: z.literal(0), attempts: z.literal(3) });
