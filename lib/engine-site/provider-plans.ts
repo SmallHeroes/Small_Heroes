@@ -332,10 +332,9 @@ export function prepareEngineImage(a: EngineOrderAuthority, step: string, rawInp
     },
     async execute(pendingId, signal, assertDispatch) {
       if (pendingId || signal.aborted) engineSiteFail('engine_image_dispatch_invalid'); revalidate();
-      await assertDispatch();
       let observed: any = null;
       let answer;
-      try { answer = await (ports.image ?? generateGPTImage)({ ...input, apiKey: ports.openAIKey(), signal,
+      try { answer = await (ports.image ?? generateGPTImage)({ ...input, apiKey: () => ports.openAIKey(), signal,
         observeProviderResponse: raw => { observed = raw; },
         assertBeforeProviderDispatch: async () => { if (signal.aborted) engineSiteFail('engine_image_cancelled'); revalidate(); await assertDispatch(); } }); }
       catch (error) {

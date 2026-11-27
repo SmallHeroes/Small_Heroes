@@ -26,7 +26,9 @@ export async function syntheticMaterializedEngineBook(image: Buffer, audio: Buff
     for (let n = 0; n < 9; n++) {
       const step = `page_${n}_0`, wire = { synthetic: true, n };
       await r.call({ wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: engineRecipeSteps().find(s => s.id === step)!.maximumMicroUsd }, requiredMs: 1000,
-        execute: async () => ({ kind: 'completed', result: { output: { b64: image.toString('base64'), imageSha: assetBytesSha256(image) }, raw: { synthetic: true }, estimatedMicroUsd: 0 } }) });
+        execute: async (_pending, _signal, guard) => {
+          await guard(); return { kind: 'completed', result: { output: { b64: image.toString('base64'), imageSha: assetBytesSha256(image) }, raw: { synthetic: true }, estimatedMicroUsd: 0 } };
+        } });
     }
     await r.save('prepared_source', { source: { manuscript: { title, pages: Array.from({ length: 8 }, () => ({ text })) } }, sourceDigest: canonicalHash('source'), storyboardDigest: canonicalHash('storyboard') });
     await r.save('native_book', { pages }); await r.advance('materialize');

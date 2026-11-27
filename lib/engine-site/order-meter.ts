@@ -23,10 +23,11 @@ import { readCoverContinuationRecord } from './cover-continuation-record';
 
 const KINDS = {
   authority: 'engine_site_authority_v1', claim: 'engine_site_call_claim_v1', result: 'engine_site_call_result_v1',
+  pending: 'engine_site_call_pending_v1',
 } as const;
 type Tx = Prisma.TransactionClient;
 const authorityKey = (orderId: string) => `engine-site/v1/${identifierSchema.parse(orderId)}/authority`;
-const callKey = (orderId: string, step: string, suffix: 'claim' | 'result') =>
+const callKey = (orderId: string, step: string, suffix: 'claim' | 'result' | 'pending') =>
   `engine-site/v1/${identifierSchema.parse(orderId)}/call/${identifierSchema.parse(step)}/${suffix}`;
 
 const callSchema = z.object({
@@ -48,6 +49,9 @@ const resultSchema = z.object({
   narrationTransientFailure: z.literal(true).optional(),
 }).strict();
 export type EngineCallResult = z.infer<typeof resultSchema>;
+const pendingSchema = resultSchema.pick({ step: true, wireSha256: true, authoritySha256: true }).extend({
+  providerId: z.string().max(200).regex(/^(?:resp_|msgbatch_)[A-Za-z0-9_-]+$/),
+});
 const unwrap = <T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> => z.object({ value: schema }).strict().parse(input).value;
 export function engineCallAuthorityDigest(authority: EngineOrderAuthority, step: string) {
   if (authority.storyContinuation && HISTORICAL_STORY_STEPS.includes(step)) return authority.storyContinuation.parentAuthoritySha256;
@@ -262,6 +266,7 @@ export async function inspectEngineOrderMeter(db: PrismaClient, input: EngineOrd
  */
 export async function reserveEngineCall(db: PrismaClient, input: {
   authority: EngineOrderAuthority; call: EngineCall;
+  assertWorker?: (tx: Tx) => Promise<void>;
 }, deps?: AtomicOperationDeps) {
   const authority = engineOrderAuthoritySchema.parse(input.authority), call = callSchema.parse(input.call);
   const digest = authorityDigest(authority), invocationId = randomUUID();
@@ -281,6 +286,7 @@ export async function reserveEngineCall(db: PrismaClient, input: {
         engineSiteFail('engine_story_continuation_parent_closed');
       if (!authority.coverContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: coverContinuationKey(authority.orderId) } }))
         engineSiteFail('engine_cover_continuation_parent_closed');
+      await input.assertWorker?.(tx);
     },
     run: async tx => {
       const state = await snapshot(tx, authority, key, call);
@@ -294,6 +300,55 @@ export async function reserveEngineCall(db: PrismaClient, input: {
     validateReplay: async (_tx, recorded) => { claimSchema.parse(recorded); },
   }, deps);
   return { dispatchGranted: claim.invocationId === invocationId, claim };
+}
+
+/** Presence is enough to forbid a second submission, even if checkpoint repair is still outstanding. */
+export async function hasEngineCallClaim(db: Pick<Tx, 'atomicOperationReceipt'>, orderId: string, step: string) {
+  const claim = await db.atomicOperationReceipt.findUnique({
+    where: { operationKey: callKey(orderId, step, 'claim') }, select: { operationKey: true },
+  });
+  return !!claim;
+}
+
+async function requireBoundClaim(tx: Tx, orderId: string, binding: Pick<EngineCallResult, 'step' | 'wireSha256' | 'authoritySha256'>) {
+  const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(orderId, binding.step, 'claim') } });
+  if (!row || row.kind !== KINDS.claim || row.orderId !== orderId) engineSiteFail('engine_result_without_claim');
+  const claim = unwrap(claimSchema, row.result);
+  const { step, wireSha256, maximumMicroUsd, authoritySha256 } = claim;
+  if (step !== binding.step || wireSha256 !== binding.wireSha256 || authoritySha256 !== binding.authoritySha256 ||
+      row.payloadHash !== hashOperationPayload({ authoritySha256, step, wireSha256, maximumMicroUsd })) engineSiteFail('engine_result_binding');
+}
+
+/** An accepted asynchronous request can be recorded even after the writer loses its lease. No progress or cost is updated. */
+export async function recordEngineCallPending(db: PrismaClient, authority: EngineOrderAuthority, step: string, wireSha256: string, providerId: string) {
+  if (authority.coverContinuation?.historicalSteps.includes(step)) engineSiteFail('engine_cover_continuation_parent_closed');
+  const pending = pendingSchema.parse({ step, wireSha256, authoritySha256: authorityDigest(authority), providerId });
+  return runAtomicOperation(db, {
+    operationKey: callKey(authority.orderId, step, 'pending'), orderId: authority.orderId, kind: KINDS.pending,
+    payloadHash: hashOperationPayload(pending),
+    beforeReceipt: async tx => {
+      await lockOrder(tx, authority.orderId); await requireAuthority(tx, authority);
+      await requireBoundClaim(tx, authority.orderId, pending);
+    },
+    run: async () => pending,
+    validateReplay: async (_tx, recorded) => {
+      if (hashOperationPayload(pendingSchema.parse(recorded)) !== hashOperationPayload(pending)) engineSiteFail('engine_worker_pending_id_changed');
+    },
+  });
+}
+
+export async function readEngineCallPending(db: PrismaClient, authority: EngineOrderAuthority, step: string, wireSha256: string) {
+  return db.$transaction(async tx => {
+    await lockOrder(tx, authority.orderId); await requireAuthority(tx, authority);
+    const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(authority.orderId, step, 'pending') } });
+    if (!row) return null;
+    const pending = unwrap(pendingSchema, row.result);
+    if (row.kind !== KINDS.pending || row.orderId !== authority.orderId || pending.step !== step || pending.wireSha256 !== wireSha256 ||
+        pending.authoritySha256 !== authorityDigest(authority) || row.payloadHash !== hashOperationPayload(pending))
+      engineSiteFail('engine_worker_pending_request_changed');
+    await requireBoundClaim(tx, authority.orderId, pending);
+    return pending.providerId;
+  });
 }
 
 /**
@@ -332,13 +387,7 @@ export async function settleEngineCall(db: PrismaClient, input: {
     payloadHash: hashOperationPayload(result),
     beforeReceipt: async tx => { await lockOrder(tx, authority.orderId); await requireAuthority(tx, authority); },
     run: async tx => {
-      const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(authority.orderId, result.step, 'claim') },
-        select: { kind: true, payloadHash: true, result: true } });
-      if (!row || row.kind !== KINDS.claim) engineSiteFail('engine_result_without_claim');
-      const claim = unwrap(claimSchema, row.result);
-      const call = { step: claim.step, wireSha256: claim.wireSha256, maximumMicroUsd: claim.maximumMicroUsd };
-      if (claim.authoritySha256 !== result.authoritySha256 || claim.wireSha256 !== result.wireSha256 ||
-          row.payloadHash !== hashOperationPayload({ authoritySha256: claim.authoritySha256, ...call })) engineSiteFail('engine_result_binding');
+      await requireBoundClaim(tx, authority.orderId, result);
       return result;
     },
     validateReplay: async (_tx, recorded) => { resultSchema.parse(recorded); },
@@ -352,11 +401,9 @@ export async function readEngineCallResult(db: PrismaClient, authority: EngineOr
     const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(authority.orderId, step, 'result') } });
     if (!row) return null;
     const result = unwrap(resultSchema, row.result);
-    if (authority.storyContinuation || authority.coverContinuation) {
-      const expected = engineCallAuthorityDigest(authority, step);
-      if (row.kind !== KINDS.result || row.orderId !== authority.orderId || result.step !== step || result.authoritySha256 !== expected ||
-          row.payloadHash !== hashOperationPayload(result)) engineSiteFail('engine_result_binding');
-    }
+    const expected = engineCallAuthorityDigest(authority, step);
+    if (row.kind !== KINDS.result || row.orderId !== authority.orderId || result.step !== step || result.authoritySha256 !== expected ||
+        row.payloadHash !== hashOperationPayload(result)) engineSiteFail('engine_result_binding');
     return result;
   });
 }

@@ -193,17 +193,67 @@ function queueEnv() {
 function fakeProviderCall(execute: PreparedEngineCall['execute']): PreparedEngineCall {
   const step = 'story_author', wire = { step, synthetic: true };
   const slot = engineOrderSteps(configuredEngineSpendPolicy()).find(s => s.id === step)!;
-  return { wire, call: { maximumMicroUsd: slot.maximumMicroUsd, step, wireSha256: canonicalHash(wire) }, requiredMs: 20_000, completionDeadlineMs: 3_600_000, execute };
+  return { wire, call: { maximumMicroUsd: slot.maximumMicroUsd, step, wireSha256: canonicalHash(wire) }, requiredMs: 20_000, completionDeadlineMs: 3_600_000,
+    async execute(pendingId, signal, guard) {
+      await guard();
+      return execute(pendingId, signal, guard);
+    } };
 }
 
+const providerId = 'msgbatch_synthetic';
+const queuedProviderAnswer = { kind: 'pending' as const, id: providerId, raw: { id: providerId } };
+
 describe('deployment-bound hosted QA queue', () => {
+  it('redelivers one prepared request after an expired lease before dispatch and keeps the same job and meter', async () => {
+    const { db, parent } = await setup();
+    const pending = queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const { enqueueEngineQaOrder } = await import('../qa-queue');
+    const binding = engineQaQueueBinding(configuredEngineSpendPolicy())!;
+    const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue({ kind: 'completed',
+      result: { output: { synthetic: true }, raw: {}, estimatedMicroUsd: 20 } });
+    const plan = fakeProviderCall(execute);
+    let interruptionInjected = false;
+    route.recipe = async runtime => {
+      await runtime.call({ ...plan, async execute(pendingId, signal, guard) {
+        if (!interruptionInjected) {
+          interruptionInjected = true;
+          await db.generationJob.update({ where: { orderId }, data: { lockedBy: 'retired_worker', leaseExpiresAt: new Date(0) } });
+        }
+        return plan.execute(pendingId, signal, guard);
+      } });
+      engineSiteFail(ENGINE_STORY_READING_HELD);
+    };
+    await confirmEngineQaFakePayment(db, orderId, parent.id, binding);
+    await enqueueEngineQaOrder(orderId, binding);
+    await handleEngineQaQueueWake(db, [...pending.values()][0]);  // creates the durable job
+    await handleEngineQaQueueWake(db, [...pending.values()][1]);  // preparation loses its lease
+    const before = await db.generationJob.findUnique({ where: { orderId } });
+    const checkpoint = parseEngineCheckpoint(before?.pipelineCache);
+    expect(checkpoint.calls.story_author).toMatchObject({ preparedBeforeClaim: true, settled: false });
+    expect(await inspectEngineOrderMeter(db, checkpoint.authority)).toMatchObject({ pendingCalls: 0, logicalCalls: 0 });
+    expect(execute).not.toHaveBeenCalled();
+    expect(pending.size).toBe(3);
+    const redelivery = [...pending.values()][2];
+    await handleEngineQaQueueWake(db, redelivery);
+    await handleEngineQaQueueWake(db, redelivery);
+    const after = await db.generationJob.findUnique({ where: { orderId } });
+    expect(after?.id).toBe(before?.id);
+    const finished = parseEngineCheckpoint(after?.pipelineCache);
+    expect(finished.calls.story_author).toMatchObject({ requestAssetId: checkpoint.calls.story_author.requestAssetId, settled: true });
+    expect(await inspectEngineOrderMeter(db, finished.authority)).toMatchObject({ pendingCalls: 0, logicalCalls: 1, knownEstimateMicroUsd: 20 });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(after?.lastError).toBe(ENGINE_STORY_READING_HELD);
+    expect(pending.size).toBe(3);
+  });
+
   it('advances from the real payment route through 14 independent callbacks and a quality hold, without a status poll', async () => {
     const { db } = await setup();
     const pending = queueEnv();
     let polls = 0;
     const execute = vi.fn<PreparedEngineCall['execute']>().mockImplementation(async pendingId => {
-      if (pendingId) expect(pendingId).toBe('synthetic-paid-call');
-      if (polls++ < 12) return { kind: 'pending', id: 'synthetic-paid-call', raw: {} };
+      if (pendingId) expect(pendingId).toBe(providerId);
+      if (polls++ < 12) return queuedProviderAnswer;
       return { kind: 'completed', result: { output: {}, raw: {}, estimatedMicroUsd: 123 } };
     });
     route.recipe = async runtime => {
@@ -222,7 +272,7 @@ describe('deployment-bound hosted QA queue', () => {
     expect(delivered.size).toBe(14);
     expect(route.send.mock.calls.every(([topic]) => topic === 'engine-qa-book-v1')).toBe(true);
     expect(route.wake).not.toHaveBeenCalled();
-    expect(execute.mock.calls.map(([prior]) => prior)).toEqual([undefined, ...Array(12).fill('synthetic-paid-call')]);
+    expect(execute.mock.calls.map(([prior]) => prior)).toEqual([undefined, ...Array(12).fill(providerId)]);
     const job = await db.generationJob.findUnique({ where: { orderId } });
     const checkpoint = parseEngineCheckpoint(job?.pipelineCache);
     expect(checkpoint.phase).toBe('held');
@@ -285,7 +335,7 @@ describe('deployment-bound hosted QA queue', () => {
   it('redelivers a lost successor enqueue without re-dispatching the same paid call', async () => {
     const { db } = await setup();
     const pending = queueEnv();
-    const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue({ kind: 'pending', id: 'synthetic-paid-call', raw: {} });
+    const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue(queuedProviderAnswer);
     route.recipe = async runtime => { await runtime.call(fakeProviderCall(execute)); };
     await payment();
     await handleEngineQaQueueWake(db, [...pending.values()][0]);
@@ -294,7 +344,7 @@ describe('deployment-bound hosted QA queue', () => {
     await expect(handleEngineQaQueueWake(db, firstWork)).rejects.toThrow('synthetic_successor_enqueue_lost');
     await handleEngineQaQueueWake(db, firstWork);
     expect(route.send.mock.calls[2]).toEqual(route.send.mock.calls[3]);
-    expect(execute.mock.calls.map(([prior]) => prior)).toEqual([undefined, 'synthetic-paid-call']);
+    expect(execute.mock.calls.map(([prior]) => prior)).toEqual([undefined, providerId]);
     const cp = parseEngineCheckpoint((await db.generationJob.findUnique({ where: { orderId } }))?.pipelineCache);
     expect(await inspectEngineOrderMeter(db, cp.authority)).toMatchObject({ logicalCalls: 1, pendingCalls: 1, blocked: true });
   });
@@ -540,7 +590,7 @@ describe('deployment-bound hosted QA queue', () => {
     const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
     const { enqueueEngineQaOrder } = await import('../qa-queue');
     const binding = engineQaQueueBinding(configuredEngineSpendPolicy())!;
-    const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue({ kind: 'pending', id: 'synthetic-paid-call', raw: {} });
+    const execute = vi.fn<PreparedEngineCall['execute']>().mockResolvedValue(queuedProviderAnswer);
     route.recipe = async runtime => { await runtime.call(fakeProviderCall(execute)); };
     await confirmEngineQaFakePayment(db(), orderId, parent.id, binding);
     await enqueueEngineQaOrder(orderId, binding);
@@ -559,7 +609,7 @@ describe('deployment-bound hosted QA queue', () => {
     expect(restart.wake).toMatchObject({ hop: 0, epoch: job!.updatedAt.getTime() });
     await handleEngineQaQueueWake(db(), restart);
     // The same claim is polled by its saved provider id: no second dispatch, the reservation is unchanged.
-    expect(execute.mock.calls.map(([prior]) => prior)).toEqual([undefined, 'synthetic-paid-call']);
+    expect(execute.mock.calls.map(([prior]) => prior)).toEqual([undefined, providerId]);
     const cp = parseEngineCheckpoint((await db().generationJob.findUnique({ where: { orderId } }))?.pipelineCache);
     expect(await inspectEngineOrderMeter(db(), cp.authority)).toMatchObject({ logicalCalls: 1, pendingCalls: 1 });
   });

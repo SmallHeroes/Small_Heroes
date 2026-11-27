@@ -44,7 +44,9 @@ async function settledOrder() {
   const plan = (step: string, wireExtra: Record<string, unknown> = {}): PreparedEngineCall => {
     const wire = { synthetic: true, step, ...wireExtra };
     return { wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: started.authority.budget.steps.find(slot => slot.id === step)!.maximumMicroUsd },
-      requiredMs: 20_000, execute, admitSaved: vi.fn() };
+      requiredMs: 20_000, admitSaved: vi.fn(), execute: async (pending, signal, guard) => {
+        await guard(); return execute(pending, signal, guard);
+      } };
   };
   const settle = async (r: EngineRuntime) => { for (const step of STEPS) await r.call(plan(step)); };
   for (const _ of STEPS) await runEngineDurableInvocation(s.db, 'synthetic_order', { storage, executor: 'chunk', recipe: settle, assertAdmission: async () => {} });

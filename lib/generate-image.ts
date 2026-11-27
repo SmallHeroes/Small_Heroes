@@ -300,7 +300,7 @@ export function resolveGPTImageEditMaxReferences(): number {
 
 export interface GenerateGPTImageInput {
   /** Explicit worker credential; default legacy environment behavior is unchanged. Never persist this field. */
-  apiKey?: string;
+  apiKey?: string | (() => string);
   /** Durable accounting observer, invoked before decoding image bytes. No credentials in the response. */
   observeProviderResponse?: (response: unknown) => void;
   /** Order host rechecks its lease and exact planned bytes after async multipart assembly, immediately before paid dispatch. */
@@ -804,10 +804,11 @@ async function referenceToOpenAIFile(
  * features and re-imagine everything else. ChatGPT uses this same pattern.
  */
 export async function generateGPTImage(input: GenerateGPTImageInput): Promise<GenerateGPTImageResult> {
-  const apiKey = input.apiKey ?? process.env.OPENAI_API_KEY;
-  if (!apiKey) throw new Error('Missing OPENAI_API_KEY for GPT Image generation');
-
-  const openai = new OpenAI({ apiKey, ...(input.apiKey ? { baseURL: 'https://api.openai.com/v1', maxRetries: 0, logLevel: 'off' as const } : {}) });
+  const imageClient = () => {
+    const apiKey = typeof input.apiKey === 'function' ? input.apiKey() : input.apiKey ?? process.env.OPENAI_API_KEY;
+    if (!apiKey) throw new Error('Missing OPENAI_API_KEY for GPT Image generation');
+    return new OpenAI({ apiKey, ...(input.apiKey ? { baseURL: 'https://api.openai.com/v1', maxRetries: 0, logLevel: 'off' as const } : {}) });
+  };
   const plan = planGPTImageRequest(input, {
     defaultQuality: resolveEnvGPTQuality(),
     defaultModel: process.env.GPT_IMAGE_MODEL ?? 'gpt-image-1',
@@ -858,7 +859,7 @@ export async function generateGPTImage(input: GenerateGPTImageInput): Promise<Ge
         : referenceToOpenAIFile(u, i)));
       const imageArg = files.length === 1 ? files[0] : files;
       await input.assertBeforeProviderDispatch?.();
-      const response = await openai.images.edit(
+      const response = await imageClient().images.edit(
         {
           image: imageArg,
           ...plan.bodyWithoutBinaryImage,
@@ -883,7 +884,7 @@ export async function generateGPTImage(input: GenerateGPTImageInput): Promise<Ge
       }
     } else {
       await input.assertBeforeProviderDispatch?.();
-      const response = await openai.images.generate(
+      const response = await imageClient().images.generate(
         {
           ...plan.bodyWithoutBinaryImage,
           size: plan.bodyWithoutBinaryImage.size as never,

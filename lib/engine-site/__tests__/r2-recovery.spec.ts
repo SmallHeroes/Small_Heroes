@@ -4,7 +4,7 @@ import { canonicalHash } from '@/lib/canonical-json';
 import { engineTestDb } from './engine-test-db';
 import { startEnginePersonalJob } from '../personal-jobs';
 import { syntheticEngineActivationEnv } from './synthetic-order';
-import { parseEngineCheckpoint,runEngineDurableInvocation } from '../durable-worker';
+import { parseEngineCheckpoint, runEngineDurableInvocation, type EngineRecipe, type PreparedEngineCall } from '../durable-worker';
 import { recordEngineInfrastructureFault } from '../failure-policy';
 import { handleEngineOperator } from '../operator-http';
 import { inspectEngineOrderMeter } from '../order-meter';
@@ -19,9 +19,9 @@ async function setup(){
   const s=await engineTestDb();stores.push(s);await startEnginePersonalJob(s.db,'synthetic_order',JSON.parse(syntheticEngineActivationEnv().ENGINE_SITE_SPEND_POLICY!));
   const objects=new Map<string,Buffer>(),storage={put:async(k:string,b:Buffer)=>{objects.set(k,b);},read:async(k:string)=>objects.get(k)!,sign:async()=>''};
   const cp=()=>s.db.generationJob.findUnique({where:{orderId:'synthetic_order'}}).then(j=>parseEngineCheckpoint(j!.pipelineCache));
-  const invoke=(recipe:any)=>runEngineDurableInvocation(s.db,'synthetic_order',{storage,executor:'chunk',recipe,assertAdmission:async()=>{}});
-  const wire={synthetic:true},plan={wire,call:{step:'page_0_0',wireSha256:canonicalHash(wire),maximumMicroUsd:(await cp()).authority.budget.steps.find(x=>x.id==='page_0_0')!.maximumMicroUsd},
-    requiredMs:1000,execute:async()=>({kind:'completed' as const,result:{raw:{synthetic:true},output:{synthetic:true},estimatedMicroUsd:20}})};
+  const invoke=(recipe:EngineRecipe)=>runEngineDurableInvocation(s.db,'synthetic_order',{storage,executor:'chunk',recipe,assertAdmission:async()=>{}});
+  const wire={synthetic:true},plan:PreparedEngineCall={wire,call:{step:'page_0_0',wireSha256:canonicalHash(wire),maximumMicroUsd:(await cp()).authority.budget.steps.find(x=>x.id==='page_0_0')!.maximumMicroUsd},
+    requiredMs:1000,async execute(_pending,_signal,guard){await guard();return {kind:'completed',result:{raw:{synthetic:true},output:{synthetic:true},estimatedMicroUsd:20}};}};
   const ports={db:s.db,storage:()=>storage,parent:async()=>({id:'synthetic_guy'}),operatorIds:['synthetic_guy'],fulfillmentEnabled:true,
     fulfillment:()=>({storage,origin:'https://app.example.invalid'})};
   const request=(body?:unknown)=>new NextRequest('https://app.example.invalid/api/engine-site/v1/review/synthetic_order',body?{method:'POST',
@@ -79,7 +79,9 @@ describe('R2-4/R2-8/R2-10 actual operator, durable progress and backstop paths',
     expect((await s.db.exceptionCase.findFirst())!.status).toBe('resolved');
   });
   it('R2-4 refuses UNKNOWN resume, preserves the reserve, and audited fail creates exactly one liability',async()=>{
-    const s=await setup();await s.invoke(async(r:any)=>{await r.call({...s.plan,execute:async()=>{throw Error('synthetic_network_unknown');}});});
+    const s=await setup();await s.invoke(async r=>{
+      await r.call({...s.plan,execute:async(_pending,_signal,guard)=>{await guard();throw Error('synthetic_network_unknown');}});
+    });
     const meter=await inspectEngineOrderMeter(s.db,(await s.cp()).authority);expect(meter.pendingCalls).toBe(1);
     const get=await handleEngineOperator(s.request(),'synthetic_order',s.ports);expect(get.status).toBe(200);const view=await get.json();expect(view.canResume).toBe(false);
     expect((await handleEngineOperator(s.request({action:'resume',expectedHoldSha256:view.holdSha256,idempotencyKey:'unknown_resume',reason:'Synthetic'}),'synthetic_order',s.ports)).status).toBe(409);

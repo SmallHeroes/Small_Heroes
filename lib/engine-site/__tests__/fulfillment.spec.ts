@@ -330,7 +330,8 @@ describe('personal automatic path + audited launch gate + existing readiness/out
     const objects = new Map<string, Buffer>(), storage = { put: async (k: string, b: Buffer) => { objects.set(k,b); }, read: async (k: string) => objects.get(k)!, sign: async () => '' };
     const execute = vi.fn(async () => ({ kind: 'completed' as const, result: { output: {}, raw: {}, estimatedMicroUsd: 1_000_000 } }));
     const recipe = async (r: any) => { for (const step of ['page_0_0','page_1_0']) { const wire = { step, quality: r.checkpoint.authority.imageQuality };
-      await r.call({ wire, requiredMs: 1000, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: engineRecipeSteps().find(s=>s.id===step)!.maximumMicroUsd }, execute }); } };
+      await r.call({ wire, requiredMs: 1000, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: engineRecipeSteps().find(s=>s.id===step)!.maximumMicroUsd },
+        execute: async (_pending: string | undefined, _signal: AbortSignal, guard: () => Promise<void>) => { await guard(); return execute(); } }); } };
     const invoke = () => runEngineDurableInvocation(s.db, 'synthetic_order', { executor: 'chunk', storage, recipe, assertAdmission: async () => {} });
     expect((await invoke()).kind).toBe('progress'); expect((await invoke()).kind).toBe('held'); expect(execute).toHaveBeenCalledTimes(1);
     expect(await reconcileEngineBook(s.db, 'synthetic_order', { storage, origin: 'https://app.example.invalid' })).toMatchObject({ status: 'failed' });

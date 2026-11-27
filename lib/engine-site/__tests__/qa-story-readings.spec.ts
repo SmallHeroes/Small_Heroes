@@ -348,8 +348,10 @@ describe('a single protected continuation on the existing held order', () => {
             const wire = { step, source: 'synthetic' };
             const slot = runtime.checkpoint.authority.budget.steps.find(s => s.id === step)!;
             await runtime.call({ wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: slot.maximumMicroUsd },
-              requiredMs: 1000, execute: async () => ({ kind: 'completed',
-                result: { output: 'synthetic', raw: {}, estimatedMicroUsd: 10, usable: true } }) });
+              requiredMs: 1000, execute: async (_pending, _signal, guard) => {
+                await guard(); return { kind: 'completed',
+                  result: { output: 'synthetic', raw: {}, estimatedMicroUsd: 10, usable: true } };
+              } });
           }
           await runtime.save('prepared_source', originalPrepared);
           await runtime.save('page_retry_0', { decision: 'synthetic' });

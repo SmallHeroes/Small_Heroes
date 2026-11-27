@@ -70,8 +70,11 @@ describe('explicit Image2.6 full-book model policy, no live providers',()=>{
   const {plan,answer}=await synthetic({},undefined,{input_tokens:1,output_tokens:1});expect(answer.result.estimatedMicroUsd).toBe(3800);expect(()=>plan.admitSaved!(answer.result)).not.toThrow();
  });
  it('checks changed wire and the external dispatch fence before the single provider invocation',async()=>{
-  const image=vi.fn(),plan=prepareEngineImage(selected(),'page_0_0',{finalPrompt:'Synthetic'},{...noPorts,image});
-  await expect(plan.execute(undefined,new AbortController().signal,async()=>{throw Error('lease_lost');})).rejects.toThrow('lease_lost');expect(image).not.toHaveBeenCalled();
+  const submit=vi.fn();
+  const image=vi.fn(async(input:GenerateGPTImageInput)=>{await input.assertBeforeProviderDispatch!();return submit();});
+  const plan=prepareEngineImage(selected(),'page_0_0',{finalPrompt:'Synthetic'},{...noPorts,image});
+  await expect(plan.execute(undefined,new AbortController().signal,async()=>{throw Error('lease_lost');})).rejects.toThrow('lease_lost');
+  expect(submit).not.toHaveBeenCalled();image.mockClear();
   (plan.wire as any).body.complexity='low';await expect(plan.execute(undefined,new AbortController().signal,async()=>{})).rejects.toThrow('plan_changed');expect(image).not.toHaveBeenCalled();
  });
 });

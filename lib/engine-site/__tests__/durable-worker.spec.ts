@@ -4,7 +4,7 @@ import { engineTestDb } from './engine-test-db';
 import { startEnginePersonalJob, loadEngineOrderSnapshot } from '../personal-jobs';
 import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineOrderSteps, type EngineSpendPolicy } from '../platform-policy';
 import { parseEngineCheckpoint, runEngineDurableInvocation, ENGINE_CHUNK_BUDGET_MS, ENGINE_LONG_BUDGET_MS, ENGINE_QA_QUEUE_BUDGET_MS, type PreparedEngineCall } from '../durable-worker';
-import { inspectEngineOrderMeter } from '../order-meter';
+import { inspectEngineOrderMeter, recordEngineCallPending, reserveEngineCall } from '../order-meter';
 import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
 import { syntheticEngineOrderInput, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
@@ -52,7 +52,8 @@ async function setup(approvedPolicy = policy, fictional = false) {
   const execute = vi.fn<PreparedEngineCall['execute']>(async () => ({ kind: 'completed' as const, result: { output: { synthetic: true }, raw: { synthetic: true }, estimatedMicroUsd: 20 } }));
   const plan = (step = 'page_0_0', requiredMs = 60_000): PreparedEngineCall => {
     const wire = { synthetic: true, step };
-    return { wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: checkpoint.authority.budget.steps.find(s => s.id === step)!.maximumMicroUsd }, requiredMs, execute };
+    return { wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: checkpoint.authority.budget.steps.find(s => s.id === step)!.maximumMicroUsd }, requiredMs,
+      execute: async (pending, signal, guard) => { await guard(); return execute(pending, signal, guard); } };
   };
   const invoke = (recipe: Parameters<typeof runEngineDurableInvocation>[2]['recipe'], extra: Partial<Parameters<typeof runEngineDurableInvocation>[2]> = {}) =>
     runEngineDurableInvocation(s.db, 'synthetic_order', { storage, executor: 'chunk', recipe, assertAdmission: async () => {}, ...extra });
@@ -198,6 +199,31 @@ describe('saved illustration recovery in the durable worker', () => {
 });
 
 describe('hosted QA Responses wait', () => {
+  it('restores an accepted response ID after worker cancellation and polls it without a new POST', async () => {
+    const s = await setupResponseWait(), interrupted = new AbortController();
+    const start = Date.now(), plan = s.plan(), step = plan.call.step;
+    s.fetch.mockImplementationOnce(async () => { interrupted.abort(); return s.pending(); })
+      .mockResolvedValueOnce(Response.json({ id: responseId, status: 'completed', model: 'gpt-6.1-sol', service_tier: 'default',
+        usage: { input_tokens: 100, output_tokens: 100 }, output_text: '{"answer":"synthetic"}' }));
+    const invoke = (signal?: AbortSignal) => s.invoke(async r => { await r.save('checked', (await r.call(s.plan())).output); },
+      { signal, now: () => start });
+    expect(await invoke(interrupted.signal)).toMatchObject({ kind: 'held', code: 'engine_worker_cancelled', operatorParked: false });
+    const before = (await s.checkpoint()).calls[step];
+    expect(before.pendingId).toBeUndefined();
+    expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 1, knownEstimateMicroUsd: 0, accountedMicroUsd: plan.call.maximumMicroUsd });
+    const receipts = await s.db.atomicOperationReceipt.findMany({ where: { orderId: 'synthetic_order', kind: 'engine_site_call_pending_v1' } });
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0].result).toMatchObject({ value: { providerId: responseId, step, wireSha256: plan.call.wireSha256 } });
+    await expect(recordEngineCallPending(s.db, (await s.checkpoint()).authority,
+      step, plan.call.wireSha256, 'resp_different')).rejects.toThrow('payloadHash mismatch');
+    expect(await invoke()).toMatchObject({ kind: 'progress' });
+    expect(s.fetch.mock.calls.map(([url, options]) => [String(url), options?.method])).toEqual([
+      [responsesUrl, 'POST'], [responsesUrl + '/' + responseId, 'GET'],
+    ]);
+    expect((await s.checkpoint()).calls[step]).toMatchObject({ pendingId: responseId, deadlineAt: before.deadlineAt, settled: true });
+    expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 0, knownEstimateMicroUsd: 1200 });
+  });
+
   it('collects one reserved background response after the old deadline across fresh worker invocations', async () => {
     const s = await setupResponseWait(), start = Date.now();
     let time = start;
@@ -232,6 +258,19 @@ describe('hosted QA Responses wait', () => {
     expect(JSON.parse(String(s.fetch.mock.calls[0][1]?.body))).toMatchObject({ background: true, store: false });
     expect(JSON.parse(String(s.fetch.mock.calls[0][1]?.body))).not.toHaveProperty('hostedResponsesWaitPolicy');
     expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 0, knownEstimateMicroUsd: 1200 });
+  });
+
+  it('parks a changed accepted response ID without polling it or spending a second slot', async () => {
+    const s = await setupResponseWait(), plan = s.plan();
+    const run = () => s.invoke(async r => { await r.call(plan); });
+    s.fetch.mockImplementationOnce(async () => s.pending());
+    expect(await run()).toMatchObject({ kind: 'pending' });
+    const checkpoint = await s.checkpoint();
+    checkpoint.calls[plan.call.step].pendingId = 'resp_synthetic_other';
+    await s.db.generationJob.update({ where: { orderId: 'synthetic_order' }, data: { pipelineCache: { engineSite: checkpoint } } });
+    expect(await run()).toMatchObject({ kind: 'held', code: 'engine_worker_pending_id_changed', operatorParked: true });
+    expect(s.fetch.mock.calls.map(([, options]) => options?.method)).toEqual(['POST']);
+    expect(await s.meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 1, blocked: true, accountedMicroUsd: plan.call.maximumMicroUsd });
   });
 
   it('stops exactly at the original one-hour boundary and leaves the full paid reserve counted', async () => {
@@ -274,8 +313,10 @@ describe('hosted QA Responses wait', () => {
     const s = await setup(hostedPolicy), start = Date.now();
     const wire = { endpoint: 'https://api.anthropic.com/v1/messages/batches', version: 'engine-site-anthropic-batch/v1' };
     const base = s.plan('story_author');
-    const plan = { ...base, wire, call: { ...base.call, wireSha256: canonicalHash(wire) },
-      completionDeadlineMs: 600_000, execute: async () => ({ kind: 'pending' as const, id: 'msgbatch_synthetic', raw: {} }) };
+    const plan: PreparedEngineCall = { ...base, wire, call: { ...base.call, wireSha256: canonicalHash(wire) },
+      completionDeadlineMs: 600_000, async execute(_pending, _signal, guard) {
+        await guard(); return { kind: 'pending', id: 'msgbatch_synthetic', raw: { id: 'msgbatch_synthetic' } };
+      } };
     expect(await s.invoke(async r => { await r.call(plan); }, { now: () => start })).toMatchObject({ kind: 'pending' });
     const state = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
     expect(state.calls.story_author.deadlineAt).toBe(start + 645_000);
@@ -283,6 +324,92 @@ describe('hosted QA Responses wait', () => {
 });
 
 describe('same GenerationJob + actual meter/SQL fences, synthetic providers only', () => {
+  it('resumes the exact stored request after cancellation before the transport gate', async () => {
+    const s = await setup(), interrupted = new AbortController(), original = s.plan();
+    const dispatch = vi.fn<PreparedEngineCall['execute']>(async (pending, signal, gate) => {
+      await gate();
+      return s.execute(pending, signal, gate);
+    });
+    const flaky: PreparedEngineCall = { ...original, async execute(pending, signal, gate) {
+      interrupted.abort();
+      return dispatch(pending, signal, gate);
+    } };
+    const state = async () => parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
+    const meter = () => inspectEngineOrderMeter(s.db, s.checkpoint.authority);
+    expect(await s.invoke(async r => { await r.call(flaky); }, { signal: interrupted.signal }))
+      .toMatchObject({ kind: 'held', code: 'engine_worker_cancelled', operatorParked: false });
+    const prepared = (await state()).calls[original.call.step];
+    expect(prepared).toMatchObject({ preparedBeforeClaim: true, settled: false, wireSha256: original.call.wireSha256 });
+    expect(await meter()).toMatchObject({ logicalCalls: 0, pendingCalls: 0, accountedMicroUsd: 0 });
+    expect(s.execute).not.toHaveBeenCalled();
+    expect(await s.invoke(async r => { await r.call(original); })).toMatchObject({ kind: 'progress' });
+    expect(await s.invoke(async r => { await r.call(original); })).toMatchObject({ kind: 'progress' });
+    expect((await state()).calls[original.call.step]).toMatchObject({ requestAssetId: prepared.requestAssetId, settled: true });
+    expect(s.execute).toHaveBeenCalledTimes(1);
+    expect(await meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 0, knownEstimateMicroUsd: 20 });
+  });
+
+  it.each([1, 2])('uses one fenced heartbeat retry before reloading prepared work (%i pooler failures)', async failures => {
+    const s = await setup(), original = s.plan();
+    let heartbeat: (() => void) | undefined;
+    const setTimer = globalThis.setInterval;
+    vi.spyOn(globalThis, 'setInterval').mockImplementation(((callback: () => void, delay: number) => {
+      if (delay === 20_000) heartbeat = callback;
+      return setTimer(callback, delay);
+    }) as typeof setInterval);
+    const prepared: PreparedEngineCall = { ...original, async execute(pending, signal, guard) {
+      const transact = s.db.$transaction;
+      let remaining = failures;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timeout = setTimeout(() => reject(Error('heartbeat control did not complete')), 2500);
+          const done = () => { clearTimeout(timeout); resolve(); };
+          signal.addEventListener('abort', done, { once: true });
+          s.db.$transaction = ((...args: unknown[]) => {
+            if (remaining-- > 0) return Promise.reject(Object.assign(Error('synthetic pooler failure'), { code: 'P2028' }));
+            return Promise.resolve(Reflect.apply(transact, s.db, args)).then(result => { done(); return result; });
+          }) as typeof transact;
+          heartbeat!();
+        });
+      } finally { s.db.$transaction = transact; }
+      return original.execute(pending, signal, guard);
+    } };
+    const result = await s.invoke(async r => { await r.call(prepared); });
+    if (failures === 1) {
+      expect(result).toMatchObject({ kind: 'progress' });
+    } else {
+      expect(result).toMatchObject({ kind: 'held', code: 'engine_worker_cancelled', operatorParked: false,
+        diagnosis: { chain: [{ name: 'EngineSiteError', code: 'engine_worker_cancelled' }, { name: 'Error', code: 'P2028' }] } });
+      expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 0 });
+      expect(await s.invoke(async r => { await r.call(original); })).toMatchObject({ kind: 'progress' });
+    }
+    expect(s.execute).toHaveBeenCalledTimes(1);
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 1, knownEstimateMicroUsd: 20 });
+  });
+
+  it('never submits an older orphaned claim with a missing job checkpoint call', async () => {
+    const s = await setup(), plan = s.plan();
+    await reserveEngineCall(s.db, { authority: s.checkpoint.authority, call: plan.call });
+    expect(await s.invoke(async r => { await r.call(plan); }))
+      .toMatchObject({ kind: 'held', code: 'engine_worker_dispatch_outcome_unknown', operatorParked: true });
+    expect(s.execute).not.toHaveBeenCalled();
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority))
+      .toMatchObject({ logicalCalls: 1, pendingCalls: 1, accountedMicroUsd: plan.call.maximumMicroUsd, blocked: true });
+  });
+
+  it('detects a changed wire during transport preparation before charging the meter', async () => {
+    const s = await setup(), plan = s.plan();
+    const altered: PreparedEngineCall = { ...plan, async execute(pending, signal, gate) {
+      altered.wire = { ...altered.wire as object, changedAfterPreparation: true };
+      await gate();
+      return s.execute(pending, signal, gate);
+    } };
+    expect(await s.invoke(async r => { await r.call(altered); }))
+      .toMatchObject({ kind: 'held', code: 'engine_worker_wire_changed', terminalWritten: true });
+    expect(s.execute).not.toHaveBeenCalled();
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 0 });
+  });
+
   it('refuses an invalid QA database binding before reading the database', async () => {
     const qa = { ...syntheticEngineQaEnv(), DATABASE_URL: 'postgresql://synthetic@other.example.invalid/postgres' };
     for (const [key, value] of Object.entries(qa)) vi.stubEnv(key, value);
@@ -337,9 +464,10 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
   });
   it('persists a background id and polls the same claim instead of dispatching another POST', async () => {
     const s = await setup(); const calls: (string | undefined)[] = [];
-    const plan = s.plan(); plan.execute = vi.fn(async pending => { calls.push(pending); return pending
+    const plan = s.plan(); plan.execute = vi.fn<PreparedEngineCall['execute']>(async (pending, _signal, guard) => {
+      await guard(); calls.push(pending); return pending
       ? { kind: 'completed' as const, result: { raw: { id: pending }, output: 'finished', estimatedMicroUsd: 30 } }
-      : { kind: 'pending' as const, id: 'resp_synthetic', raw: { status: 'in_progress' } }; });
+      : { kind: 'pending' as const, id: 'resp_synthetic', raw: { id: 'resp_synthetic', status: 'in_progress' } }; });
     expect(await s.invoke(async r => { await r.call(plan); })).toMatchObject({ kind: 'pending' });
     expect(await s.invoke(async r => { expect((await r.call(plan)).output).toBe('finished'); })).toMatchObject({ kind: 'progress' });
     expect(calls).toEqual([undefined, 'resp_synthetic']);
@@ -515,7 +643,9 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
   });
   it('a background poll cannot reset the durable operation deadline', async () => {
     const s = await setup(); let time = Date.now(); const plan = s.plan();
-    const poll = vi.fn(async () => ({ kind: 'pending' as const, id: 'resp_synthetic', raw: { status: 'in_progress' } })); plan.execute = poll;
+    const poll = vi.fn<PreparedEngineCall['execute']>(async (_pending, _signal, guard) => {
+      await guard(); return { kind: 'pending', id: 'resp_synthetic', raw: { id: 'resp_synthetic', status: 'in_progress' } };
+    }); plan.execute = poll;
     expect(await s.invoke(async r => { await r.call(plan); }, { now: () => time })).toMatchObject({ kind: 'pending' });
     time += 106_000;
     expect(await s.invoke(async r => { await r.call(plan); }, { now: () => time })).toMatchObject({ kind: 'held', code: 'engine_worker_pending_deadline' });

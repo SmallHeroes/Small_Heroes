@@ -56,7 +56,7 @@ async function settledOrder() {
   const settle = async (r: EngineRuntime) => { for (const step of SETTLED) {
     const wire = { synthetic: true, step };
     await r.call({ wire, call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: started.authority.budget.steps.find(slot => slot.id === step)!.maximumMicroUsd },
-      requiredMs: 20_000, execute: settleExecute });
+      requiredMs: 20_000, execute: async (pending, signal, guard) => { await guard(); return settleExecute(pending, signal, guard); } });
   } };
   for (const _ of SETTLED) await runEngineDurableInvocation(s.db, 'synthetic_order', { storage, executor: 'chunk', recipe: settle, assertAdmission: async () => {} });
   const cp = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);

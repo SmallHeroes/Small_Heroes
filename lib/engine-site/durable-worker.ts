@@ -4,7 +4,11 @@ import { z } from 'zod';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
 import { authorityDigest, engineOrderAuthoritySchema, engineQualityHoldDomain, engineSiteFail, EngineSiteError, type EngineOrderAuthority } from './contract';
-import { inspectEngineOrderMeter, readEngineCallResult, reserveEngineCall, settleEngineCall, type EngineCall } from './order-meter';
+import {
+  engineCallAuthorityDigest, hasEngineCallClaim, inspectEngineOrderMeter, readEngineCallPending, readEngineCallResult,
+  recordEngineCallPending, reserveEngineCall, settleEngineCall, type EngineCall,
+} from './order-meter';
+import { isRetryablePoolerError } from '@/lib/generation-pipeline/atomic-operation';
 import { loadEnginePrivateAsset, persistEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
 import { ENGINE_INFRA_MAX_FAILURES, ENGINE_INFRA_BACKOFF_MS, engineDeterministicFailure, engineErrorCode, engineOwnershipLost,openEngineInfrastructureCase } from './failure-policy';
@@ -42,6 +46,7 @@ const checkpointSchema = z.object({
   /** The original exception behind the latest held write (stop code in lastError); progress clears it. */
   failure: engineFailureDiagnosisSchema.optional(),
   calls: z.record(z.object({ wireSha256: z.string().length(64), requestAssetId: z.string().uuid(),
+    preparedBeforeClaim: z.literal(true).optional(),
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
   outputs: z.record(z.string().uuid()), waiting: z.object({ step: z.string(), requiredMs: z.number() }).strict().nullable(),
@@ -86,6 +91,7 @@ export type PreparedEngineCall = { call: EngineCall; wire: unknown; requiredMs: 
   admitSaved?: (result: EngineProviderResult) => void | Promise<void>;
   completionDeadlineMs?: number;
   responseQueueTiming?: import('./responses-queue-policy').ResponseQueueTiming;
+  /** Call assertDispatch exactly once after local preparation and immediately before the first provider I/O. */
   execute: (pendingId: string | undefined, signal: AbortSignal, assertDispatch: () => Promise<void>) => Promise<
     { kind: 'pending'; id: string; raw: unknown } | { kind: 'completed'; result: EngineProviderResult }>;
   revalidate?: () => void };
@@ -104,7 +110,15 @@ function parseCache(cache: unknown): EngineCheckpoint {
 }
 export { parseCache as parseEngineCheckpoint };
 
-/** Order-first fence is shared with meter/refund/delivery. All writes check both nonce and unexpired lease. */
+/** The caller already holds the Order row. This lock order is shared with meter/refund/delivery. */
+async function lockJobLease(tx: Prisma.TransactionClient, orderId: string, workerId: string, now: Date) {
+  const jobs = await tx.$queryRaw<Array<{ lockedBy: string | null; leaseExpiresAt: Date | null }>>`
+    SELECT "lockedBy", "leaseExpiresAt" FROM "GenerationJob" WHERE "orderId"=${orderId} FOR UPDATE`;
+  if (jobs.length !== 1 || jobs[0].lockedBy !== workerId || !jobs[0].leaseExpiresAt ||
+      new Date(jobs[0].leaseExpiresAt).getTime() <= now.getTime()) engineSiteFail('engine_worker_lease_lost');
+}
+
+/** All worker writes check both nonce and unexpired lease. */
 export async function engineLeaseWrite(db: PrismaClient, orderId: string, workerId: string,
   work: (tx: Prisma.TransactionClient) => Promise<void>, now = new Date()) {
   return db.$transaction(async tx => {
@@ -112,10 +126,7 @@ export async function engineLeaseWrite(db: PrismaClient, orderId: string, worker
       SELECT "status"::text AS status, "deliveryHoldReason" FROM "Order" WHERE id=${orderId} FOR UPDATE`;
     if (orders.length !== 1 || !['paid', 'generating'].includes(orders[0].status) || orders[0].deliveryHoldReason !== null)
       engineSiteFail('engine_worker_order_ineligible');
-    const jobs = await tx.$queryRaw<Array<{ lockedBy: string | null; leaseExpiresAt: Date | null }>>`
-      SELECT "lockedBy", "leaseExpiresAt" FROM "GenerationJob" WHERE "orderId"=${orderId} FOR UPDATE`;
-    if (jobs.length !== 1 || jobs[0].lockedBy !== workerId || !jobs[0].leaseExpiresAt ||
-        new Date(jobs[0].leaseExpiresAt).getTime() <= now.getTime()) engineSiteFail('engine_worker_lease_lost');
+    await lockJobLease(tx, orderId, workerId, now);
     await work(tx);
   });
 }
@@ -164,11 +175,15 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
     await db.generationJob.updateMany({ where: { orderId, lockedBy: workerId }, data: { lockedBy: null, leaseExpiresAt: new Date(now()) } });
     throw error;
   }
-  let pause: 'chunk' | 'long' | 'pending' | null = null, freshCalls = 0, heartbeatFailure = false;
+  let pause: 'chunk' | 'long' | 'pending' | null = null, freshCalls = 0;
+  let heartbeatFailure: { cause: unknown } | undefined;
   const controller = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
   const yielded = Object.assign(Error('engine_worker_yield'), { code: 'audition_cancelled' });
-  const check = () => { if (pause) throw yielded; if (signal.aborted || heartbeatFailure) engineSiteFail('engine_worker_cancelled'); };
+  const check = () => {
+    if (pause) throw yielded;
+    if (signal.aborted) throw Object.assign(new EngineSiteError('engine_worker_cancelled'), heartbeatFailure);
+  };
   const fence = async () => {
     check(); await options.assertAdmission(authority);
     await engineLeaseWrite(db, orderId, workerId, async () => {}, new Date(now())); check();
@@ -190,12 +205,18 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
     return JSON.parse((await readEnginePrivateBytes(options.storage, asset)).toString('utf8'));
   };
   // Heartbeat is fenced; loss aborts the provider signal. The lease is longer than the entire invocation even if timers stall.
+  const renewLease = () => engineLeaseWrite(db, orderId, workerId, async tx => {
+    await tx.generationJob.update({ where: { orderId }, data: { leaseExpiresAt: new Date(now() + maximumMs + 120_000) } });
+  }, new Date(now()));
   let heartbeatInFlight = false;
   const heartbeat = setInterval(() => {
-    if (heartbeatInFlight) return; heartbeatInFlight = true;
-    void engineLeaseWrite(db, orderId, workerId, async tx => {
-      await tx.generationJob.update({ where: { orderId }, data: { leaseExpiresAt: new Date(now() + maximumMs + 120_000) } });
-    }, new Date(now())).catch(() => { heartbeatFailure = true; controller.abort(); }).finally(() => { heartbeatInFlight = false; });
+    if (heartbeatInFlight || signal.aborted) return;
+    heartbeatInFlight = true;
+    void renewLease().catch(error => {
+      // Renewing the same fenced lease is safe after one ambiguous pooler error.
+      if (isRetryablePoolerError(error) && !signal.aborted) return renewLease();
+      throw error;
+    }).catch(cause => { heartbeatFailure = { cause }; controller.abort(); }).finally(() => { heartbeatInFlight = false; });
   }, 20_000);
   const runtime: EngineRuntime = {
     check, signal, checkpoint,
@@ -220,9 +241,15 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
     },
     async advance(phase) { check(); if(checkpoint.phase!==phase)progress(); checkpoint.phase = phase; checkpoint.waiting = null; await persist(); },
     async call(plan) {
-      await fence(); plan.revalidate?.();
-      const { step, wireSha256 } = plan.call;
-      if (valueHash(plan.wire) !== wireSha256) engineSiteFail('engine_worker_wire_changed');
+      await fence();
+      const call = { ...plan.call };
+      const { step, wireSha256 } = call;
+      const callSha256 = valueHash(call);
+      const validatePlan = () => {
+        plan.revalidate?.();
+        if (valueHash(plan.wire) !== wireSha256 || valueHash(plan.call) !== callSha256) engineSiteFail('engine_worker_wire_changed');
+      };
+      validatePlan();
       if(plan.responseQueueTiming||authority.responsesQueuePolicy)engineSiteFail('engine_worker_queue_policy_local_only');
       const wire = plan.wire as { endpoint?: string; version?: string; hostedResponsesWaitPolicy?: string } | null;
       const hostedWait = authority.hostedResponsesWaitPolicy !== undefined && wire?.endpoint === 'https://api.openai.com/v1/responses';
@@ -243,19 +270,32 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         const saved = await readJson(prior.resultAssetId);
         if (saved.wireSha256 !== wireSha256 || typeof saved.completed !== 'boolean') engineSiteFail('engine_worker_saved_result_invalid');
         const replayed = recoverableResponseFailure(authority, step, saved.completed, saved.result, wireSha256);
-        await settleEngineCall(db, { authority, step, wireSha256, completed: saved.completed,
+        const evidence = { authoritySha256: engineCallAuthorityDigest(authority, step), step, wireSha256, completed: saved.completed,
           estimatedMicroUsd: saved.result.estimatedMicroUsd, receiptSha256: valueHash(saved), privateResultAssetId: prior.resultAssetId,
-          ...replayed });
+          ...replayed };
+        if (!settlement || valueHash(settlement) !== valueHash(evidence)) engineSiteFail('engine_worker_result_changed');
         if (!prior.settled) { prior.settled = true; progress(); await persist(); }
         if (saved.result.estimatedMicroUsd === null && !replayed.narrationTransientFailure) engineSiteFail('engine_worker_provider_cost_unknown');
         if (!saved.completed) throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result, !!replayed.narrationTransientFailure);
         await plan.admitSaved?.(saved.result);
         return saved.result as EngineProviderResult;
       }
-      if (prior && !prior.pendingId) engineSiteFail('engine_worker_dispatch_outcome_unknown');
-      if (prior && now() >= prior.deadlineAt) engineSiteFail('engine_worker_pending_deadline');
+      if (settlement) engineSiteFail(settlement.estimatedMicroUsd === null
+        ? 'engine_worker_provider_cost_unknown' : 'engine_worker_private_result_persistence_failed');
+      const claimedAlready = !prior?.pendingId && await hasEngineCallClaim(db, orderId, step);
+      const recordedPending = prior && (claimedAlready || prior.preparedBeforeClaim && prior.pendingId)
+        ? await readEngineCallPending(db, authority, step, wireSha256) : null;
+      if (prior?.preparedBeforeClaim && prior.pendingId && prior.pendingId !== recordedPending)
+        engineSiteFail('engine_worker_pending_id_changed');
+      const pendingId = prior?.pendingId ?? recordedPending ?? undefined;
+      if (!pendingId && (claimedAlready || prior && !prior.preparedBeforeClaim))
+        engineSiteFail('engine_worker_dispatch_outcome_unknown');
+      if (prior && pendingId) {
+        prior.pendingId = pendingId;
+        if (now() >= prior.deadlineAt) engineSiteFail('engine_worker_pending_deadline');
+      }
       const remaining = maximumMs - (now() - start);
-      if (!prior && (freshCalls > 0 || remaining < plan.requiredMs + MARGIN_MS)) {
+      if (!pendingId && (freshCalls > 0 || remaining < plan.requiredMs + MARGIN_MS)) {
         if (plan.requiredMs + MARGIN_MS > maximumMs && options.executor === 'long') engineSiteFail('engine_worker_step_exceeds_long_executor');
         // No provider request yet in this invocation, and the step fits an empty one: only this invocation's replay of the order's
         // settled calls used the budget. Every later invocation replays the same calls first, so deferring would repeat forever with no
@@ -264,33 +304,64 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         checkpoint.waiting = plan.requiredMs + MARGIN_MS > chunkMs ? { step, requiredMs: plan.requiredMs + MARGIN_MS } : null;
         await persist(); pause = checkpoint.waiting ? 'long' : 'chunk'; throw yielded;
       }
-      if (!prior) {
-        const requestAssetId = await privateJson({ authoritySha256: authorityDigest(authority), call: plan.call, wire: plan.wire });
-        const grant = await reserveEngineCall(db, { authority, call: plan.call });
-        if (!grant.dispatchGranted) engineSiteFail('engine_worker_dispatch_already_claimed');
+      freshCalls += 1;
+      if (prior) {
+        const request = await readJson(prior.requestAssetId);
+        if (request.authoritySha256 !== authorityDigest(authority) || valueHash(request.wire) !== wireSha256 || valueHash(request.call) !== callSha256)
+          engineSiteFail('engine_worker_pending_request_changed');
+      }
+      if (!pendingId) {
+        const material = { authoritySha256: authorityDigest(authority), call, wire: plan.wire };
+        const requestAssetId = prior?.requestAssetId ?? await privateJson(material);
         const waitMs = hostedWait ? ENGINE_HOSTED_RESPONSES_WAIT_MS : (plan.completionDeadlineMs ?? plan.requiredMs) + MARGIN_MS;
         checkpoint.calls[step] = { wireSha256, requestAssetId, settled: false, polls: 0,
-          deadlineAt: now() + waitMs }; checkpoint.waiting = null;
+          preparedBeforeClaim: true, deadlineAt: now() + waitMs };
+        checkpoint.waiting = null;
         await persist();
-      } else {
-        const request = await readJson(prior.requestAssetId);
-        if (request.authoritySha256 !== authorityDigest(authority) || valueHash(request.wire) !== wireSha256 || valueHash(request.call) !== valueHash(plan.call))
-          engineSiteFail('engine_worker_pending_request_changed');
       }
       const checkResponseDeadline = () => {
         if (hostedWait && now() >= checkpoint.calls[step].deadlineAt) engineSiteFail('engine_worker_pending_deadline');
       };
-      const dispatchFence = hostedWait ? async () => { await fence(); checkResponseDeadline(); } : fence;
-      await dispatchFence(); plan.revalidate?.(); freshCalls += 1;
       const timeoutMs = hostedWait
-        ? Math.min(remaining - MARGIN_MS, checkpoint.calls[step].deadlineAt - now())
-        : remaining - MARGIN_MS;
+        ? Math.min(maximumMs - (now() - start) - MARGIN_MS, checkpoint.calls[step].deadlineAt - now())
+        : maximumMs - (now() - start) - MARGIN_MS;
+      if (timeoutMs <= 0) engineSiteFail('engine_worker_pre_dispatch_timeout');
+      const providerSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+      const dispatch: { gate: 'waiting' | 'checking' | 'open'; claimed: boolean } = { gate: 'waiting', claimed: false };
+      const dispatchFence = async () => {
+        if (dispatch.gate !== 'waiting') engineSiteFail('engine_worker_dispatch_gate_reentered');
+        dispatch.gate = 'checking';
+        await fence(); checkResponseDeadline(); validatePlan();
+        if (!pendingId) {
+          const grant = await reserveEngineCall(db, { authority, call, assertWorker: async tx => {
+            await lockJobLease(tx, orderId, workerId, new Date(now()));
+            check(); checkResponseDeadline();
+            if (providerSignal.aborted) engineSiteFail('engine_worker_pre_dispatch_timeout');
+          } });
+          if (!grant.dispatchGranted) engineSiteFail('engine_worker_dispatch_outcome_unknown');
+          dispatch.claimed = true;
+        }
+        check();
+        if (providerSignal.aborted) engineSiteFail('engine_worker_pre_dispatch_timeout');
+        dispatch.gate = 'open';
+      };
+      check(); checkResponseDeadline(); validatePlan();
       let answer: Awaited<ReturnType<PreparedEngineCall['execute']>>;
-      try { answer = await plan.execute(prior?.pendingId, AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, timeoutMs))]), dispatchFence); }
-      catch { checkResponseDeadline(); engineSiteFail('engine_worker_provider_outcome_unknown'); }
+      try { answer = await plan.execute(pendingId, providerSignal, dispatchFence); }
+      catch (cause) {
+        if (!pendingId && !dispatch.claimed) throw cause;
+        checkResponseDeadline();
+        throw Object.assign(new EngineSiteError('engine_worker_provider_outcome_unknown'), { cause });
+      }
+      if (dispatch.gate !== 'open') engineSiteFail('engine_worker_missing_dispatch_gate');
       if (answer.kind === 'pending') {
+        if (!answer.id || pendingId && pendingId !== answer.id) engineSiteFail('engine_worker_pending_id_changed');
+        if (!pendingId) {
+          const evidence = answer.raw as { id?: unknown } | null;
+          if (evidence?.id !== answer.id) engineSiteFail('engine_worker_pending_id_invalid');
+          await recordEngineCallPending(db, authority, step, wireSha256, answer.id);
+        }
         await fence();
-        if (!answer.id || (prior?.pendingId && prior.pendingId !== answer.id)) engineSiteFail('engine_worker_pending_id_changed');
         checkpoint.calls[step].pendingId = answer.id; checkpoint.calls[step].polls += 1;
         await persist(); checkResponseDeadline(); pause = 'pending'; throw yielded;
       }
@@ -345,10 +416,16 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
     let terminalWritten = false, operatorParked = false, operatorDecided = false, failureCount = 0, holdWritten = false;
     await engineLeaseWrite(db, orderId, workerId, async tx => {
       // An ambiguous paid call cannot be retried. Retain its reserve and park for an operator.
-      const unknownCall = Object.values(checkpoint.calls).some(c => !c.settled && !c.pendingId) ||
-        code === 'engine_worker_pending_deadline' || code === 'engine_worker_provider_cost_unknown';
+      let needsCallReconciliation = ['engine_worker_pending_deadline', 'engine_worker_provider_cost_unknown',
+        'engine_worker_dispatch_outcome_unknown', 'engine_worker_private_result_persistence_failed',
+        'engine_worker_pending_id_changed', 'engine_worker_pending_id_invalid', 'engine_worker_pending_request_changed'].includes(code);
+      for (const [step, call] of Object.entries(checkpoint.calls)) {
+        if (needsCallReconciliation) break;
+        if (!call.settled && !call.pendingId && (!call.preparedBeforeClaim || await hasEngineCallClaim(tx, orderId, step)))
+          needsCallReconciliation = true;
+      }
       const failures = (checkpoint.recovery?.failures ?? 0) + 1;
-      const operator = !terminal && (qualityDomain !== undefined || unknownCall || failures >= ENGINE_INFRA_MAX_FAILURES);
+      const operator = !terminal && (qualityDomain !== undefined || needsCallReconciliation || failures >= ENGINE_INFRA_MAX_FAILURES);
       operatorDecided = operator; failureCount = failures;
       checkpoint.failure = diagnosis;
       const resumePhase=['story','native','materialize','accept'].includes(checkpoint.phase) ? checkpoint.phase as 'story'|'native'|'materialize'|'accept' : checkpoint.recovery?.resumePhase;

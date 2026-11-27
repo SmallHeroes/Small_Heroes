@@ -159,6 +159,26 @@ describe('generateGPTImage (3a) — real cancellation + no hidden SDK retries', 
     expect(generateSpy).not.toHaveBeenCalled(); expect(editSpy).not.toHaveBeenCalled();
     expect(toFile).not.toHaveBeenCalled(); expect(normalizeReferenceImageBuffer).not.toHaveBeenCalled();
   });
+  it('prepares the exact edit references before the paid fence and reads credentials only after it opens', async () => {
+    const key = vi.fn(() => 'SYNTHETIC_EXPLICIT_ONLY');
+    const gate = vi.fn<() => Promise<void>>(async () => {
+      expect(toFile).toHaveBeenCalledTimes(1);
+      expect(key).not.toHaveBeenCalled();
+      throw Error('lease_lost');
+    });
+    const input = { finalPrompt: 'Synthetic only', referenceImages: ['unused.png'],
+      exactReferenceBytes: [Buffer.from('exact-reference')], apiKey: key, assertBeforeProviderDispatch: gate };
+    await expect(generateGPTImage(input)).rejects.toThrow('lease_lost');
+    expect(editSpy).not.toHaveBeenCalled();
+    expect(key).not.toHaveBeenCalled();
+    gate.mockResolvedValueOnce(undefined);
+    editSpy.mockResolvedValueOnce(OK_RESPONSE);
+    await generateGPTImage(input);
+    expect(key).toHaveBeenCalledTimes(1);
+    expect(editSpy).toHaveBeenCalledTimes(1);
+    expect(gate.mock.invocationCallOrder[1]).toBeLessThan(key.mock.invocationCallOrder[0]);
+    expect(key.mock.invocationCallOrder[0]).toBeLessThan(editSpy.mock.invocationCallOrder[0]);
+  });
   it('uses every exact reference byte without normalization and observes raw usage before image decode', async () => {
     const raw = { data: [], usage: { input_tokens: 12, output_tokens: 8 } }, observer = vi.fn();
     editSpy.mockResolvedValue(raw);
