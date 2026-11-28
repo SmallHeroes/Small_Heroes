@@ -3,7 +3,8 @@ import { ReviewedAuditionError } from '@/lib/personal-wizard/simple-book-reviewe
 import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { EngineSiteError } from './contract';
 import type { EngineRuntime } from './durable-worker';
-import { coverPlanningAuthority } from './cover-continuation-record';
+import { nativePlanningAuthority } from './landmark-review-continuation-record';
+import { landmarkReviewSuccessorStep } from './landmark-review-continuation-policy';
 import { prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
 import { ENGINE_RESPONSES_OUTPUT_LIMIT } from './story-comparison-retry-policy';
 
@@ -13,11 +14,14 @@ export function createNativeReviewCaller(runtime: EngineRuntime, ports: EnginePr
   const { authority } = runtime.checkpoint;
   const truncatedReviews = new Map<string, string>();
   return async (step: string, body: Parameters<typeof prepareEngineResponse>[2], kind: 'page' | 'sheet') => {
+    const continuation = authority.landmarkReviewContinuation;
+    const fresh = continuation && kind === 'page' && step === `page_${continuation.pageNumber}_0_qa`;
     const originalStep = truncatedReviews.get(step);
-    const plan = prepareEngineResponse(coverPlanningAuthority(runtime.checkpoint, originalStep ?? step), originalStep ?? step, body, x => x, ports,
+    const plannedStep = originalStep ?? step;
+    const plan = prepareEngineResponse(fresh ? authority : nativePlanningAuthority(runtime.checkpoint, plannedStep), plannedStep, body, x => x, ports,
       originalStep ? { repeatPageReview: true } : undefined);
     try {
-      return (await runtime.call(plan)).output;
+      return (await runtime.call(fresh ? { ...plan, call: { ...plan.call, step: landmarkReviewSuccessorStep(continuation.pageNumber) } } : plan)).output;
     } catch (error) {
       if (kind !== 'page' || !authority.savedPageRecoveryPolicy || runtime.signal.aborted || !(error instanceof EngineSiteError)) throw error;
       // This reserve refusal precedes dispatch. Report the existing (paid) candidate and why its review was unavailable: the first

@@ -1,6 +1,6 @@
 import { companionScaleFromContext, withCompanionScaleReview, assessCompanionScale, scaleRenderAppendix, scaleCoverage, SCALE_IMAGE_RULES, COMPANION_SCALE_SAMPLE_GATE, type CompanionScaleAuthority, type ScaleEvidence } from './companion-scale';
 import type { SparseLandmarkEvidence } from './landmark-topology';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
 import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
   sceneRelationRenderInstructions, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
@@ -326,6 +326,7 @@ export const auditionReviewSchema = z.object({ candidateSha: sha, contextSha: sh
 export type LandmarkAspect = 'kind' | 'material' | 'colour' | 'shape' | 'size' | 'distinction';
 export type LandmarkFeature = { id: string; aspect: LandmarkAspect; text: string; clause: string; decisive: boolean };
 export type AuditionLandmark = { id: string; features: readonly LandmarkFeature[]; plannedVisible?: boolean };
+export type LandmarkReviewContinuation = { pageNumber: number; candidateSha: string };
 const words = (...list: string[]): ReadonlySet<string> => new Set(list);
 const LANDMARK_LEXICON: Record<Exclude<LandmarkAspect, 'kind' | 'distinction'>, ReadonlySet<string>> = {
   colour: words('red', 'orange', 'yellow', 'green', 'blue', 'purple', 'violet', 'pink', 'brown', 'black', 'white', 'gray', 'grey', 'beige',
@@ -520,6 +521,27 @@ export function auditionInstanceDistinction(context: unknown): typeof INSTANCE_D
   if (c.instanceDistinction !== INSTANCE_DISTINCTION_VERSION || c.version !== 'audition-page-context/v7' || !auditionAnatomyCast(c) ||
     auditionLandmarkTopology(c) !== LANDMARK_COVERAGE_TOPOLOGY_VERSION || instances?.version !== INSTANCE_DISTINCTION_VERSION) fail('audition_instance_contract');
   return INSTANCE_DISTINCTION_VERSION;
+}
+
+/** Keep the canonical discriminator available for judging look-alikes even if the render projects that landmark offstage. */
+export function bindLandmarkReviewCatalogue<T extends AuditionLandmark>(
+  landmarks: readonly T[], entities: readonly { id: string; kind: string; distinction: string | null }[],
+): T[] {
+  return landmarks.map(landmark => {
+    const entity = entities.find(e => e.id === landmark.id);
+    const kind = landmark.features.find(f => f.aspect === 'kind');
+    const current = landmark.features.find(f => f.aspect === 'distinction');
+    if (!entity || !kind?.decisive || kind.text !== entity.kind.trim().toLowerCase() ||
+        (current && (!current.decisive || current.clause !== entity.distinction?.trim())))
+      return fail('audition_landmark_catalogue_binding');
+    const distinction = entity.distinction?.trim();
+    if (!distinction || current) return landmark;
+    if (landmark.features.length >= LANDMARK_FEATURE_LIMIT) return fail('audition_landmark_catalogue');
+    const id = `f${landmark.features.length + 1}`;
+    if (landmark.features.some(f => f.id === id)) return fail('audition_landmark_catalogue_binding');
+    return { ...landmark, features: [...landmark.features,
+      { id, aspect: 'distinction', text: distinction.toLowerCase(), clause: distinction, decisive: true }] };
+  });
 }
 export const auditionPageReviewSchemaForContext = (context: unknown) => {
   const topology = auditionLandmarkTopology(context), anatomy = auditionAnatomyCast(context);
@@ -1034,9 +1056,13 @@ export function auditionJudgeInstruction(kind: 'sheet' | 'page', context: unknow
     const base = topology ? source.replace('each is ONE physical object,', 'each is ONE canonical landmark identity (possibly an aggregate),')
       : AUDITION_JUDGE_INSTRUCTIONS.page;
     const relations = sceneRelationsFromContext(context);
+    const catalogue = (context as { landmarkReviewCatalogue?: unknown } | null)?.landmarkReviewCatalogue;
+    if (catalogue !== undefined && (catalogue !== LANDMARK_REVIEW_CATALOGUE || !auditionInstanceDistinction(context)))
+      fail('audition_landmark_catalogue_binding');
     return base + (marker ? `\nLANDMARK DESIGN HEAD v1: decisive features are source-bound whole-object cues, not a reason to treat every shared colour as a copy. Compare each feature ONLY on its own aspect. A clearly different object must have its actually contradicted decisive feature recorded as contradicted AND association different_object. Do not write a size contradiction only in prose while marking that same size matches/not_visible. Conversely, hidden or unreadable size is not_visible and possible_copy; do not invent a contradiction to dismiss it. Perspective alone is not a size contradiction: compare geography and apparent depth. A real second full match remains a duplicate. All safety, visible identity, story and uncertainty gates are unchanged.` : '') +
       (topology ? `\n${topology === LANDMARK_COVERAGE_TOPOLOGY_VERSION ? COVERAGE_JUDGE_RULES : TOPOLOGY_JUDGE_RULES}` : '') +
       (auditionAnatomyCast(context) ? `\n${ANATOMY_JUDGE_RULES}` : '') + (auditionInstanceDistinction(context) ? `\n${INSTANCE_JUDGE_RULES}` : '') +
+      (catalogue ? '\nCATALOGUE BINDING: Only feature IDs from this landmark’s uniqueLandmarks.features are valid, exactly once per candidate. For a same-kind set_dressing candidate, record the listed distinction feature as contradicted with readable pixels, and set extent to not_instance. If that difference is unreadable, use possible_copy with uncertain extent. Offstage catalogue entries help distinguish look-alikes already visible. They do not require an offstage element in the frame.' : '') +
       readerFramingJudgeInstruction(context) + materialImageInstruction(context) + (companionScaleFromContext(context) ? '\n'+SCALE_IMAGE_RULES : '')
       + (sourceConcurrencyFromContext(context)?'\n'+SOURCE_CONCURRENCY_IMAGE_RULES:'')
       + (relations ? '\n' + sceneRelationPixelInstructions(relations) : '');
@@ -1432,7 +1458,8 @@ export function referenceStatus(sheets: Record<'entities' | 'locations', Pick<Sa
 export function auditionPageContext(book: PersonalStoryboard, packetContext: unknown, pageNumber: number, companionDescription: string,
   references: AuditionImage[], refs: ReferenceStatus, predecessor: AuditionImage | null, designHead?: typeof LANDMARK_DESIGN_HEAD_VERSION,
   topology?: LandmarkTopologyVersion, structuralAnatomy?: true,
-  scene?: { record: ScenePreservationRecord; referenceRoles: { role: string; imageSha: string }[] }, opening?: LocationsOpeningState) {
+  scene?: { record: ScenePreservationRecord; referenceRoles: { role: string; imageSha: string }[] }, opening?: LocationsOpeningState,
+  reviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE) {
   if ((packetContext as { locationsOpeningState?: unknown } | null)?.locationsOpeningState !== opening?.sha256)
     fail('locations_opening_state_binding');
   const concurrency=sourceConcurrencyFromContext({packet:packetContext});
@@ -1444,6 +1471,8 @@ export function auditionPageContext(book: PersonalStoryboard, packetContext: unk
   if (topology !== undefined && (![LANDMARK_TOPOLOGY_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION].includes(topology) || designHead !== LANDMARK_DESIGN_HEAD_VERSION)) fail('audition_landmark_contract');
   if (scene && (!structuralAnatomy || topology !== LANDMARK_COVERAGE_TOPOLOGY_VERSION)) fail('scene_preservation_scope');
   const checks = auditionPageChecks(book, pageNumber, companionDescription, designHead, opening);
+  if (reviewCatalogue && (!checks.instances || reviewCatalogue !== LANDMARK_REVIEW_CATALOGUE)) fail('audition_landmark_catalogue_binding');
+  const uniqueLandmarks = reviewCatalogue ? bindLandmarkReviewCatalogue(checks.uniqueLandmarks, checks.instances!.entities) : checks.uniqueLandmarks;
   if (structuralAnatomy && topology !== LANDMARK_COVERAGE_TOPOLOGY_VERSION) fail('audition_anatomy_contract');
   if (structuralAnatomy) checks.requirementIds.push(...checks.castIdentity.map(a => `anatomy:${a.id}`));
   if (topology && checks.uniqueLandmarks.some(l => l.features.filter(f => f.decisive && f.aspect === 'kind').length !== 1)) fail('audition_landmark_contract');
@@ -1460,13 +1489,15 @@ export function auditionPageContext(book: PersonalStoryboard, packetContext: unk
     referenceStatus: { entities: { status: refs.entities.status, knownFlaws: refs.entities.knownFlaws },
       locations: { status: refs.locations.status, knownFlaws: refs.locations.knownFlaws } },
     predecessor: predecessor ? { pageNumber: pageNumber - 1, ...predecessor, authority: 'comparison_only_not_canonical' } : null,
-    checks: { notYetRevealed: checks.notYetRevealed, uniqueLandmarks: checks.uniqueLandmarks, castIdentity: checks.castIdentity,
+    ...(reviewCatalogue ? { landmarkReviewCatalogue: reviewCatalogue } : {}),
+    checks: { notYetRevealed: checks.notYetRevealed, uniqueLandmarks, castIdentity: checks.castIdentity,
       ...(checks.instances ? { instances: checks.instances } : {}) },
     requirementIds: checks.requirementIds,
     // v2 only: the SAME record the renderer receives, its digest, and each judge reference bound to its exact image hash.
     ...(scene ? { scenePreservation: { version: SCENE_PRESERVATION_VERSION, record: scene.record, recordDigest: recordDigest(scene.record),
       referenceRoles: scene.referenceRoles } } : {}) };
-  return { context, contextSha: previewQualityContextSha(context), checks };
+  return { context, contextSha: previewQualityContextSha(context), checks: { ...checks, uniqueLandmarks },
+    ...(reviewCatalogue ? { renderChecks: checks } : {}) };
 }
 
 /** v2's role-named replacement of the v1 page prompt's positional reference line. */
@@ -1630,6 +1661,8 @@ export async function illustrateReviewedAudition(args: {
   typedCorrections?: typeof TYPED_PAGE_CORRECTION_VERSION;
   pageRetryPolicy?: typeof BOUND_PAGE_RETRY_POLICY;
   savedPageRecovery?: SavedPageRecovery;
+  landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE;
+  landmarkReviewContinuation?: LandmarkReviewContinuation;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY;
   coverContinuation?: SavedPageHold;
 }) {
@@ -1799,11 +1832,15 @@ export async function illustrateReviewedAudition(args: {
   /** The judged half of an attempt (its review, then the identity measurement a page's gate needs), on a drawn candidate. */
   const judgeCandidate = async (phase: 'sheet' | 'page', name: string, attempt: number, candidate: AuditionImage, context: unknown, contextSha: string,
     requirementIds: string[], judgeRefs: AuditionImage[], predecessor: AuditionImage | null, landmarks?: readonly AuditionLandmark[]): Promise<AuditionAttempt> => {
+    const saved = args.landmarkReviewContinuation;
+    const recovering = !!saved && phase === 'page' && Number(name) === saved.pageNumber && attempt === 0;
+    if (recovering && candidate.imageSha !== saved.candidateSha) fail('audition_landmark_review_candidate_changed');
     return judgeReviewedAuditionCandidate({ phase, step: `${prefix}${phase}_${name}_${attempt}`, attempt, candidate, context, contextSha,
       requirementIds, judgeRefs, predecessor, landmarks, child: args.child, judge: args.judge, identity: args.identity, check: args.check,
-      pictureBookReview: args.pictureBookReview, ...(phase === 'page' && args.savedPageRecovery ? { savedPageRecovery: args.savedPageRecovery } : {}),
+      pictureBookReview: args.pictureBookReview, ...(phase === 'page' && args.savedPageRecovery ? {
+        savedPageRecovery: recovering ? { ...args.savedPageRecovery, canReask: () => false } : args.savedPageRecovery } : {}),
       ...(args.reviewReask === true && !(args.coverContinuation && name === '0' && attempt === 2) &&
-        !(args.exhaustedFrameEdit?.page === Number(name) && attempt >= pageAttempts) ? { reaskUnusable: true as const } : {}) });
+        !recovering && !(args.exhaustedFrameEdit?.page === Number(name) && attempt >= pageAttempts) ? { reaskUnusable: true as const } : {}) });
   };
   const pageAttempt = async (page: number, attempt: number, prior: AuditionAttempt | undefined, prompt: string, strategy: string,
     context: unknown, contextSha: string, checks: ReturnType<typeof auditionPageChecks>, canonical: AuditionImage[], predecessor: AuditionImage | null) => {
@@ -2061,9 +2098,10 @@ export async function illustrateReviewedAudition(args: {
       checks: auditionPageChecks(args.book, pageNumber, args.companionDescription, LANDMARK_DESIGN_HEAD_VERSION, args.current.locationsOpeningState), child: args.child, companion: args.companion,
       predecessor, previous: predecessor && previous && sceneFrames.has(pageNumber - 1) ? { ...sceneFrames.get(pageNumber - 1)!, page: previous } : null,
       topology: topology! }) : null;
-    const { context, contextSha, checks } = auditionPageContext(args.book, packet.context, pageNumber, args.companionDescription,
+    const { context, contextSha, checks, renderChecks = checks } = auditionPageContext(args.book, packet.context, pageNumber, args.companionDescription,
       scene ? scene.judgeRefs : canonical, refs, predecessor, calibration || topology ? LANDMARK_DESIGN_HEAD_VERSION : undefined, topology, args.structuralAnatomy,
-      scene ? { record: scene.record, referenceRoles: scene.judgeRoles } : undefined, args.current.locationsOpeningState);
+      scene ? { record: scene.record, referenceRoles: scene.judgeRoles } : undefined, args.current.locationsOpeningState,
+      pageNumber >= (args.landmarkReviewContinuation?.pageNumber ?? 0) ? args.landmarkReviewCatalogue : undefined);
     if (scene) {
       sceneFrames.set(pageNumber, { projection: scene.projection, context, contextSha, checks });
       args.save(`scene_frame_${pageNumber}`, { version: SCENE_PRESERVATION_VERSION, record: scene.record, recordDigest: recordDigest(scene.record),
@@ -2086,7 +2124,7 @@ export async function illustrateReviewedAudition(args: {
     }
     const spec = calibration?.pages.find(s => s.page === pageNumber);
     if (spec) {
-      pages.push(await calibrated(legacySamples.get(pageNumber)!, spec, `${packet.render.prompt}${suffix}\n${pageChecksPrompt(checks, refs)}`,
+      pages.push(await calibrated(legacySamples.get(pageNumber)!, spec, `${packet.render.prompt}${suffix}\n${pageChecksPrompt(renderChecks, refs)}`,
         context, contextSha, checks, predecessor));
       // A held requalification must stop before correcting or drawing anything else.
       if (pages[pages.length - 1].status !== 'qa_supported') { heldSample = true; break; }
@@ -2095,7 +2133,7 @@ export async function illustrateReviewedAudition(args: {
     const anatomyParent = args.anatomyRecovery?.pages.find(p => p.page === pageNumber);
     if (anatomyParent) {
       const prior = anatomyParent.prior, attempts: AuditionAttempt[] = [];
-      const base = `${packet.render.prompt}${suffix}\n${pageChecksPrompt(checks, refs)}${ANATOMY_RENDER_RULES}`;
+      const base = `${packet.render.prompt}${suffix}\n${pageChecksPrompt(renderChecks, refs)}${ANATOMY_RENDER_RULES}`;
       const diagnoses: NonNullable<SavedPage['recovery']>['diagnoses'] = [];
       for (let offset = 0; offset < Math.max(1, anatomyParent.maxNewAttempts); offset++) {
         const attempt = anatomyParent.maxNewAttempts ? anatomyParent.consumedAttemptsBefore + offset : prior.chosen.attempt;
@@ -2134,7 +2172,7 @@ export async function illustrateReviewedAudition(args: {
     }
     // RSM-1: the page's closed paid attempts first; its next attempt continues after them, inside the same ceiling.
     const attempts = closedAttempts(closed, pageAttempts);
-    const base = `${packet.render.prompt}${suffix}\n${pageChecksPrompt(checks, refs)}${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}`;
+    const base = `${packet.render.prompt}${suffix}\n${pageChecksPrompt(renderChecks, refs)}${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}`;
     const diagnoses: NonNullable<SavedPage['recovery']>['diagnoses'] = [];
     if (args.pageRetryPolicy) {
       const holdEvidence = (outcome: AuditionAttempt, reason: SavedPageHold['reason'], correctionBudgetExhausted = false) => {
@@ -2229,7 +2267,7 @@ export async function illustrateReviewedAudition(args: {
       const at = packet.render.prompt.indexOf(PREVIEW_REFERENCE_ROLES_LINE);
       if (at < 0 || packet.render.prompt.indexOf(PREVIEW_REFERENCE_ROLES_LINE, at + 1) >= 0) fail('scene_prompt_positional');
       const sceneBase = `${packet.render.prompt.replace(PREVIEW_REFERENCE_ROLES_LINE, SCENE_V2_REFERENCE_ROLES_LINE)}${SCENE_V2_PAGE_SUFFIX}\n` +
-        `${pageChecksPrompt(checks, refs)}${ANATOMY_RENDER_RULES}${scenePreservationPromptSection(scene.record)}`;
+        `${pageChecksPrompt(renderChecks, refs)}${ANATOMY_RENDER_RULES}${scenePreservationPromptSection(scene.record)}`;
       assertNoPositionalReferences(sceneBase);
       for (let attempt = attempts.length; attempt < pageAttempts; attempt++) {
         // Each correction is bound to ONE verified parent; its operation is decided by the total classifier, then recorded with that parent.

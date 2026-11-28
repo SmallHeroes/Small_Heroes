@@ -1,6 +1,6 @@
 import 'server-only';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, COVER_CAMERA_RECOVERY, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY, type SavedPageHold } from './saved-page-recovery-policy';
-import { illustrateReviewedAudition, auditionSheetDesigns, reviewedAuditionPolicy, LANDMARK_COVERAGE_TOPOLOGY_VERSION, REFERENCE_QUALIFICATION_VERSION, BOUND_PAGE_RETRY_POLICY, UNUSABLE_REVIEW_CODES, type ScenePreservationRun, type SavedPage, type ExhaustedFrameEdit } from './simple-book-reviewed-audition';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, COVER_CAMERA_RECOVERY, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY, type SavedPageHold } from './saved-page-recovery-policy';
+import { illustrateReviewedAudition, auditionSheetDesigns, reviewedAuditionPolicy, LANDMARK_COVERAGE_TOPOLOGY_VERSION, REFERENCE_QUALIFICATION_VERSION, BOUND_PAGE_RETRY_POLICY, UNUSABLE_REVIEW_CODES, type ScenePreservationRun, type SavedPage, type ExhaustedFrameEdit, type LandmarkReviewContinuation } from './simple-book-reviewed-audition';
 import { SCENE_PRESERVATION_VERSION, SCENE_PRESERVATION_MODE } from './scene-preservation';
 import { COMPANION_SCALE_SAMPLE_GATE, COMPANION_SCALE_VERSION } from './companion-scale';
 import { INSTANCE_DISTINCTION_VERSION } from './storyboard-instance-distinction';
@@ -23,13 +23,14 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
   pictureBookReview?:PictureBookReview;replayAttempts?:Readonly<Partial<Record<number,number>>>;
   exhaustedFrameEdit?:ExhaustedFrameEdit;usedCurrentCorrection?:(page:number,attempt:number)=>boolean;pageRetryPolicy?:typeof BOUND_PAGE_RETRY_POLICY;
   savedPageRecovery?: typeof SAVED_PAGE_RECOVERY; pageRedraw?: typeof PAGE_REDRAW_RECOVERY;
+  landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE; landmarkReviewContinuation?: LandmarkReviewContinuation;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold},
   terminalRender=false,resumePages?:Partial<Record<number,SavedPage>>,spentReviewReasks=0){
   const pages=[...args.pages],allowed=new Set(nativePageProofSteps(pages,attempts,options.reviewReask===true)),used=new Set<string>();
   if(options.exhaustedFrameEdit)for(const suffix of ['','_qa','_identity'])allowed.add('page_'+options.exhaustedFrameEdit.page+'_'+(attempts+(options.exhaustedFrameEdit.redraw?1:0))+suffix);
   if (options.coverContinuation) for (const suffix of ['', '_qa', '_identity']) allowed.add('page_0_2' + suffix);
   let failed=false,failure:unknown,reasks=Object.values(resumePages??{}).reduce(
-    (n,p)=>n+(p?.attempts.filter(a=>a.reviewReask!==undefined).length??0),spentReviewReasks);
+    (n,p)=>n+(p?.attempts.filter(a=>a.reviewReask!==undefined).length??0),spentReviewReasks + (options.landmarkReviewContinuation ? 1 : 0));
   if(reasks>NATIVE_BOOK_REVIEW_REASKS)fail('audition_call_limit');
   const check=()=>{if(failed)throw failure;args.check();};
   const stop=(error:unknown)=>{if(!failed){failed=true;failure=error;}};
@@ -79,12 +80,18 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   pictureBookReview?:PictureBookReview;spentReviewReasks?:number;replayAttempts?:Readonly<Partial<Record<number,number>>>;
   exhaustedFrameEdit?:ExhaustedFrameEdit;usedCurrentCorrection?:(page:number,attempt:number)=>boolean;
   pageRetryPolicy?: typeof BOUND_PAGE_RETRY_POLICY; savedPageRecovery?: typeof SAVED_PAGE_RECOVERY; pageRedraw?: typeof PAGE_REDRAW_RECOVERY;
+  landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE; landmarkReviewContinuation?: LandmarkReviewContinuation;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold }){
   if(!args)fail('page_proof_scope');
-  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,...base}=args;
+  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,...base}=args;
   if (savedPageRecovery !== undefined && (savedPageRecovery !== SAVED_PAGE_RECOVERY || pageRetryPolicy !== BOUND_PAGE_RETRY_POLICY))
     fail('page_proof_scope');
   if (pageRedraw !== undefined && (pageRedraw !== PAGE_REDRAW_RECOVERY || savedPageRecovery !== SAVED_PAGE_RECOVERY)) fail('page_proof_scope');
+  if (landmarkReviewCatalogue !== undefined && (landmarkReviewCatalogue !== LANDMARK_REVIEW_CATALOGUE || !savedPageRecovery)) fail('page_proof_scope');
+  if (landmarkReviewContinuation && (!landmarkReviewCatalogue || coverContinuation || !resumePages ||
+      !Number.isInteger(landmarkReviewContinuation.pageNumber) || landmarkReviewContinuation.pageNumber < 1 || landmarkReviewContinuation.pageNumber > 8 ||
+      !/^[a-f0-9]{64}$/.test(landmarkReviewContinuation.candidateSha) ||
+      Object.keys(resumePages).length < landmarkReviewContinuation.pageNumber)) fail('page_proof_scope');
   if ((coverCameraRecovery !== undefined || coverContinuation) &&
       (coverCameraRecovery !== COVER_CAMERA_RECOVERY || savedPageRecovery !== SAVED_PAGE_RECOVERY))
     fail('page_proof_scope');
@@ -107,7 +114,7 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   if(!args||Object.keys(base).some(k=>!keys.has(k))||!Array.isArray(args.pages)||JSON.stringify(args.pages)!==JSON.stringify(NATIVE_BOOK_FRAMES)||!nativeSource(args,materialFunctionPolicy))fail('page_proof_scope');
   if(resumePages&&(Object.keys(resumePages).map(Number).sort((a,b)=>a-b).some((n,i)=>n!==i)||Object.values(resumePages).some(p=>!p||p.status!=='qa_supported')))fail('page_proof_scope');
   return fencedFrames(base,pageRetryPolicy ? 2 : NATIVE_BOOK_PAGE_ATTEMPTS,{reviewReask:true,pictureBookReview,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,
-    ...(pageRedraw?{pageRedraw}:{}), coverCameraRecovery, coverContinuation},true,
+    ...(pageRedraw?{pageRedraw}:{}), coverCameraRecovery, coverContinuation, landmarkReviewCatalogue, landmarkReviewContinuation},true,
     resumePages,spentReviewReasks);
 }
 /**

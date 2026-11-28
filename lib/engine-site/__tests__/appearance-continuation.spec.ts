@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { canonicalHash } from '@/lib/canonical-json';
+import { QUALITY_CATEGORIES, previewQualityContextSha } from '@/lib/local-preview-quality';
+import { LANDMARK_DESIGN_HEAD_VERSION, assessAuditionReview, bindLandmarkReviewCatalogue } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import { LANDMARK_REVIEW_CATALOGUE, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { STORYBOARD_BOOK_CHECKS, STORYBOARD_FRAME_CHECKS } from '@/lib/personal-wizard/storyboard';
 import type { SimpleStoryboardDiagnosticCall } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { engineTestDb } from './engine-test-db';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
 import { startEnginePersonalJob } from '../personal-jobs';
-import { authorityDigest, ENGINE_STORYBOARD_PREPARATION_REFUSED, STORYBOARD_APPEARANCE_SOURCE } from '../contract';
+import { authorityDigest, ENGINE_SAVED_PAGE_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED, STORYBOARD_APPEARANCE_SOURCE } from '../contract';
 import { activateEngineAppearanceContinuation } from '../appearance-continuation';
 import { APPEARANCE_CONTINUATION, APPEARANCE_CONTINUATION_SLOTS, APPEARANCE_PARENT_DIAGNOSIS, APPEARANCE_PARENT_STEPS } from '../appearance-continuation-policy';
 import { readAppearanceContinuationRecord } from '../appearance-continuation-record';
@@ -20,6 +23,11 @@ import { storyContinuationLedgerPin } from '../story-continuation-record';
 import { withStoryboardAppearanceSource } from '../storyboard-appearance-source';
 import { ENGINE_HOSTED_SHEET_REPAIR } from '../hosted-entities-policy';
 import { ENGINE_HOSTED_LOCATIONS_REPAIR, LOCATIONS_SHEET_DIRECTION_V3 } from '../hosted-locations-policy';
+import { activateEngineLandmarkReviewContinuation } from '../landmark-review-continuation';
+import { LANDMARK_REVIEW_CONTINUATION, LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewSuccessorStep } from '../landmark-review-continuation-policy';
+import { nativePlanningAuthority, readLandmarkReviewContinuationRecord } from '../landmark-review-continuation-record';
+import { createNativeReviewCaller } from '../native-page-review';
+import type { EngineRuntime, PreparedEngineCall } from '../durable-worker';
 
 const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
 afterEach(async () => { for (const s of stores.splice(0)) await s.pg.close(); vi.unstubAllEnvs(); });
@@ -42,7 +50,7 @@ const policy: EngineSpendPolicy = {
     hostedLocationsRepairPolicy: ENGINE_HOSTED_LOCATIONS_REPAIR, locationsSheetDirectionPolicy: LOCATIONS_SHEET_DIRECTION_V3,
     hostedSheetRepairPolicy: ENGINE_HOSTED_SHEET_REPAIR, storyComparisonPolicy: 'story-comparison-impact/v1',
     storyContentRepairPolicy: 'story-content-repair/v2', storyComparisonOutputRetryPolicy: 'story-comparison-output-retry/v1',
-    narrationRetryPolicy: 'narration-retry/v2' },
+    narrationRetryPolicy: 'narration-retry/v2', savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY },
 };
 async function setup() {
   const s = await engineTestDb(); stores.push(s);
@@ -99,7 +107,7 @@ async function setup() {
   const configure = (value = grant) => vi.stubEnv('ENGINE_SITE_QA_APPEARANCE_CONTINUATION', JSON.stringify(value));
   configure();
   const activate = (actor = s.parent.id) => activateEngineAppearanceContinuation(s.db, () => storage, orderId, actor, syntheticQaOrigin);
-  return { ...s, parentCheckpoint: parent, checkpoint, payment, oldLedger, ledger, grant, configure, activate };
+  return { ...s, storage, parentCheckpoint: parent, checkpoint, payment, oldLedger, ledger, grant, configure, activate };
 }
 
 describe('description-bound storyboard planning and continuation', () => {
@@ -147,5 +155,161 @@ describe('description-bound storyboard planning and continuation', () => {
     expect(await readAppearanceContinuationRecord(s.db, orderId)).toBeNull();
     expect(await s.checkpoint()).toEqual(s.parentCheckpoint);
     expect(storyContinuationLedgerPin(await s.ledger())).toBe(s.oldLedger);
+  });
+});
+
+async function heldLandmarkPage() {
+  const s = await setup();
+  const previous = await s.activate(), cp = await s.checkpoint();
+  const admitted = (await s.db.order.findUniqueOrThrow({ where: { id: orderId } })).deliveryFenceVersion;
+  const write = async (value: unknown) => (await persistEnginePrivateAsset(s.db, s.storage, {
+    orderId, ownerId: cp.ownerId, draftId: cp.draftId, kind: 'receipt', contentType: 'application/json',
+  }, Buffer.from(JSON.stringify(value)))).assetId;
+  const kind = { id: 'f1', aspect: 'kind', text: 'channel', clause: 'channel', decisive: true } as const;
+  const landmarks = [{ id: 'stream', plannedVisible: true, features: [kind,
+    { id: 'f2', aspect: 'distinction', text: 'short crescent', clause: 'short crescent', decisive: true } as const] },
+  { id: 'ditch', plannedVisible: false, features: [kind] }];
+  const instances = { version: 'instance-distinction/v1', entities: [
+    { id: 'stream', kind: 'channel', distinction: 'short crescent', state: 'visible' },
+    { id: 'ditch', kind: 'channel', distinction: 'square outline', state: 'offstage' },
+  ], populations: [] };
+  const context = { version: 'audition-page-context/v7', packet: { pageNumber: 1 },
+    landmarkTopology: 'landmark-topology/v2', landmarkCoverage: 'landmark-candidate-coverage/v1',
+    landmarkDesignHead: LANDMARK_DESIGN_HEAD_VERSION, instanceDistinction: 'instance-distinction/v1',
+    anatomy: { version: 'audition-structural-anatomy/v2', castIds: [] },
+    requirementIds: ['landmark_unique:stream', 'landmark_unique:ditch', 'safety'],
+    checks: { uniqueLandmarks: landmarks, castIdentity: [], instances } };
+  const contextSha = previewQualityContextSha(context), candidateSha = '1'.repeat(64);
+  const review = {
+    candidateSha, contextSha, checks: QUALITY_CATEGORIES.map(category => ({ category, verdict: 'pass',
+      observation: 'Synthetic already-bound test observation.', correction: '', issues: [] })),
+    anatomy: { version: 'audition-structural-anatomy/v2', actors: [] },
+    landmarkInventory: {
+      objects: [{ objectId: 'o1', region: 'upper left', description: 'A short crescent channel.', quadrants: ['top_left'] }],
+      landmarks: [
+        { landmarkId: 'stream', candidates: [{ objectId: 'o1', association: 'this_landmark', evidence: 'Its channel has a crescent.',
+          featureChecks: [{ featureId: 'f1', observed: 'matches' }, { featureId: 'f2', observed: 'matches' }] }] },
+        { landmarkId: 'ditch', candidates: [{ objectId: 'o1', association: 'set_dressing', evidence: 'There is no square outline.',
+          featureChecks: [{ featureId: 'f1', observed: 'matches' }] }] },
+      ],
+      topology: {
+        version: 'landmark-topology/v2', relations: [], bindings: [
+          { landmarkId: 'stream', objectId: 'o1', sourceKind: 'channel', extent: 'whole_instance', evidence: 'One visible crescent channel.' },
+          { landmarkId: 'ditch', objectId: 'o1', sourceKind: 'channel', extent: 'not_instance', evidence: 'Visible outline is not square.' },
+        ],
+        coverage: { version: 'landmark-candidate-coverage/v1', populations: [], scans: ['top_left','top_right','bottom_left','bottom_right'].map(quadrant => ({
+          quadrant, status: 'complete', unresolvedReason: 'none', objectIds: quadrant === 'top_left' ? ['o1'] : [],
+          populationIds: [], uncertainLandmarkIds: [], evidence: 'Synthetic complete visual region.',
+        })) },
+      },
+    },
+  };
+  const malformedId = structuredClone(review);
+  malformedId.landmarkInventory.landmarks[1].candidates[0].featureChecks.push({ featureId: 'bad_id', observed: 'contradicted' });
+  const reviewInput = { candidateSha, contextSha, context };
+  for (const [step, output] of [
+    ['page_0_0', { imageSha: sha }], ['page_1_0', { imageSha: candidateSha }],
+    ['page_1_0_qa', malformedId], ['page_1_0_qa2', review],
+  ] as const) {
+    const wire = { step, body: { input: [{ content: [{ text: JSON.stringify(reviewInput) }] }] } };
+    const wireSha256 = canonicalHash(wire), maximumMicroUsd = cp.authority.budget.steps.find(slot => slot.id === step)!.maximumMicroUsd;
+    const call = { step, wireSha256, maximumMicroUsd };
+    const requestAssetId = await write({ authoritySha256: authorityDigest(cp.authority), wire, call });
+    await reserveEngineCall(s.db, { authority: cp.authority, call });
+    const result = { wireSha256, completed: true, result: { output, raw: {}, estimatedMicroUsd: 13, usable: true } };
+    const resultAssetId = await write(result);
+    await settleEngineCall(s.db, { authority: cp.authority, step, wireSha256, completed: true,
+      estimatedMicroUsd: 13, receiptSha256: canonicalHash(result), privateResultAssetId: resultAssetId });
+    cp.calls[step] = { requestAssetId, wireSha256, resultAssetId, settled: true, deadlineAt: Date.now() + 1000, polls: 0 };
+  }
+  const hold = { version: SAVED_PAGE_RECOVERY, pageNumber: 1, attempts: 1, reason: 'unusable_evidence',
+    candidateSha, rechecked: true, reviewEndedAtOutputLimit: false, requirements: [] };
+  const source = { synthetic: 'accepted manuscript and board' };
+  cp.outputs = { prepared_source: await write(source), [SAVED_PAGE_HOLD_OUTPUT]: await write(hold),
+    native_page_0: await write({ pageNumber: 0, status: 'qa_supported', chosen: { candidate: { imageName: 'page_0_0.png', imageSha: sha } } }) };
+  cp.phase = 'operator';
+  cp.failure = { version: 'engine-failure-diagnosis/v1', chain: [{ name: 'EngineSiteError', code: ENGINE_SAVED_PAGE_HELD }] };
+  await s.db.order.update({ where: { id: orderId }, data: { status: 'needs_human_qa', manualReviewRequired: true,
+    deliveryHoldReason: 'engine_site_hold:infrastructure', lastError: ENGINE_SAVED_PAGE_HELD } });
+  await s.db.generationJob.update({ where: { orderId }, data: { currentStage: 'engine_site_operator', pipelineCache: { engineSite: cp } } });
+  const ledgerPin = storyContinuationLedgerPin(await s.ledger());
+  const next: EngineSpendPolicy = { ...policy, sourceRevision: 'c'.repeat(40),
+    engineProfile: { ...policy.engineProfile!, storyboardAppearanceSource: STORYBOARD_APPEARANCE_SOURCE, landmarkReviewCatalogue: LANDMARK_REVIEW_CATALOGUE } };
+  vi.stubEnv('ENGINE_SITE_SOURCE_REVISION', next.sourceRevision);
+  vi.stubEnv('VERCEL_GIT_COMMIT_SHA', next.sourceRevision);
+  vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticCatalogue');
+  vi.stubEnv('ENGINE_SITE_SPEND_POLICY', JSON.stringify(next));
+  const grant = { version: LANDMARK_REVIEW_CONTINUATION, orderId, sourceRevision: next.sourceRevision, pageNumber: 1,
+    expectedDeliveryFence: admitted, candidateSha, parentContextSha: contextSha,
+    parentAuthoritySha256: authorityDigest(cp.authority), parentCheckpointSha256: canonicalHash(cp), parentLedgerSha256: ledgerPin,
+    originalPaymentSha256: canonicalHash(s.payment), preparedSourceSha256: canonicalHash(source), savedPageHoldSha256: canonicalHash(hold),
+    approvedReviewSha256: sha, expiresAt: Date.now() + 120_000, historicalSteps: Object.keys(cp.calls).sort() };
+  const configure = (value = grant) => vi.stubEnv('ENGINE_SITE_QA_LANDMARK_REVIEW_CONTINUATION', JSON.stringify(value));
+  configure();
+  const activate = () => activateEngineLandmarkReviewContinuation(s.db, () => s.storage, orderId, s.parent.id, syntheticQaOrigin);
+  return { ...s, context, contextSha, landmarks, instances, review, cp, grant, activate, configure, previous, ledgerPin };
+}
+
+describe('a diagnosed landmark catalogue mismatch on a saved image', () => {
+  it('preserves both old authorities and allows one freshly bound review under the same meter', async () => {
+    const s = await heldLandmarkPage();
+    s.configure({ ...s.grant, parentContextSha: '0'.repeat(64) });
+    await expect(s.activate()).rejects.toThrow('engine_landmark_review_continuation_evidence_changed');
+    expect(await readLandmarkReviewContinuationRecord(s.db, orderId)).toBeNull();
+    s.configure();
+    const activated = await s.activate();
+    expect(await s.activate()).toEqual(activated);
+    expect(await matchesEngineQaQueuePayment(s.db, orderId, s.previous.dispatch)).toBe(false);
+    expect(await matchesEngineQaQueuePayment(s.db, orderId, activated.dispatch)).toBe(true);
+    expect(storyContinuationLedgerPin(await s.ledger())).toBe(s.ledgerPin);
+    const successor = await s.checkpoint();
+    expect(successor.calls).toEqual(s.cp.calls);
+    expect(successor.outputs).toEqual(s.cp.outputs);
+    expect(successor.authority.budget.steps).toHaveLength(121);
+    expect(successor.authority.budget.steps.some(slot => slot.id === LANDMARK_REVIEW_RETIRED_STEP)).toBe(false);
+    expect(nativePlanningAuthority(successor, 'page_1_0')).toEqual(s.cp.authority);
+    expect(await readEngineCallResult(s.db, successor.authority, 'story_author')).toMatchObject({
+      estimatedMicroUsd: 12, authoritySha256: authorityDigest(s.parentCheckpoint.authority) });
+    expect(await readEngineCallResult(s.db, successor.authority, 'page_1_0_qa')).toMatchObject({
+      estimatedMicroUsd: 13, authoritySha256: authorityDigest(s.cp.authority) });
+    await expect(reserveEngineCall(s.db, { authority: s.cp.authority, call: { step: 'page_1_1', wireSha256: sha,
+      maximumMicroUsd: s.cp.authority.budget.steps.find(slot => slot.id === 'page_1_1')!.maximumMicroUsd } }))
+      .rejects.toThrow('engine_landmark_review_continuation_parent_closed');
+    const fresh: PreparedEngineCall[] = [];
+    const deny = (): never => { throw Error('test_provider_forbidden'); };
+    const caller = createNativeReviewCaller({ checkpoint: successor, signal: new AbortController().signal,
+      async call(plan: PreparedEngineCall) { fresh.push(plan); return { output: 'synthetic admission only' }; } } as unknown as EngineRuntime,
+    { fetch: deny, openAIKey: deny, anthropicKey: deny });
+    await expect(caller('page_1_0_qa', { model: 'gpt-6.1-sol', store: false, service_tier: 'default',
+      reasoning: { effort: 'medium' }, instructions: 'Synthetic', input: '{}', max_output_tokens: 400,
+      text: { format: { type: 'json_schema', name: 'synthetic', strict: true,
+        schema: { type: 'object', additionalProperties: false, properties: {}, required: [] } } } }, 'page'))
+      .resolves.toBe('synthetic admission only');
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0].call.step).toBe(landmarkReviewSuccessorStep(1));
+    const first = await reserveEngineCall(s.db, { authority: successor.authority, call: fresh[0].call });
+    expect(first.dispatchGranted).toBe(true);
+    expect((await reserveEngineCall(s.db, { authority: successor.authority, call: fresh[0].call })).dispatchGranted).toBe(false);
+    expect(await inspectEngineOrderMeter(s.db, successor.authority)).toMatchObject({ logicalCalls: 15, pendingCalls: 1, knownEstimateMicroUsd: 172 });
+  });
+
+  it('requires a genuine new binding and typed evidence for the missing offstage feature', async () => {
+    const s = await heldLandmarkPage();
+    const aligned = bindLandmarkReviewCatalogue(s.landmarks, s.instances.entities);
+    expect(aligned[0]).toBe(s.landmarks[0]);
+    expect(aligned[1]).toMatchObject({ plannedVisible: false, features: [s.landmarks[1].features[0],
+      { id: 'f2', decisive: true, aspect: 'distinction', text: 'square outline' }] });
+    const nextContext = { ...s.context, landmarkReviewCatalogue: LANDMARK_REVIEW_CATALOGUE,
+      checks: { ...s.context.checks, uniqueLandmarks: aligned } };
+    const nextSha = previewQualityContextSha(nextContext);
+    const fresh = structuredClone(s.review);
+    const assess = (raw: unknown) => assessAuditionReview(raw, s.grant.candidateSha, nextSha, s.context.requirementIds,
+      aligned, 'landmark-topology/v2', [], 'instance-distinction/v1');
+    expect(() => assess(fresh)).toThrow();
+    fresh.contextSha = nextSha;
+    fresh.landmarkInventory.landmarks[1].candidates[0].featureChecks.push({ featureId: 'f2', observed: 'contradicted' });
+    expect(assess(fresh).assessment.landmarks?.find(l => l.landmarkId === 'ditch')).toMatchObject({ instances: 0, topologyUncertain: false });
+    fresh.landmarkInventory.landmarks[1].candidates[0].featureChecks[1].observed = 'not_visible';
+    expect(() => assess(fresh)).toThrow('Unusable typed landmark topology');
   });
 });

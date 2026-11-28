@@ -69,6 +69,7 @@ type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];hol
   storyContinuationScope?: { firstPage: number; lastPage: number };
   coverContinuationAvailable?: boolean;
   appearanceContinuationAvailable?: boolean;
+  landmarkReviewContinuationAvailable?: boolean;
   diagnosis?:StopDiagnosis|null;
   storyboardReviews?: QaStoryboardReview[]; storyReadings?: QaStoryReading[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
@@ -95,15 +96,16 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       .then(async r => { if (!r.ok) throw Error('denied'); setData(await r.json()); }).catch(() => { if (!abort.signal.aborted) setMessage('אין גישה לבדיקה, או שהספר טרם מוכן.'); });
     return () => abort.abort();
   }, [orderId]);
-  async function continueQualityHold(action: 'continue_story' | 'continue_cover' | 'continue_appearance') {
+  async function continueQualityHold(action: 'continue_story' | 'continue_cover' | 'continue_appearance' | 'continue_landmark_review') {
     if (busy || data?.kind !== 'infrastructure') return;
     const available = { continue_cover: data.coverContinuationAvailable, continue_story: data.storyContinuationScope,
-      continue_appearance: data.appearanceContinuationAvailable };
+      continue_appearance: data.appearanceContinuationAvailable, continue_landmark_review: data.landmarkReviewContinuationAvailable };
     if (!available[action]) return;
     setBusy(true);
     const messages = { continue_cover: 'בודקים את הכריכה ואת הקבלות מההרצה הקודמת…',
       continue_story: 'בודקים את הטקסט ואת הקבלות מההרצה הקודמת…',
-      continue_appearance: 'בודקים את התיאור ואת הקבלות לפני המשך האיורים…' };
+      continue_appearance: 'בודקים את התיאור ואת הקבלות לפני המשך האיורים…',
+      continue_landmark_review: 'בודקים את האיור השמור ואת הקבלות לפני ביקורת חדשה…' };
     setMessage(messages[action]);
     try {
       const result = await fetch(`/api/engine-site/v1/review/${encodeURIComponent(orderId)}`, {
@@ -204,6 +206,9 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     {notices}<p role="status">{message}</p>
     {data.coverContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_cover')}>
       ניסיון כריכה אחד מזווית חדשה
+    </button></p>}
+    {data.landmarkReviewContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_landmark_review')}>
+      בדיקה חדשה של האיור השמור והמשך הספר
     </button></p>}
     {data.pageHold && <section aria-label="פרטי האיור">
       <h2>{data.pageHold.pageNumber === 0 ? 'כריכה' : 'עמוד ' + data.pageHold.pageNumber}</h2>

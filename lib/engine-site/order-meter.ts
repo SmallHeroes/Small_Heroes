@@ -22,6 +22,8 @@ import { coverContinuationKey } from './cover-continuation-policy';
 import { readCoverContinuationRecord } from './cover-continuation-record';
 import { readAppearanceContinuationRecord } from './appearance-continuation-record';
 import { appearanceContinuationKey, APPEARANCE_PARENT_STEPS } from './appearance-continuation-policy';
+import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
+import { landmarkReviewContinuationKey } from './landmark-review-continuation-policy';
 
 const KINDS = {
   authority: 'engine_site_authority_v1', claim: 'engine_site_call_claim_v1', result: 'engine_site_call_result_v1',
@@ -62,12 +64,22 @@ export function engineCallAuthorityDigest(authority: EngineOrderAuthority, step:
   if (authority.storyContinuation && HISTORICAL_STORY_STEPS.includes(step)) return authority.storyContinuation.parentAuthoritySha256;
   if (authority.coverContinuation?.historicalSteps.includes(step)) return authority.coverContinuation.parentAuthoritySha256;
   if (authority.appearanceContinuation && APPEARANCE_PARENT_STEPS.includes(step)) return authority.appearanceContinuation.parentAuthoritySha256;
+  if (authority.landmarkReviewContinuation?.historicalSteps.includes(step)) return authority.landmarkReviewContinuation.parentAuthoritySha256;
   return authorityDigest(authority);
 }
 
 export const isCarriedEngineCall = (authority: EngineOrderAuthority, step: string) =>
+  authority.landmarkReviewContinuation?.historicalSteps.includes(step) ||
   authority.coverContinuation?.historicalSteps.includes(step) ||
   !!authority.appearanceContinuation && APPEARANCE_PARENT_STEPS.includes(step);
+
+export const carriedHistoryError = (authority: EngineOrderAuthority) => authority.landmarkReviewContinuation
+  ? 'engine_landmark_review_continuation_history_changed'
+  : authority.coverContinuation ? 'engine_cover_continuation_history_changed' : 'engine_appearance_continuation_history_changed';
+
+const carriedWriteError = (authority: EngineOrderAuthority) => authority.landmarkReviewContinuation
+  ? 'engine_landmark_review_continuation_parent_closed'
+  : authority.coverContinuation ? 'engine_cover_continuation_parent_closed' : 'engine_appearance_continuation_parent_closed';
 
 type LockedOrder = {
   id: string; status: string; deliveryHoldReason: string | null; manualReviewRequired: boolean;
@@ -103,6 +115,13 @@ async function assertDispatchable(tx: Tx, order: LockedOrder) {
 }
 
 async function requireAuthority(tx: Tx, authority: EngineOrderAuthority): Promise<void> {
+  if (authority.landmarkReviewContinuation) {
+    const record = await readLandmarkReviewContinuationRecord(tx, authority.orderId);
+    if (!record || authorityDigest(record.authority) !== authorityDigest(authority))
+      engineSiteFail('engine_authority_missing_or_changed');
+    await requireAuthority(tx, record.parentCheckpoint.authority);
+    return;
+  }
   if (authority.appearanceContinuation) {
     const record = await readAppearanceContinuationRecord(tx, authority.orderId);
     if (!record || authorityDigest(record.authority) !== authorityDigest(authority))
@@ -173,8 +192,9 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   });
   const claims = new Map<string, z.infer<typeof claimSchema>>(), results = new Map<string, EngineCallResult>();
   const continuation = authority.storyContinuation;
-  const carried = authority.coverContinuation ?? authority.appearanceContinuation;
-  const carriedSteps = authority.coverContinuation?.historicalSteps ?? (authority.appearanceContinuation ? APPEARANCE_PARENT_STEPS : []);
+  const carried = authority.landmarkReviewContinuation ?? authority.coverContinuation ?? authority.appearanceContinuation;
+  const carriedSteps = authority.landmarkReviewContinuation?.historicalSteps ?? authority.coverContinuation?.historicalSteps ??
+    (authority.appearanceContinuation ? APPEARANCE_PARENT_STEPS : []);
   const historical: typeof rows = [], carriedRows: typeof rows = [];
   const stepAuthority = (step: string, row: typeof rows[number]) => {
     if (continuation && HISTORICAL_STORY_STEPS.includes(step)) historical.push(row);
@@ -206,7 +226,8 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   if (carried && (storyContinuationLedgerPin(carriedRows) !== carried.parentLedgerSha256 ||
       carriedSteps.some(step => !results.get(step)?.completed || results.get(step)?.estimatedMicroUsd === null ||
         !results.get(step)?.privateResultAssetId)))
-    engineSiteFail(authority.coverContinuation ? 'engine_cover_continuation_parent_ledger_changed' : 'engine_appearance_continuation_parent_ledger_changed');
+    engineSiteFail(authority.landmarkReviewContinuation ? 'engine_landmark_review_continuation_parent_ledger_changed'
+      : authority.coverContinuation ? 'engine_cover_continuation_parent_ledger_changed' : 'engine_appearance_continuation_parent_ledger_changed');
   if ([...results.values()].some(result => claims.get(result.step)?.wireSha256 !== result.wireSha256)) {
     engineSiteFail('engine_result_without_claim');
   }
@@ -307,6 +328,8 @@ export async function reserveEngineCall(db: PrismaClient, input: {
         engineSiteFail('engine_cover_continuation_parent_closed');
       if (!authority.appearanceContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: appearanceContinuationKey(authority.orderId) } }))
         engineSiteFail('engine_appearance_continuation_parent_closed');
+      if (!authority.landmarkReviewContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: landmarkReviewContinuationKey(authority.orderId) } }))
+        engineSiteFail('engine_landmark_review_continuation_parent_closed');
       await input.assertWorker?.(tx);
     },
     run: async tx => {
@@ -343,8 +366,7 @@ async function requireBoundClaim(tx: Tx, orderId: string, binding: Pick<EngineCa
 /** An accepted asynchronous request can be recorded even after the writer loses its lease. No progress or cost is updated. */
 export async function recordEngineCallPending(db: PrismaClient, authority: EngineOrderAuthority, step: string, wireSha256: string,
   providerId: string, deadlineAt: number) {
-  if (isCarriedEngineCall(authority, step)) engineSiteFail(authority.coverContinuation
-    ? 'engine_cover_continuation_parent_closed' : 'engine_appearance_continuation_parent_closed');
+  if (isCarriedEngineCall(authority, step)) engineSiteFail(carriedWriteError(authority));
   const pending = pendingSchema.required().parse({ step, wireSha256, authoritySha256: authorityDigest(authority), providerId, deadlineAt });
   return runAtomicOperation(db, {
     operationKey: callKey(authority.orderId, step, 'pending'), orderId: authority.orderId, kind: KINDS.pending,
@@ -400,8 +422,7 @@ export async function settleEngineCall(db: PrismaClient, input: {
   narrationTransientFailure?: true;
 }, deps?: AtomicOperationDeps) {
   const authority = engineOrderAuthoritySchema.parse(input.authority);
-  if (isCarriedEngineCall(authority, input.step)) engineSiteFail(authority.coverContinuation
-    ? 'engine_cover_continuation_parent_closed' : 'engine_appearance_continuation_parent_closed');
+  if (isCarriedEngineCall(authority, input.step)) engineSiteFail(carriedWriteError(authority));
   const result = resultSchema.parse({ step: input.step, wireSha256: input.wireSha256,
     authoritySha256: authorityDigest(authority), receiptSha256: input.receiptSha256,
     completed: input.completed, estimatedMicroUsd: input.estimatedMicroUsd,

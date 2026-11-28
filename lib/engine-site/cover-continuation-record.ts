@@ -4,7 +4,6 @@ import type { Prisma } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
 import { hashOperationPayload } from '@/lib/generation-pipeline/atomic-operation';
 import { authorityDigest, engineOrderAuthoritySchema, engineSiteFail } from './contract';
-import type { EngineCheckpoint } from './durable-worker';
 import { COVER_CONTINUATION_KIND, coverContinuationKey } from './cover-continuation-policy';
 
 export const coverContinuationRecordSchema = z.object({
@@ -26,11 +25,4 @@ export async function readCoverContinuationRecord(db: Pick<Prisma.TransactionCli
       canonicalHash(record.parentCheckpoint) !== binding.parentCheckpointSha256)
     engineSiteFail('engine_cover_continuation_record_changed');
   return record;
-}
-
-/** Saved calls reconstruct their original wire. Newly admitted calls plan with the successor. */
-export function coverPlanningAuthority(checkpoint: EngineCheckpoint, step: string) {
-  if (!checkpoint.authority.coverContinuation?.historicalSteps.includes(step)) return checkpoint.authority;
-  if (!checkpoint.coverParentAuthority) engineSiteFail('engine_cover_continuation_parent_changed');
-  return checkpoint.coverParentAuthority;
 }

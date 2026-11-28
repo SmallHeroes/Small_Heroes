@@ -1,4 +1,4 @@
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
 import type { SavedSheet } from '../simple-book-reviewed-audition';
 import { companionScaleAuthority } from '../companion-scale-authority';
@@ -3383,6 +3383,37 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       h.args.render.mock.calls.map(([step]) => step);
     const judged = (h: Awaited<ReturnType<typeof proofInput>>['h']) =>
       h.args.judge.mock.calls.map(([step]) => step);
+
+    it.each(['repair', 'unusable'] as const)('recovers the saved page with a new catalogue and handles %s', async scenario => {
+      const original = await proofInput(within, BOOK);
+      await runNativeBookFrames({ ...original.input, ...recoveryOptions });
+      const cover = original.h.saved.get('page_0') as SavedPage;
+      const next = await proofInput(within, BOOK);
+      const candidateSha = image('page_1_0').imageSha;
+      const result = runNativeBookFrames({ ...next.input, ...recoveryOptions, resumePages: { 0: cover },
+        landmarkReviewCatalogue: LANDMARK_REVIEW_CATALOGUE, landmarkReviewContinuation: { pageNumber: 1, candidateSha },
+        judge: async (...args) => {
+          const reply = await next.input.judge(...args);
+          if (args[0] !== 'page_1_0_qa') return reply;
+          expect(args[1].imageSha).toBe(candidateSha);
+          expect(args[2]).toMatchObject({ landmarkReviewCatalogue: LANDMARK_REVIEW_CATALOGUE });
+          return scenario === 'unusable' ? null : findingReply(reply, 'defect');
+        },
+      });
+      if (scenario === 'unusable') {
+        await expect(result).rejects.toThrow('audition_saved_page_held');
+        expect(drawn(next.h)).toEqual(['page_1_0']);
+        expect(judged(next.h)).toEqual(['page_1_0_qa']);
+        expect(next.h.args.identity).not.toHaveBeenCalled();
+      } else {
+        expect((await result).status).toBe('qa_supported_audition');
+        expect(drawn(next.h).slice(0, 3)).toEqual(['page_1_0', 'page_1_1', 'page_2_0']);
+        expect(judged(next.h)).not.toContain('page_1_0_qa2');
+        expect(next.h.saved.get('page_1')).toMatchObject({ attempts: [{ attempt: 0 }, { attempt: 1 }], chosen: { attempt: 1 } });
+      }
+      expect(next.h.prompts.get('page_1_0')).toBe(original.h.prompts.get('page_1_0'));
+      expect(drawn(next.h)).not.toContain('page_0_0');
+    });
 
     it('draws a new cover view in the existing correction slot for a confirmed cover scene defect', async () => {
       const { h, input } = await proofInput(within, BOOK);

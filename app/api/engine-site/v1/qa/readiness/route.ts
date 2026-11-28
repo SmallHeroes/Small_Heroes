@@ -70,6 +70,7 @@ export async function GET() {
         storyboardRefusalRepairPolicy: policy.engineProfile.storyboardRefusalRepairPolicy,
       } : {}),
       ...(policy.engineProfile?.storyboardAppearanceSource ? { storyboardAppearanceSource: policy.engineProfile.storyboardAppearanceSource } : {}),
+      ...(policy.engineProfile?.landmarkReviewCatalogue ? { landmarkReviewCatalogue: policy.engineProfile.landmarkReviewCatalogue } : {}),
       ...(policy.engineProfile?.hostedLocationsRepairPolicy ? {
         hostedLocationsRepairPolicy: policy.engineProfile.hostedLocationsRepairPolicy,
       } : {}),

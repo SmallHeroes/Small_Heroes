@@ -1,5 +1,5 @@
 import 'server-only';
-import { COVER_CAMERA_RECOVERY, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { COVER_CAMERA_RECOVERY, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
@@ -27,6 +27,7 @@ import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } fro
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
 import { appearanceContinuationAuthoritySchema, APPEARANCE_CLOSED_SLOTS, APPEARANCE_PARENT_STEPS,
   APPEARANCE_REPLACEMENTS, APPEARANCE_NEW_STEPS } from './appearance-continuation-policy';
+import { LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewContinuationAuthoritySchema, landmarkReviewSuccessorStep } from './landmark-review-continuation-policy';
 
 export const ENGINE_SITE_PROTOCOL = 'engine-site/v1' as const;
 export const STORYBOARD_APPEARANCE_SOURCE = 'storyboard-appearance-source/v1' as const;
@@ -110,6 +111,8 @@ export const engineOrderAuthoritySchema = z.object({
   storyContinuation: storyContinuationAuthoritySchema.optional(),
   coverContinuation: coverContinuationAuthoritySchema.optional(),
   appearanceContinuation: appearanceContinuationAuthoritySchema.optional(),
+  landmarkReviewContinuation: landmarkReviewContinuationAuthoritySchema.optional(),
+  landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
   storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
   savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: such holds park. */
@@ -178,6 +181,24 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyComparisonOutputRetryPolicy'], message: 'story_comparison_retry_bundle_incomplete' });
   if (value.savedPageRecoveryPolicy && !usesBoundPageRetry(value))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['savedPageRecoveryPolicy'], message: 'saved_page_recovery_requires_bound_pages' });
+  if (value.landmarkReviewCatalogue && (!current || !value.savedPageRecoveryPolicy))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['landmarkReviewCatalogue'], message: 'landmark_review_catalogue_bundle_incomplete' });
+  const catalogueSlots = value.budget.steps.filter(slot => /^catalogue_page_[1-8]_qa$/.test(slot.id));
+  if (value.landmarkReviewContinuation) {
+    const { pageNumber, historicalSteps } = value.landmarkReviewContinuation;
+    const stem = `page_${pageNumber}_0`;
+    const first = value.budget.steps.find(slot => slot.id === stem + '_qa');
+    if (!value.landmarkReviewCatalogue || value.storyContinuation || value.coverContinuation ||
+        value.budget.maximumCalls !== 121 || value.budget.maximumMicroUsd !== 12_000_000 || value.budget.steps.length !== 121 ||
+        !first || catalogueSlots.length !== 1 || catalogueSlots[0].id !== landmarkReviewSuccessorStep(pageNumber) ||
+        catalogueSlots[0].maximumMicroUsd !== first.maximumMicroUsd ||
+        value.budget.steps.some(slot => slot.id === LANDMARK_REVIEW_RETIRED_STEP) ||
+        historicalSteps.some(step => !value.budget.steps.some(slot => slot.id === step) || /^catalogue_page_/.test(step)) ||
+        [stem, stem + '_qa', stem + '_qa2'].some(step => !historicalSteps.includes(step)))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['landmarkReviewContinuation'], message: 'landmark_review_continuation_bundle_incomplete' });
+  } else if (catalogueSlots.length) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['landmarkReviewContinuation'], message: 'landmark_review_continuation_slots_unbound' });
+  }
   const narrationRetrySlot = value.budget.steps.find(slot => slot.id === NARRATION_RETRY_SLOT.id);
   if (value.narrationRetryPolicy
     ? !current || value.budget.maximumCalls < value.budget.steps.length || narrationRetrySlot?.maximumMicroUsd !== NARRATION_RETRY_SLOT.maximumMicroUsd
