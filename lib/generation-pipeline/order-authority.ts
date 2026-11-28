@@ -19,7 +19,7 @@ type Db = PrismaClient | Prisma.TransactionClient;
 /** Reopen the exact fake-payment quality hold after its same-order successor is registered in this transaction. */
 export async function executeQaQualityContinuationCas(tx: Pick<Prisma.TransactionClient, 'order'>, command: {
   orderId: string; ownerId: string; deliveryFence: number; inputVersion: number; paymentId: string;
-  qualityHold: 'engine_story_reading_held' | 'engine_illustration_page_held' | 'engine_storyboard_preparation_refused';
+  qualityHold: 'engine_story_reading_held' | 'engine_illustration_page_held' | 'engine_storyboard_preparation_refused' | 'engine_qa_frame_sweep_complete';
 }) {
   const updated = await tx.order.updateMany({
     where: {

@@ -545,6 +545,7 @@ function resolveReferencePrefix(
     'Image 2: canonical fictional child identity, owned clothing and watercolor technique ONLY. Never copy its pose or background.\n' +
     'Image 3: canonical companion design, species, anatomy and colors ONLY. Never copy its pose or background.\n' +
     'Image 4: diagnostic supporting-cast/prop design atlas, NOT an approved scene or layout. Written canonical design wins over known flaws. Never add its offscreen actors or labels.\n' +
+    (roles?.[4] === 'scene_continuity_reference' ? `Image 5: ${BOOK_DESIGN_ROLES.scene_continuity_reference}\n` : '') +
     'Return ONE coherent corrected full page, not a sheet, collage, annotation or diagram.\n[SCENE REPAIR TASK]\n';
   if (mode === 'book_design') return '[BOOK DESIGN REFERENCES - EXPLICIT ROLES]\n' +
     roles!.map((role, i) => `Image ${i + 1}: ${BOOK_DESIGN_ROLES[role]}`).join('\n') +
@@ -589,7 +590,8 @@ export function planGPTImageRequest(
   // v2 modes carry their own cap (both the dry plan and actual dispatch plan here), never the environment default.
   const sceneV2 = isSceneV2Mode(referenceMode);
   const locationSheet = referenceMode === 'book_location_sheet';
-  const referenceCountCap = sceneV2 ? SCENE_V2_MAX_REFERENCES : locationSheet ? 2 : resolved.maxReferences;
+  const continuityEdit = referenceMode === 'book_scene_edit' && input.referenceRoles?.[4] === 'scene_continuity_reference';
+  const referenceCountCap = sceneV2 || continuityEdit ? SCENE_V2_MAX_REFERENCES : locationSheet ? 2 : resolved.maxReferences;
   const orderedReferenceSources = references.slice(0, referenceCountCap);
   const roles = input.referenceRoles;
   const explicitRoles = referenceMode === 'book_design' || referenceMode === 'book_scene_edit' || sceneV2 || locationSheet;
@@ -601,7 +603,8 @@ export function planGPTImageRequest(
         : sceneV2 ? !validSceneV2Roles(referenceMode, roles) : referenceMode === 'book_design'
         ? roles.includes('scene_edit_target') || roles.some(r => r === 'entity_scoped_authority' || r === 'location_scoped_authority' || r === 'scene_continuity_reference') ||
           roles.includes('location_layout_guide') && roles.join('|') !== 'child_design_authority|companion_design_authority|location_layout_guide'
-        : roles.join('|') !== 'scene_edit_target|child_design_authority|companion_design_authority|entity_design_authority')) : roles !== undefined) {
+        : roles.join('|') !== ('scene_edit_target|child_design_authority|companion_design_authority|entity_design_authority' +
+          (continuityEdit ? '|scene_continuity_reference' : '')))) : roles !== undefined) {
     throw new Error('Invalid explicit book design reference roles.');
   }
   const apiMode = orderedReferenceSources.length > 0 ? 'images.edit' : 'images.generate';

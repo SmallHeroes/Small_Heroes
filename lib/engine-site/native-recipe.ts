@@ -17,7 +17,7 @@ import type { GenerateGPTImageInput, BookDesignReferenceRole } from '@/lib/gener
 import { canonicalJson } from '@/lib/personal-wizard/request-acceptance';
 import { normalizeText, type ReviewedPersonalBookRequest } from '@/lib/personal-wizard/contract';
 import type { PersonalWizardOptions } from '@/lib/personal-wizard/options';
-import { prepareCurrentPersonalStoryboard, compilePersonalStoryboard, storyboardReviewDisposition, type PersonalStoryboard } from '@/lib/personal-wizard/storyboard';
+import { prepareCurrentPersonalStoryboard, compilePersonalStoryboard, currentPersonalStoryboardFrame, storyboardReviewDisposition, type PersonalStoryboard } from '@/lib/personal-wizard/storyboard';
 import { PREPARATION_CONTRACTS } from '@/lib/personal-wizard/source-preparation-contracts';
 import { enginePreparationContracts } from './storyboard-concurrency-policy';
 import type { EngineOrderAuthority } from './contract';
@@ -32,6 +32,7 @@ import { companionIdentityReference } from '@/lib/personal-wizard/companion-iden
 import { auditionSheetDesigns, auditionSheetContext, auditionSheetPrompt, auditionEntitySheetPrompt, assessAuditionReview, attemptStatus,
   selectAuditionAttempt, localEvaluationEligible, attemptStatus as assessedAttemptStatus, sameSheetContext, sheetRepairPrompt, TYPED_PAGE_CORRECTION_VERSION, BOUND_PAGE_RETRY_POLICY, ReviewedAuditionError, type AuditionAttempt, type SavedSheet, type SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { AUDITION_REVIEW_CAPACITY_VERSION } from '@/lib/personal-wizard/audition-review-capacity';
+import { auditionPageContext, LANDMARK_DESIGN_HEAD_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION, referenceStatus } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { auditionJudgePayload } from '@/lib/personal-wizard/audition-provider-payload';
 import { runNativeBookFrames } from '@/lib/personal-wizard/native-page-proof-frames';
 import { NATIVE_BOOK_FRAMES } from '@/lib/personal-wizard/native-page-proof';
@@ -46,6 +47,9 @@ import { createNativeReviewCaller } from './native-page-review';
 import { FRAME_REVIEW_HOLD_OUTPUT } from './frame-review-materiality';
 import { FRAME_SWEEP_REVIEW_RULES, frameSweepRowsSchema } from '@/lib/personal-wizard/frame-review-sweep';
 import { QA_FRAME_SWEEP_NATIVE, qaFrameSweepAllowsStep } from './qa-frame-sweep-policy';
+import { QA_FRAME_REPAIR_NATIVE, qaFrameRepairAllowsStep, qaFrameRepairStem, unavailableFrameReviewInstruction } from './qa-frame-repair-policy';
+import { runQaFrameRepair } from './qa-frame-repair-frames';
+import { FRAME_CONTINUITY_REVIEW_RULES } from '@/lib/personal-wizard/frame-continuity';
 import { loadEnginePrivateAsset, readEnginePrivateBytes, assetBytesSha256, type EnginePrivateAsset } from './private-assets';
 import { prepareEngineImage, prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime, EngineProviderResult, EngineRecipe } from './durable-worker';
@@ -154,6 +158,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     if(args.currentLocationsRepair)runtime=withLocalSettledMedia(args.currentLocationsRepair,runtime);
     const { snapshot, ports } = args, authority = runtime.checkpoint.authority;
     const sweep = authority.qaFrameSweep;
+    const frameRepair = authority.qaFrameRepair;
     if (authority.appearanceContinuation) {
       if (snapshot.appearance.kind !== 'description') engineSiteFail('engine_appearance_continuation_scope');
       const original = runtime;
@@ -229,6 +234,11 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(kind === 'page' && authority.savedPageRecoveryPolicy ? { savedPageRecovery: authority.savedPageRecoveryPolicy, focus } : {}),
         ...(kind === 'page' && recovery?.useReviewCapacity(step) ? { reviewCapacity: AUDITION_REVIEW_CAPACITY_VERSION } : {}),
         ...(kind === 'page' && (boundPageRetry || recovery?.useReviewCapacity(step)) ? { concisePageEvidence: true as const } : {}) });
+      if (frameRepair && kind === 'page' && qaFrameRepairAllowsStep(frameRepair, step)) {
+        const recheck = frameRepair.targets.find(t => t.action === 'review_saved' && `${qaFrameRepairStem(t)}_qa2` === step);
+        const instructions = recheck?.action === 'review_saved' ? unavailableFrameReviewInstruction(recheck.reviewError) : FRAME_CONTINUITY_REVIEW_RULES;
+        return callNativeReview(step, { ...body, instructions: `${body.instructions}\n${FRAME_SWEEP_REVIEW_RULES}\n${instructions}` }, kind);
+      }
       return callNativeReview(step, sweep && kind === 'page' && qaFrameSweepAllowsStep(sweep.pageNumber, step)
         ? { ...body, instructions: body.instructions + '\n' + FRAME_SWEEP_REVIEW_RULES } : body, kind);
     };
@@ -535,6 +545,23 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         const previous = repair ? (currentRepair ? [...currentRepair.previousLocations, repair.attempt]
           : args.locationsV2RepairPreparation?.previousLocationAttempts ?? [repair.attempt]) : [];
         sheets[role] = { ...context, chosen, attempts: [...structuredClone(previous), ...attempts], status: chosen.status };
+      }
+      if (frameRepair) {
+        const refs = referenceStatus(sheets);
+        const references = [child, companion, refs.entities.image, refs.locations.image];
+        const current = { request: snapshot.request, writerResult: prepared.source, options: snapshot.options,
+          readerFraming: READER_PORTRAIT_FRAMING_VERSION, ...(openingState ? { locationsOpeningState: openingState } : {}) };
+        const result = await runQaFrameRepair({ runtime, repair: frameRepair, references, put, render, judge: judged, identity,
+          pictureBookReview: pictureBook, savedPageRecovery: authority.savedPageRecoveryPolicy
+            ? { version: authority.savedPageRecoveryPolicy, canReask: () => false } : undefined,
+          originalContext: (page, predecessor) => auditionPageContext(book,
+            currentPersonalStoryboardFrame(book, prepared.review, page, current).context, page, restored.source.companionDescription,
+            references, refs, predecessor, LANDMARK_DESIGN_HEAD_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION, true,
+            undefined, openingState, authority.landmarkReviewCatalogue) });
+        await runtime.save(QA_FRAME_REPAIR_NATIVE, result);
+        await runtime.advance('materialize');
+        if (args.materialize) await args.materialize(runtime);
+        return;
       }
       const spentReviewReasks=args.currentLocationsRepair?localSpentReviewReasks(args.currentLocationsRepair):undefined;
       const replayAttempts=args.currentLocationsRepair?localReplayAttempts(args.currentLocationsRepair):undefined;

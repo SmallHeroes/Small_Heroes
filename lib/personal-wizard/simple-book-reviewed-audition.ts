@@ -743,7 +743,7 @@ export type FrameSweepControl = {
   load(name: string): Promise<unknown | null>;
   restore(image: AuditionImage): Promise<AuditionImage>;
 };
-function frameSweepRow(pageNumber: number, contextSha: string, attempts: AuditionAttempt[], selected: AuditionAttempt): FrameSweepRow {
+export function frameSweepRow(pageNumber: number, contextSha: string, attempts: AuditionAttempt[], selected: AuditionAttempt): FrameSweepRow {
   const withheld = !selected.candidate || !selected.assessment || selected.assessment.safetyBlocked;
   return frameSweepRowSchema.parse({
     pageNumber, contextSha, image: selected.candidate, withheld, status: selected.status,
@@ -1226,7 +1226,7 @@ export async function judgeReviewedAuditionCandidate(a: { phase: 'sheet' | 'page
   context: unknown; contextSha: string; requirementIds: string[]; judgeRefs: AuditionImage[]; predecessor: AuditionImage | null;
   landmarks?: readonly AuditionLandmark[]; child: AuditionImage; judge: Judge; qualityOnly?: true;
   identity: (step: string, child: AuditionImage, candidate: AuditionImage) => Promise<PageChildResemblanceVisionResult>; check: () => void;
-  reaskUnusable?: true; pictureBookReview?: PictureBookReview; savedPageRecovery?: SavedPageRecovery }): Promise<AuditionAttempt> {
+  reaskUnusable?: true; savedReviewRecheck?: true; pictureBookReview?: PictureBookReview; savedPageRecovery?: SavedPageRecovery }): Promise<AuditionAttempt> {
   const { attempt, candidate } = a;
   const sceneRelations = a.phase === 'page' ? sceneRelationsFromContext(a.context) : undefined;
   const assertSceneBinding = () => {
@@ -1245,7 +1245,8 @@ export async function judgeReviewedAuditionCandidate(a: { phase: 'sheet' | 'page
       a.phase === 'page' ? a.pictureBookReview : undefined, sceneRelations, a.savedPageRecovery?.version) }; }
     catch (error) { return { error: errorCode(error), unusable: true }; }
   };
-  let outcome = await ask(`${a.step}_qa`), reask: AuditionAttempt['reviewReask'];
+  if (a.savedReviewRecheck && (a.phase !== 'page' || a.reaskUnusable || !/^page_[1-8]_[01]$/.test(a.step))) fail('audition_saved_recheck_scope');
+  let outcome = await ask(`${a.step}${a.savedReviewRecheck ? '_qa2' : '_qa'}`), reask: AuditionAttempt['reviewReask'];
   // Opt-in: an answer that arrived but cannot be used gets ONE fresh, identical request for the SAME image (never a redraw, never a changed
   // prompt). A second unusable answer ends the run exactly as before.
   if (a.reaskUnusable && 'unusable' in outcome && outcome.unusable && (!a.savedPageRecovery || a.savedPageRecovery.canReask())) {
@@ -1263,7 +1264,7 @@ export async function judgeReviewedAuditionCandidate(a: { phase: 'sheet' | 'page
   if (!identityUsable(identity)) return { attempt, candidate, review, assessment, identity, status: 'identity_unusable',
     error: 'error' in measured ? measured.error : `identity_${measured.value.status}_${measured.value.reasonCode}`, ...extra };
   const first = { attempt, candidate, review, assessment, identity, status: attemptStatus(a.phase, { candidate, assessment, identity }), ...extra };
-  if (!a.savedPageRecovery || reask || attempt !== 0 || first.status !== 'held' || !identityPassed(identity) ||
+  if (!a.savedPageRecovery || a.savedReviewRecheck || reask || attempt !== 0 || first.status !== 'held' || !identityPassed(identity) ||
       !a.savedPageRecovery.canReask()) return first;
 
   const material = assessment.findings.filter(f => f.impact !== 'detail');

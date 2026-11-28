@@ -31,6 +31,7 @@ import { LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewContinuationAuthoritySchema
 import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinuationAuthoritySchema,
   frameReviewSuccessorStep, isFrameReviewSuccessorStep } from './frame-review-materiality';
 import { QA_FRAME_SWEEP_COMPLETE, qaFrameSweepAllowsStep, qaFrameSweepAuthoritySchema } from './qa-frame-sweep-policy';
+import { QA_FRAME_REPAIR_COMPLETE, qaFrameRepairAllowsStep, qaFrameRepairAuthoritySchema, qaFrameRepairTargetSteps } from './qa-frame-repair-policy';
 
 export const ENGINE_SITE_PROTOCOL = 'engine-site/v1' as const;
 export const STORYBOARD_APPEARANCE_SOURCE = 'storyboard-appearance-source/v1' as const;
@@ -67,6 +68,7 @@ const ENGINE_QUALITY_HOLDS: Readonly<Record<string, 'storyboard' | 'story' | 'il
   [ENGINE_STORYBOARD_PACKET_LIMIT]: 'storyboard',
   [ENGINE_SAVED_PAGE_HELD]: 'illustration',
   [QA_FRAME_SWEEP_COMPLETE]: 'illustration',
+  [QA_FRAME_REPAIR_COMPLETE]: 'illustration',
 });
 export function engineQualityHoldDomain(code: string | null | undefined) {
   return code && Object.prototype.hasOwnProperty.call(ENGINE_QUALITY_HOLDS, code) ? ENGINE_QUALITY_HOLDS[code] : undefined;
@@ -120,6 +122,7 @@ export const engineOrderAuthoritySchema = z.object({
   frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
   frameReviewContinuation: frameReviewContinuationAuthoritySchema.optional(),
   qaFrameSweep: qaFrameSweepAuthoritySchema.optional(),
+  qaFrameRepair: qaFrameRepairAuthoritySchema.optional(),
   storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
   savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: such holds park. */
@@ -234,6 +237,14 @@ export const engineOrderAuthoritySchema = z.object({
         sweep.historicalSteps.some(id => qaFrameSweepAllowsStep(sweep.pageNumber, id) ||
           !value.budget.steps.some(slot => slot.id === id)))
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['qaFrameSweep'], message: 'qa_frame_sweep_bundle_incomplete' });
+  }
+  if (value.qaFrameRepair) {
+    const repair = value.qaFrameRepair, sweep = value.qaFrameSweep;
+    const historical = new Set(repair.historicalSteps), budget = new Set(value.budget.steps.map(slot => slot.id));
+    if (!sweep || repair.activatedAt < sweep.activatedAt || repair.originalPaymentSha256 !== sweep.originalPaymentSha256 ||
+        sweep.historicalSteps.some(step => !historical.has(step)) || repair.historicalSteps.some(step => !budget.has(step) || qaFrameRepairAllowsStep(repair, step)) ||
+        repair.targets.flatMap(qaFrameRepairTargetSteps).some(step => !budget.has(step)))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['qaFrameRepair'], message: 'qa_frame_repair_bundle_incomplete' });
   }
   const narrationRetrySlot = value.budget.steps.find(slot => slot.id === NARRATION_RETRY_SLOT.id);
   if (value.narrationRetryPolicy

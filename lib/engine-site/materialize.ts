@@ -16,6 +16,9 @@ import { callEngineNarration,validateEngineNarrationAudio, type EngineNarrationP
 import { buildEngineBookPdf } from './book-pdf';
 import { FRAME_REVIEW_SWEEP, frameSweepRowsSchema } from '@/lib/personal-wizard/frame-review-sweep';
 import { QA_FRAME_SWEEP_BOOK, QA_FRAME_SWEEP_COMPLETE, QA_FRAME_SWEEP_NATIVE } from './qa-frame-sweep-policy';
+import { QA_FRAME_REPAIR_BOOK, QA_FRAME_REPAIR_COMPLETE, QA_FRAME_REPAIR_NATIVE, qaFrameRepairResultSchema, qaFrameRepairStem } from './qa-frame-repair-policy';
+import { canonicalHash } from '@/lib/canonical-json';
+import { PAGE_CHILD_RESEMBLANCE_MIN_THRESHOLD } from '@/lib/generation-pipeline/page-child-resemblance-vision';
 
 const assetRef = z.object({ assetId: z.string().uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export const engineMaterializedBookSchema = z.object({ version: z.literal('engine-site-reader/v1'), manifest: engineBookManifestSchema,
@@ -39,6 +42,37 @@ export function validateQaFrameSweepBook(runtime: Pick<EngineRuntime, 'checkpoin
     engineSiteFail('engine_qa_frame_sweep_manifest_changed');
   return { ...result, book: validateEngineMaterializedBook(runtime, result.book) };
 }
+
+const qaFrameRepairBookSchema = qaFrameRepairResultSchema.extend({ version: z.literal('qa-frame-repair/v1'),
+  book: engineMaterializedBookSchema }).strict();
+
+function repairParent(runtime: Pick<EngineRuntime, 'checkpoint'>, value: unknown) {
+  const { checkpoint } = runtime, repair = checkpoint.authority.qaFrameRepair, parent = checkpoint.qaFrameRepairParentAuthority;
+  if (!repair || !parent || canonicalHash(value) !== repair.parentBookSha256) engineSiteFail('engine_qa_frame_repair_parent_changed');
+  return validateQaFrameSweepBook({ checkpoint: { ...checkpoint, authority: parent } }, value);
+}
+
+export function validateQaFrameRepairBook(runtime: Pick<EngineRuntime, 'checkpoint'>, value: unknown, parentValue: unknown) {
+  const record = qaFrameRepairBookSchema.parse(value), original = repairParent(runtime, parentValue);
+  const book = validateEngineMaterializedBook(runtime, record.book), repair = runtime.checkpoint.authority.qaFrameRepair!;
+  if (record.reviews.length !== repair.targets.length || book.title !== original.book.title || book.childName !== original.book.childName ||
+      book.voiceId !== original.book.voiceId || book.manifest.sourceSha256 !== original.book.manifest.sourceSha256 ||
+      book.manifest.storyboardSha256 !== original.book.manifest.storyboardSha256) engineSiteFail('engine_qa_frame_repair_manifest_changed');
+  for (const [n, page] of book.pages.entries()) {
+    const previous = original.book.pages[n], target = repair.targets.find(t => t.pageNumber === n), row = record.report[n];
+    const oldRow = original.report[n], renewed = record.reviews.find(r => r.pageNumber === n);
+    if (page.text !== previous.text || page.duration !== previous.duration || canonicalHash(page.audio) !== canonicalHash(previous.audio) ||
+        !!target !== !!renewed || renewed && (renewed.attempts.length !== 1 || renewed.image?.imageName !== `${qaFrameRepairStem(target!)}.png`))
+      engineSiteFail('engine_qa_frame_repair_manifest_changed');
+    if (canonicalHash(row) === canonicalHash(oldRow)) {
+      if (canonicalHash(page.image) !== canonicalHash(previous.image)) engineSiteFail('engine_qa_frame_repair_manifest_changed');
+    } else if (!renewed || canonicalHash(row) !== canonicalHash(renewed) || page.image.sha256 !== row.image?.imageSha || row.withheld ||
+        row.status !== 'qa_supported' && !(target?.action === 'review_saved' && row.status === 'held' &&
+          (row.attempts[0].identityScore ?? 0) >= PAGE_CHILD_RESEMBLANCE_MIN_THRESHOLD))
+      engineSiteFail('engine_qa_frame_repair_manifest_changed');
+  }
+  return { ...record, book };
+}
 /** Internal test/operator storage port. Production always defaults to the private DB/storage implementation. */
 export type EngineMaterializationAssets = {
   put: (kind: 'page' | 'audio' | 'pdf', contentType: string, bytes: Buffer) => Promise<z.infer<typeof assetRef>>;
@@ -58,11 +92,62 @@ export async function verifyEngineBookAsset(db: PrismaClient, storage: EnginePri
       a.contentType !== ({ page: 'image/png', audio: 'audio/mpeg', pdf: 'application/pdf' } as const)[kind]) engineSiteFail('engine_reader_asset_changed');
   return readEnginePrivateBytes(storage, a);
 }
+
+async function materializeQaFrameRepair(runtime: EngineRuntime, args: { db: PrismaClient; storage: EnginePrivateStorage; pdf?: typeof buildEngineBookPdf; assets?: EngineMaterializationAssets }) {
+  const parentValue = await runtime.load(QA_FRAME_SWEEP_BOOK), parent = repairParent(runtime, parentValue);
+  const prior = await runtime.load(QA_FRAME_REPAIR_BOOK);
+  if (prior) { validateQaFrameRepairBook(runtime, prior, parentValue); engineSiteFail(QA_FRAME_REPAIR_COMPLETE); }
+  const result = qaFrameRepairResultSchema.parse(await runtime.load(QA_FRAME_REPAIR_NATIVE));
+  const { checkpoint } = runtime;
+  const read = (ref: z.infer<typeof assetRef>, kind: 'page' | 'pdf') => args.assets
+    ? args.assets.read(ref, kind) : verifyEngineBookAsset(args.db, args.storage, runtime, ref, kind);
+  const persist = async (name: string, kind: 'page' | 'pdf', contentType: string, bytes: Buffer) => {
+    const old = await runtime.load(name);
+    if (old) {
+      const ref = assetRef.parse(old);
+      if (ref.sha256 !== assetBytesSha256(bytes) || !bytes.equals(await read(ref, kind))) engineSiteFail('engine_qa_frame_repair_asset_changed');
+      return ref;
+    }
+    runtime.check();
+    const asset = args.assets ? await args.assets.put(kind, contentType, bytes) : await persistEnginePrivateAsset(args.db, args.storage,
+      { ownerId: checkpoint.ownerId, draftId: checkpoint.draftId, orderId: checkpoint.authority.orderId, kind, contentType }, bytes);
+    const ref = assetRef.parse({ assetId: asset.assetId, sha256: asset.sha256 });
+    if (ref.sha256 !== assetBytesSha256(bytes)) engineSiteFail('engine_qa_frame_repair_asset_changed');
+    await runtime.save(name, ref);
+    return ref;
+  };
+  const pages: EngineMaterializedBook['pages'] = [], pdfPages: Parameters<typeof buildEngineBookPdf>[1] = [];
+  for (const [n, previous] of parent.book.pages.entries()) {
+    const row = result.report[n];
+    const candidate = !row.withheld && row.image && row.image.imageSha !== previous.image.sha256 ? row.image : null;
+    let image: Buffer, ref = previous.image;
+    if (candidate) {
+      const generated = await runtime.result(candidate.imageName.slice(0, -4));
+      const output = z.object({ b64: z.string(), imageSha: z.literal(candidate.imageSha) }).parse(generated.output);
+      image = Buffer.from(output.b64, 'base64');
+      if (assetBytesSha256(image) !== candidate.imageSha) engineSiteFail('engine_qa_frame_repair_asset_changed');
+      ref = await persist(`qa_frame_repair_image_${n}`, 'page', 'image/png', image);
+    } else {
+      image = await read(previous.image, 'page');
+      if (assetBytesSha256(image) !== previous.image.sha256) engineSiteFail('engine_qa_frame_repair_asset_changed');
+    }
+    pages.push({ ...previous, image: ref });
+    pdfPages.push({ pageNumber: n, text: previous.text, image });
+  }
+  const pdf = await persist('qa_frame_repair_pdf', 'pdf', 'application/pdf', await (args.pdf ?? buildEngineBookPdf)(parent.book.title, pdfPages));
+  const book = { ...parent.book, pages, pdf, manifest: { ...parent.book.manifest, authoritySha256: authorityDigest(checkpoint.authority),
+    pages: pages.map((page, n) => ({ ...parent.book.manifest.pages[n], imageSha256: page.image.sha256 })), pdfSha256: pdf.sha256 } };
+  const record = validateQaFrameRepairBook(runtime, { ...result, version: 'qa-frame-repair/v1', book }, parentValue);
+  await runtime.save(QA_FRAME_REPAIR_BOOK, record);
+  engineSiteFail(QA_FRAME_REPAIR_COMPLETE);
+}
+
 export function createEngineMaterializer(args: { db: PrismaClient; storage: EnginePrivateStorage;
   snapshot: { request: ReviewedPersonalBookRequest; options: PersonalWizardOptions }; narration: EngineNarrationPorts;
   pdf?: typeof buildEngineBookPdf; assets?: EngineMaterializationAssets; localEvaluation?:{cap:LocalEntitiesPreparation;snapshot:Parameters<typeof localEntitiesPreparedSource>[2]} }) {
   return async (runtime: EngineRuntime) => {
     const authority = runtime.checkpoint.authority, survey = !!authority.qaFrameSweep;
+    if (authority.qaFrameRepair) return materializeQaFrameRepair(runtime, args);
     const prior = await runtime.load(survey ? QA_FRAME_SWEEP_BOOK : 'materialized_book');
     const evaluation=args.localEvaluation?localMediaRecovery(args.localEvaluation.cap):undefined;
     if(evaluation?.localReaderCompletion){

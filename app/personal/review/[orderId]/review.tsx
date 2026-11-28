@@ -77,7 +77,8 @@ type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];hol
   storyboardReviews?: QaStoryboardReview[]; storyReadings?: QaStoryReading[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
 type FrameDiagnosticReview = { kind: 'frame_diagnostic'; title: string; previewUrl: string; pdfUrl: string;
-  paymentCases?: PaymentCase[]; pages: (FrameSweepRow & { imageUrl: string | null })[] };
+  paymentCases?: PaymentCase[]; pages: (FrameSweepRow & { imageUrl: string | null })[];
+  repairAvailable?: true; repairReviews?: FrameSweepRow[] };
 type Review=BookReview|InfrastructureReview|PaymentProofReview|FrameDiagnosticReview;
 const pageHoldReasons: Record<SavedPageHold['reason'], string> = {
   unusable_evidence: 'ביקורת האיור לא סיפקה ראיות שאפשר להשתמש בהן.',
@@ -101,19 +102,20 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       .then(async r => { if (!r.ok) throw Error('denied'); setData(await r.json()); }).catch(() => { if (!abort.signal.aborted) setMessage('אין גישה לבדיקה, או שהספר טרם מוכן.'); });
     return () => abort.abort();
   }, [orderId]);
-  async function continueQualityHold(action: 'continue_story' | 'continue_cover' | 'continue_appearance' | 'continue_landmark_review' | 'continue_frame_review' | 'collect_illustration_diagnostics') {
-    if (busy || data?.kind !== 'infrastructure') return;
-    const available = { continue_cover: data.coverContinuationAvailable, continue_story: data.storyContinuationScope,
+  async function continueQualityHold(action: 'continue_story' | 'continue_cover' | 'continue_appearance' | 'continue_landmark_review' | 'continue_frame_review' | 'collect_illustration_diagnostics' | 'repair_illustration_targets') {
+    const available = data?.kind === 'infrastructure' ? { continue_cover: data.coverContinuationAvailable, continue_story: data.storyContinuationScope,
       continue_appearance: data.appearanceContinuationAvailable, continue_landmark_review: data.landmarkReviewContinuationAvailable,
-      continue_frame_review: data.frameReviewContinuationAvailable, collect_illustration_diagnostics: data.frameSweepAvailable };
-    if (!available[action]) return;
+      continue_frame_review: data.frameReviewContinuationAvailable, collect_illustration_diagnostics: data.frameSweepAvailable,
+      repair_illustration_targets: false } : undefined;
+    if (busy || !(action === 'repair_illustration_targets' ? data?.kind === 'frame_diagnostic' && data.repairAvailable : available?.[action])) return;
     setBusy(true);
     const messages = { continue_cover: 'בודקים את הכריכה ואת הקבלות מההרצה הקודמת…',
       continue_story: 'בודקים את הטקסט ואת הקבלות מההרצה הקודמת…',
       continue_appearance: 'בודקים את התיאור ואת הקבלות לפני המשך האיורים…',
       continue_landmark_review: 'בודקים את האיור השמור ואת הקבלות לפני ביקורת חדשה…',
       continue_frame_review: 'בודקים את האיור המתוקן ואת הקבלות לפני ביקורת חדשה…',
-      collect_illustration_diagnostics: 'בודקים את האיורים והקבלות ומכינים את העמודים החסרים…' };
+      collect_illustration_diagnostics: 'בודקים את האיורים והקבלות ומכינים את העמודים החסרים…',
+      repair_illustration_targets: 'בודקים את האיורים המקוריים ומעבירים לתיקון את העמודים שנבחרו…' };
     setMessage(messages[action]);
     try {
       const result = await fetch(`/api/engine-site/v1/review/${encodeURIComponent(orderId)}`, {
@@ -146,6 +148,8 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     <h1>{data.title}</h1>
     <p>תצוגת בדיקה פרטית עם תוצאות הביקורת לכל העמודים.</p>
     <p><a href={data.previewUrl}>לרידר עם קריינות אבא</a>{' · '}<a href={data.pdfUrl}>להורדת PDF הבדיקה</a></p>
+    {data.repairAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('repair_illustration_targets')}>לתקן רק את האיורים שסומנו</button></p>}
+    <p role="status">{message}</p>
     {data.pages.map(row => <section key={row.pageNumber} style={{ paddingBlock: 20, borderBlockStart: '1px solid #ddd' }}>
       <h2>{row.pageNumber ? `עמוד ${row.pageNumber}` : 'כריכה'}</h2>
       <p>{row.status === 'qa_supported' ? 'עבר ביקורת' : 'נשמר עם ממצאים'}</p>
@@ -159,6 +163,13 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
           <strong>{impactLabels[finding.impact as keyof typeof impactLabels] ?? finding.impact}</strong>{' · '}
           <bdi>{finding.requirement}</bdi>{' · '}<bdi>{finding.note}</bdi>
         </li>)}</ul> : <p>אין ממצאים מתועדים לניסיון.</p>}
+      </details>)}
+      {data.repairReviews?.filter(repair => repair.pageNumber === row.pageNumber).map(repair => <details key={repair.pageNumber}>
+        <summary>תוצאת התיקון האחרון</summary>
+        {repair.attempts.map(attempt => <div key={attempt.attempt}>
+          {attempt.error && <p dir="ltr"><bdi>{attempt.error}</bdi></p>}
+          {attempt.findings.map((finding, index) => <p key={index}><bdi>{finding.note}</bdi></p>)}
+        </div>)}
       </details>)}
     </section>)}
   </main>;

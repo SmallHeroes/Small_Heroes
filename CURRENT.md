@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-28 — Targeted illustration repair from a completed QA survey
+
+- A protected same-order successor can review one structurally unusable saved frame again and correct a small declared set of earlier illustrations. The continuation binds the original diagnostic book, complete ledger, deadline, payment, selected image and context for each frame. New claims use the original $12 and 121-call meter. A third drawing, when explicitly scoped, exchanges a still-unused correction slot. The original attempts and diagnostic book remain readable evidence.
+- The correction path projects physical state from the current storyboard packet. Declared closed props get a visible closure, and a visible contained item is named only when its current sequence relation is `inside`. A verified same-visit image can guide shared visible landmarks. Its camera, unrelated objects and prior state are excluded from the comparison instruction. In-world markings follow the source.
+- The saved-image path re-derives the earlier rejection from the stored response. It goes through the same judge on the same bytes and checks the replacement answer against the same schema, topology, safety, citations and identity. No illustration or narration is generated for that recovery. The private PDF and Reader carry the exact former text, voice and unrelated media. A failed correction stays visible in the diagnostic report without replacing the saved display image.
+- Archived evidence from `מגדל בשביל גלית` shows the closed-container gap, separate towers on the last page, and a mismatched object-quadrant row in the page 3 review. A scoped native replay uses the original fictional source with synthetic provider responses, claims only planned review and correction steps, and verifies that replay adds zero claims. [Decision Gate](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/overnight-book-20261127/targeted-frame-repair-20261128/DECISION-GATE.md>)
+
 ## 2026-11-28 — Whole-book illustration diagnostics in protected QA
 
 - The existing `מגדל בשביל גלית` order stopped at page 2 after two illustrations. Both show a bottle that appears open. The letter and whale-tail clue are present. The saved storyboard calls for an unopened bottle, and its correction request included a blanket instruction to omit text. Guy asked to see the entire eight-page sequence and its actual findings together.

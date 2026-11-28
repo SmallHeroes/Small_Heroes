@@ -47,5 +47,9 @@ export function nativePlanningAuthority(checkpoint: EngineCheckpoint, step: stri
     if (!checkpoint.qaFrameSweepParentAuthority) engineSiteFail('engine_qa_frame_sweep_parent_changed');
     return checkpoint.qaFrameSweepParentAuthority;
   }
+  if (checkpoint.authority.qaFrameRepair?.historicalSteps.includes(step)) {
+    if (!checkpoint.qaFrameRepairParentAuthority) engineSiteFail('engine_qa_frame_repair_parent_changed');
+    return checkpoint.qaFrameRepairParentAuthority;
+  }
   return checkpoint.authority;
 }

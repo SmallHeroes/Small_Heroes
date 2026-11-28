@@ -34,14 +34,18 @@ import { parseEngineCheckpoint } from './durable-worker';
 import { activateQaFrameSweep, configuredQaFrameSweepGrant, qaFrameSweepCanUseHold, qaFrameSweepHoldMatches } from './qa-frame-sweep-continuation';
 import { readQaFrameSweepRecord } from './qa-frame-sweep-record';
 import { QA_FRAME_SWEEP_COMPLETE } from './qa-frame-sweep-policy';
+import { QA_FRAME_REPAIR_COMPLETE } from './qa-frame-repair-policy';
+import { activateQaFrameRepair, configuredQaFrameRepairGrant, qaFrameRepairParentMatches } from './qa-frame-repair-continuation';
+import { readQaFrameRepairRecord } from './qa-frame-repair-record';
 const continuationActions = {
   continue_story: activateEngineStoryContinuation, continue_cover: activateEngineCoverContinuation,
   continue_appearance: activateEngineAppearanceContinuation,
   continue_landmark_review: activateEngineLandmarkReviewContinuation,
   continue_frame_review: activateEngineFrameReviewContinuation,
   collect_illustration_diagnostics: activateQaFrameSweep,
+  repair_illustration_targets: activateQaFrameRepair,
 } as const;
-const continuationCommand = z.object({ action: z.enum(['continue_story', 'continue_cover', 'continue_appearance', 'continue_landmark_review', 'continue_frame_review', 'collect_illustration_diagnostics']) }).strict();
+const continuationCommand = z.object({ action: z.enum(['continue_story', 'continue_cover', 'continue_appearance', 'continue_landmark_review', 'continue_frame_review', 'collect_illustration_diagnostics', 'repair_illustration_targets']) }).strict();
 const decisionSchema = z.object({ expectedBookSha256: digestSchema, expectedPreviousDecisionSha256: digestSchema.nullable(),
   expectedPolicySha256: digestSchema, idempotencyKey: identifierSchema, decision: z.enum(['approve', 'reject']), reason: z.string().trim().min(1).max(500) }).strict();
 const policyCommand = z.object({ idempotencyKey: identifierSchema, expectedPolicySha256: digestSchema, mode: z.enum(['required', 'off']),
@@ -91,13 +95,17 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
     const paymentCases=(await listEngineOperatorNotices(ports.db,orderId)).filter(notice=>notice.domain==='payment');
     const infrastructure=await readEngineInfrastructureReview(ports.db,orderId);
     if (infrastructure) {
-      if (infrastructure.code === QA_FRAME_SWEEP_COMPLETE && engineQaCanReadFrameSweep(actorId, req.nextUrl.origin)) {
+      if ((infrastructure.code === QA_FRAME_SWEEP_COMPLETE || infrastructure.code === QA_FRAME_REPAIR_COMPLETE) && engineQaCanReadFrameSweep(actorId, req.nextUrl.origin)) {
         const diagnostic = await loadEngineReaderBook(ports.db, ports.storage(), orderId, true);
         if (!diagnostic.diagnostic) throw Error('Missing frame diagnostics');
         const path = encodeURIComponent(orderId), assets = `/api/engine-site/v1/books/${path}/assets`;
+        const repair = infrastructure.code === QA_FRAME_SWEEP_COMPLETE ? configuredQaFrameRepairGrant(orderId) : null;
+        const repairAvailable = !!repair && qaFrameRepairParentMatches(diagnostic.checkpoint, repair) && !await readQaFrameRepairRecord(ports.db, orderId);
         return NextResponse.json({ kind: 'frame_diagnostic', title: diagnostic.book.title,
           previewUrl: `/personal/book/${path}?preview=1`,
           pdfUrl: `${assets}/${diagnostic.book.pdf.assetId}?preview=1`,
+          ...(repairAvailable ? { repairAvailable: true } : {}),
+          ...(diagnostic.repairReviews ? { repairReviews: diagnostic.repairReviews } : {}),
           pages: diagnostic.diagnostic.map(row => ({ ...row,
             imageUrl: row.withheld ? null : `${assets}/${diagnostic.book.pages[row.pageNumber].image.assetId}?preview=1` })),
         }, { headers });
