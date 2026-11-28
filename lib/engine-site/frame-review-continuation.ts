@@ -174,11 +174,15 @@ export async function activateEngineFrameReviewContinuation(db: PrismaClient, st
   if (!firstReview) engineSiteFail(evidenceChanged);
   verifyHeldFrameReview(heldFrameReviewInput(held, firstStep, firstPlannedStep, firstRequest, firstCandidateSha),
     firstReview, held.authority, { ...grant, candidateSha: firstCandidateSha });
-  const [request, review, draw, identity, retry] = await Promise.all([
-    read(call.requestAssetId), readQaSettledResult(db, storage, orderId, held, step),
-    readQaSettledOutput(db, storage, orderId, held, stem), readQaSettledOutput(db, storage, orderId, held, stem + '_identity'),
+  const [request, retry] = await Promise.all([
+    read(call.requestAssetId),
     read(held.outputs[`page_retry_${grant.pageNumber}`]),
   ]);
+  // Each settled-result lookup locks the same Order row. Start them in order so the
+  // pooler's transaction deadline does not run while a sibling read holds the lock.
+  const review = await readQaSettledResult(db, storage, orderId, held, step);
+  const draw = await readQaSettledOutput(db, storage, orderId, held, stem);
+  const identity = await readQaSettledOutput(db, storage, orderId, held, stem + '_identity');
   const image = z.object({ imageSha: z.literal(grant.candidateSha), b64: z.string().min(1) }).passthrough().parse(draw);
   if (!review || firstCandidateSha === grant.candidateSha || assetBytesSha256(Buffer.from(image.b64, 'base64')) !== grant.candidateSha ||
       !identityPassed(identity as Parameters<typeof identityPassed>[0]) ||

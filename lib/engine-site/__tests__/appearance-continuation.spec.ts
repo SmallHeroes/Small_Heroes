@@ -394,7 +394,22 @@ it.each(['same', 'unusable', 'different', 'foreign', 'missing'] as const)(
     parentLedgerSha256, originalPaymentSha256: canonicalHash(s.payment), savedPageHoldSha256: canonicalHash(hold),
     approvedReviewSha256: sha, expiresAt: Date.now() + 120_000, historicalSteps: Object.keys(cp.calls).sort() };
   const configure = (overrides = {}) => vi.stubEnv('ENGINE_SITE_QA_FRAME_REVIEW_CONTINUATION', JSON.stringify({ ...grant, ...overrides }));
-  const activate = (actor = s.parent.id) => activateEngineFrameReviewContinuation(s.db, () => s.storage, orderId, actor, syntheticQaOrigin);
+  // Model a transaction pooler that expires overlapping reads of this order's locked row.
+  // The real SQL still runs for admitted transactions.
+  let orderTransactionOpen = false;
+  const activationDb = earlier === 'same' ? new Proxy(s.db, {
+    get(target, key, receiver) {
+      const method = Reflect.get(target, key, receiver);
+      if (key !== '$transaction') return method;
+      return async (...args: unknown[]) => {
+        if (orderTransactionOpen) throw Object.assign(new Error('Synthetic same-order lock timeout'), { code: 'P2028' });
+        orderTransactionOpen = true;
+        try { return await Reflect.apply(method, target, args); }
+        finally { orderTransactionOpen = false; }
+      };
+    },
+  }) : s.db;
+  const activate = (actor = s.parent.id) => activateEngineFrameReviewContinuation(activationDb, () => s.storage, orderId, actor, syntheticQaOrigin);
   if (earlier !== 'same') {
     configure();
     await expect(activate()).rejects.toThrow(earlier === 'missing'

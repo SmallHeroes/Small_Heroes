@@ -1,5 +1,10 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-28 — Saved-frame activation receipt reads
+
+- Two authenticated attempts reached private receipt validation and returned to the held screen. Both Storage traces omitted the identity receipt despite intact private bytes, a matching settled meter row and a passing 1.0 identity score. The order remained at fence 2 with 37 settled calls and $2.348916 in estimates.
+- The corrected-frame evidence group opened three concurrent transactions, each taking the same Order row lock. A provider-denied PGlite test with an overlapping-transaction timeout guard reproduced refusal before activation. The activation now sequences those ledger reads, keeping the two independent saved-file reads parallel. The saved verdicts, identity gate, authorization, atomic continuation and spend limits stay in effect. [Decision Gate and evidence](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/overnight-book-20261127/frame-activation-20261128>)
+
 ## 2026-11-28 — Story consequence in frame review
 
 - The catalogue continuation returned two usable reviews. Both identified the same height difference between the bottle and the companion. The second review two drawings into the frame held for that difference. The existing draw request had explicitly specified equal height. Guy classified small differences that preserve the scene and story action as editorial notes. The order remains held at page 1 with 37 known settled calls ($2.348916 in usage estimates). [Decision and archived evidence](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/overnight-book-20261127/landmark-continuation-live>)
