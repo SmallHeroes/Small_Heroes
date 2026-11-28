@@ -186,6 +186,21 @@ describe('Q5/Q11 actual raw-evidence admission (producer/compiler boundary isola
     expect(execute).not.toHaveBeenCalled();
   });
 
+  it('reads the retained original assessment after an unusable semantic recheck', async () => {
+    const s = await fixture(false, false, 'page');
+    const page = s.jsonRecords.get(s.cp.outputs.native_book).pages[0];
+    page.attempts[0].reviewReask = { firstError: 'audition_review_uncertain',
+      originalReviewSha: canonicalHash(page.attempts[0].review), recoveryError: 'audition_review_unusable' };
+    const result = vi.fn(async (step: string) => {
+      const saved = s.resultRecords.get(step);
+      if (!saved) throw Error('synthetic call absent: ' + step);
+      return saved;
+    });
+    await expect(replayEngineRecordedBook(s.context, { readJson: async id => s.jsonRecords.get(id), result })).resolves.toHaveLength(9);
+    expect(result).toHaveBeenCalledWith('page_0_0_qa');
+    expect(result).not.toHaveBeenCalledWith('page_0_0_qa2');
+  });
+
   it('readmits a book whose page-4 narration failed transiently and was narrated by the single exact-wire retry', async () => {
     const s = await fixture(false, false, undefined, { page: 4, retried: true });
     await expect(admitEngineBookEvidence(s.db, s.storage, s.context)).resolves.toHaveLength(9);

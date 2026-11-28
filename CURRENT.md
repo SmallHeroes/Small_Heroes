@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-28 — Recorded Reader admission after a catalogue continuation
+
+- Independent QA held `9a0951ad` because its recorded replay omitted the prepared source, stopped at the rechecked cover, and looked up the refused pre-continuation review of the first illustration. The held QA order remained at 32 known calls and an estimated $2.027622. [Independent HOLD](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/overnight-book-20261127/page-one-hold/independent-qa/INDEPENDENT-DISPOSITION.md>)
+- Reader admission uses the exact saved source and reconstructs the carried cover and its recheck from their original wires. It uses the same receipt mapping as the native reviewer for the fresh catalogue assessment. Normal queue continuation still requires the saved approved prefix. The order, historical calls, stored findings, deadline, attempt allowances and approved costs carry forward.
+- The replay also handles a failed semantic recheck followed by an accepted redraw. It verifies both review responses during native reconstruction and reads the original assessment that the renderer used to make its decision. A valid recheck still supplies the final assessment when it succeeds.
+- The provider-denied proof used the archived fictional source and synthetic calls. The actual native and Reader admission code rebuilt nine frames and nine Dad narration bindings in both cases, including a saved image accepted by the new review and a second drawing accepted after a material finding. Six controls refused missing cover review evidence, a changed cover recheck, stale or changed recovered review, changed candidate or changed source. The proof does not inspect live illustration quality or a Linux-generated PDF. [Recorded replay](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/overnight-book-20261127/page-one-hold/SYNTHETIC-READER-FULL-GREEN.json>)
+
 ## 2026-11-28 — Shared landmark catalogue for pixel review
 
 - The description-bound recovery was independently approved at `13af0799` and ran through the protected QA queue for `cmwzhcpsq0002o402hi0upj2r`. The new storyboard and child anchor passed. Entities and locations each passed after their single automatic repair. The cover passed after a blind-spot recheck on its saved illustration. Page 1 was drawn once and received two complete but unusable review answers. The exact hold is `unusable_evidence`. At the hold there were 32 settled calls totaling $2.027622 in usage estimates, with zero pending or unknown calls.

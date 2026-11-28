@@ -144,6 +144,8 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
   /** Detached raw-replay observation only; cannot supply or modify sheet approval. */
   observeReferenceSheet?:(value:EngineNativeSheetObservation)=>void;
   observeNativePage?:(value:SavedPage)=>void;
+  /** Recorded-evidence readmission reconstructs the carried prefix using its original paid wires. */
+  replayLandmarkFrames?: true;
   materialize?: (runtime: EngineRuntime) => Promise<void>; accept?: (runtime: EngineRuntime) => Promise<void> }): EngineRecipe {
   return async runtime => {
     if(args.currentLocationsRepair)runtime=withLocalSettledMedia(args.currentLocationsRepair,runtime);
@@ -554,6 +556,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(authority.savedPageRecoveryPolicy && authority.pageRedrawRecoveryPolicy ? { pageRedraw: authority.pageRedrawRecoveryPolicy } : {}),
         ...(authority.landmarkReviewCatalogue ? { landmarkReviewCatalogue: authority.landmarkReviewCatalogue } : {}),
         ...(landmarkReview ? { landmarkReviewContinuation: { pageNumber: landmarkReview.pageNumber, candidateSha: landmarkReview.candidateSha } } : {}),
+        ...(args.replayLandmarkFrames ? { replayLandmarkFrames: true as const } : {}),
         ...(authority.coverCameraRecoveryPolicy ? { coverCameraRecovery: authority.coverCameraRecoveryPolicy } : {}),
         ...(coverParentHold ? { coverContinuation: coverParentHold } : {}),
         ...(spentReviewReasks===undefined?{}:{spentReviewReasks}),

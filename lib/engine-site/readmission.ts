@@ -10,6 +10,7 @@ import { enginePictureBookReview } from './current-engine-policy';
 import { HOSTED_LOCATIONS_REPAIR_PARENT } from './hosted-locations-policy';
 import { HOSTED_ENTITIES_REPAIR_PARENT } from './hosted-entities-policy';
 import { createEngineNativeRecipe } from './native-recipe';
+import { landmarkReviewReceiptStep } from './landmark-review-continuation-policy';
 import { engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import { engineCallAuthorityDigest, readEngineCallResult } from './order-meter';
@@ -66,7 +67,8 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
   privatePhoto?: { db: PrismaClient; storage: EnginePrivateStorage },initialPreparation?:AdmittedEngineInitialPreparation,childBindingPreparation?:AdmittedEngineChildBindingPreparation,locationsRepairPreparation?:AdmittedEngineLocationRepairPreparation,locationsV2RepairPreparation?:AdmittedEngineLocationV2RepairPreparation,entitiesContinuation?:LocalEntitiesPreparation) {
   const checkpoint = structuredClone(context.checkpoint);
   const cover = checkpoint.authority.coverContinuation;
-  checkpoint.phase = entitiesContinuation || cover ? 'native' : 'story';
+  const landmark = checkpoint.authority.landmarkReviewContinuation;
+  checkpoint.phase = entitiesContinuation || cover || landmark ? 'native' : 'story';
   const denied = (): never => engineSiteFail('engine_readmission_dispatch_forbidden');
   if (!privatePhoto && context.snapshot.appearance.kind !== 'description') engineSiteFail('engine_readmission_private_photo_required');
   const db = privatePhoto?.db ?? new Proxy({}, { get: denied }) as PrismaClient;
@@ -88,8 +90,10 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
   const runtime: EngineRuntime = {
     checkpoint, signal: new AbortController().signal, check() {}, result,
     async load(name) {
-      if (name === 'prepared_source' && !entitiesContinuation && !cover) return null;
+      if (name === 'prepared_source' && !entitiesContinuation && !cover && !landmark) return null;
       if (name === 'native_page_0' && cover) return null;
+      // Reconstruct the carried prefix and the recovered frame from their exact archived wires, including the cover's recheck.
+      if (landmark && /^native_page_[0-8]$/.test(name)) return null;
       // Reconstruct the recovered review from both receipts, starting at the first frame that used a re-ask.
       const frame = checkpoint.authority.savedPageRecoveryPolicy && /^native_page_([0-8])$/.exec(name);
       if (frame && [0, 1].some(attempt => checkpoint.calls[`page_${frame[1]}_${attempt}_qa2`])) return null;
@@ -138,6 +142,7 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
   };
   await createEngineNativeRecipe({ db, storage, snapshot: context.snapshot,initialPreparation,childBindingPreparation,locationsRepairPreparation,locationsV2RepairPreparation,
     ...(entitiesContinuation&&entitiesContinuation.boundary!=='entities'?{currentLocationsRepair:entitiesContinuation}:{}),
+    ...(landmark ? { replayLandmarkFrames: true as const } : {}),
     ports: { fetch: denied, openAIKey: denied, anthropicKey: denied, image: denied } })(runtime);
   if (!final || (final as SavedPage[]).length !== 9) engineSiteFail('engine_readmission_incomplete');
   const prepared = await load('prepared_source') as any, childUrl = `data:image/png;base64,${prepared.childB64}`;
@@ -158,7 +163,9 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       if (!image.usable || image.model !== (checkpoint.authority.imageModelPolicy?.model ?? 'gpt-image-2') || typeof rawImage.data?.[0]?.b64_json !== 'string' ||
           rawImage.data[0].b64_json !== output.b64 || assetBytesSha256(Buffer.from(output.b64, 'base64')) !== attempt.candidate.imageSha ||
           auditionUsageCost(rawImage.usage, 'image') !== image.estimatedMicroUsd) engineSiteFail('engine_readmission_image_changed');
-      const qaStep = `${step}_${attempt.reviewReask ? 'qa2' : 'qa'}`;
+      // An unusable semantic recheck is replayed above, but the attempt still carries its original valid assessment.
+      const acceptedRecheck = attempt.reviewReask && attempt.reviewReask.recoveryError === undefined;
+      const qaStep = landmarkReviewReceiptStep(`${step}_${acceptedRecheck ? 'qa2' : 'qa'}`, landmark?.pageNumber);
       const oldQa = archived(qaStep);
       const qa = oldQa?.result ?? await result(qaStep), rawQa = qa.raw as any;
       const claim = checkpoint.calls[qaStep], request = oldQa?.request ?? await readJson(claim.requestAssetId);

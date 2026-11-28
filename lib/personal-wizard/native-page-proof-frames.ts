@@ -81,17 +81,20 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   exhaustedFrameEdit?:ExhaustedFrameEdit;usedCurrentCorrection?:(page:number,attempt:number)=>boolean;
   pageRetryPolicy?: typeof BOUND_PAGE_RETRY_POLICY; savedPageRecovery?: typeof SAVED_PAGE_RECOVERY; pageRedraw?: typeof PAGE_REDRAW_RECOVERY;
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE; landmarkReviewContinuation?: LandmarkReviewContinuation;
+  replayLandmarkFrames?: true;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold }){
   if(!args)fail('page_proof_scope');
-  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,...base}=args;
+  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,replayLandmarkFrames,...base}=args;
   if (savedPageRecovery !== undefined && (savedPageRecovery !== SAVED_PAGE_RECOVERY || pageRetryPolicy !== BOUND_PAGE_RETRY_POLICY))
     fail('page_proof_scope');
   if (pageRedraw !== undefined && (pageRedraw !== PAGE_REDRAW_RECOVERY || savedPageRecovery !== SAVED_PAGE_RECOVERY)) fail('page_proof_scope');
   if (landmarkReviewCatalogue !== undefined && (landmarkReviewCatalogue !== LANDMARK_REVIEW_CATALOGUE || !savedPageRecovery)) fail('page_proof_scope');
-  if (landmarkReviewContinuation && (!landmarkReviewCatalogue || coverContinuation || !resumePages ||
+  if (replayLandmarkFrames !== undefined && (replayLandmarkFrames !== true || !landmarkReviewContinuation || resumePages))
+    fail('page_proof_scope');
+  if (landmarkReviewContinuation && (!landmarkReviewCatalogue || coverContinuation ||
       !Number.isInteger(landmarkReviewContinuation.pageNumber) || landmarkReviewContinuation.pageNumber < 1 || landmarkReviewContinuation.pageNumber > 8 ||
       !/^[a-f0-9]{64}$/.test(landmarkReviewContinuation.candidateSha) ||
-      Object.keys(resumePages).length < landmarkReviewContinuation.pageNumber)) fail('page_proof_scope');
+      (!replayLandmarkFrames && Object.keys(resumePages ?? {}).length < landmarkReviewContinuation.pageNumber))) fail('page_proof_scope');
   if ((coverCameraRecovery !== undefined || coverContinuation) &&
       (coverCameraRecovery !== COVER_CAMERA_RECOVERY || savedPageRecovery !== SAVED_PAGE_RECOVERY))
     fail('page_proof_scope');

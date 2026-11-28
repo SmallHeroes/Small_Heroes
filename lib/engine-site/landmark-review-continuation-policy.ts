@@ -5,6 +5,8 @@ export const LANDMARK_REVIEW_CONTINUATION_KIND = 'engine_site_landmark_review_co
 export const landmarkReviewContinuationKey = (orderId: string) => `engine-site/v1/${orderId}/landmark-review-continuation`;
 export const LANDMARK_REVIEW_RETIRED_STEP = 'page_0_1_qa2';
 export const landmarkReviewSuccessorStep = (page: number) => `catalogue_page_${page}_qa`;
+export const landmarkReviewReceiptStep = (step: string, recoveredPage?: number) =>
+  recoveredPage !== undefined && step === `page_${recoveredPage}_0_qa` ? landmarkReviewSuccessorStep(recoveredPage) : step;
 
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/);

@@ -3415,6 +3415,23 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(drawn(next.h)).not.toContain('page_0_0');
     });
 
+    it('reconstructs the cover recheck only in recorded replay of the landmark continuation', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      const continuation = { ...input, ...recoveryOptions, landmarkReviewCatalogue: LANDMARK_REVIEW_CATALOGUE,
+        landmarkReviewContinuation: { pageNumber: 1, candidateSha: image('page_1_0').imageSha } };
+      await expect(runNativeBookFrames(continuation)).rejects.toThrow('page_proof_scope');
+      expect(drawn(h)).toEqual([]);
+
+      const book = await runNativeBookFrames({ ...continuation, replayLandmarkFrames: true, judge: async (...args) => {
+        const reply = await input.judge(...args);
+        return args[0] === 'page_0_0_qa' ? findingReply(reply, 'uncertain') : reply;
+      } });
+      expect(book.status).toBe('qa_supported_audition');
+      expect(judged(h).slice(0, 4)).toEqual(['page_0_0_qa', 'page_0_0_qa2', 'page_1_0_qa', 'page_2_0_qa']);
+      expect(h.contexts.get('page_0_0_qa2')).not.toHaveProperty('landmarkReviewCatalogue');
+      expect(h.contexts.get('page_1_0_qa')).toHaveProperty('landmarkReviewCatalogue', LANDMARK_REVIEW_CATALOGUE);
+    });
+
     it('draws a new cover view in the existing correction slot for a confirmed cover scene defect', async () => {
       const { h, input } = await proofInput(within, BOOK);
       const result = await runNativeBookFrames({ ...input, ...recoveryOptions, coverCameraRecovery: COVER_CAMERA_RECOVERY,
