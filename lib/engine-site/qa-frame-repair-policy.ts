@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { closedContainerIdsSchema } from '@/lib/personal-wizard/frame-continuity';
-import { frameSweepRowSchema, frameSweepRowsSchema } from '@/lib/personal-wizard/frame-review-sweep';
+import { frameSweepRowSchema, frameSweepRowsSchema, type FrameSweepRow } from '@/lib/personal-wizard/frame-review-sweep';
+import { PAGE_CHILD_RESEMBLANCE_MIN_THRESHOLD } from '@/lib/generation-pipeline/page-child-resemblance-vision';
 
 export const QA_FRAME_REPAIR_COMPLETE = 'engine_qa_frame_repair_complete';
 export const QA_FRAME_REPAIR_BOOK = 'qa_frame_repair_book';
@@ -45,6 +46,17 @@ export function qaFrameRepairTargetSteps(t: QaFrameRepairTarget) {
 }
 export const qaFrameRepairAllowsStep = (repair: QaFrameRepair, pending: string) =>
   repair.targets.some(t => qaFrameRepairTargetSteps(t).includes(pending));
+
+export function qaFrameRepairCanDisplay(target: QaFrameRepairTarget, row: FrameSweepRow) {
+  const [review] = row.attempts;
+  return row.pageNumber === target.pageNumber && !row.withheld && !!row.image &&
+    row.image.imageName === `${qaFrameRepairStem(target)}.png` && row.attempts.length === 1 &&
+    review.status === row.status && review.attempt === target.attempt && review.imageSha === row.image.imageSha &&
+    review.identityVerified === true && (review.identityScore ?? 0) >= PAGE_CHILD_RESEMBLANCE_MIN_THRESHOLD &&
+    !review.findings.some(finding => finding.impact === 'identity' || finding.impact === 'safety') &&
+    (target.action === 'review_saved' ? row.image.imageSha === target.candidateSha && row.contextSha === target.contextSha &&
+      ['qa_supported', 'held'].includes(row.status) : row.image.imageSha !== target.candidateSha && row.status === 'qa_supported');
+}
 
 type Slot = { id: string; maximumMicroUsd: number };
 /** Slots on the original meter are retained. A requested third draw uses one unused correction of a non-target frame. */

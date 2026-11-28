@@ -14,6 +14,7 @@ export const frameSweepRowSchema = z.object({
   ]),
   attempts: z.array(z.object({ attempt: z.number().int().min(0).max(2), status: z.string().max(40),
     error: z.string().max(160).optional(), imageSha: sha.nullable(), identityScore: z.number().min(0).max(1).nullable(),
+    identityVerified: z.boolean().optional(),
     findings: z.array(observation).max(300) }).strict()).min(1).max(3),
 }).strict().refine(row => (!row.image || row.image.imageName.startsWith(`page_${row.pageNumber}_`) &&
   row.attempts.some(attempt => row.image!.imageName === `page_${row.pageNumber}_${attempt.attempt}.png` && attempt.imageSha === row.image!.imageSha)) &&

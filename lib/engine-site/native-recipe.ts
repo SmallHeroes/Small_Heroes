@@ -556,7 +556,8 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
             ? { version: authority.savedPageRecoveryPolicy, canReask: () => false } : undefined,
           originalContext: (page, predecessor) => auditionPageContext(book,
             currentPersonalStoryboardFrame(book, prepared.review, page, current).context, page, restored.source.companionDescription,
-            references, refs, predecessor, LANDMARK_DESIGN_HEAD_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION, true,
+            references, refs, page > 1 && book.sequence.pages[page - 1].sceneId === book.sequence.pages[page - 2].sceneId ? predecessor : null,
+            LANDMARK_DESIGN_HEAD_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION, true,
             undefined, openingState, authority.landmarkReviewCatalogue) });
         await runtime.save(QA_FRAME_REPAIR_NATIVE, result);
         await runtime.advance('materialize');

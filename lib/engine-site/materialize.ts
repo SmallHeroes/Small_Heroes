@@ -16,9 +16,8 @@ import { callEngineNarration,validateEngineNarrationAudio, type EngineNarrationP
 import { buildEngineBookPdf } from './book-pdf';
 import { FRAME_REVIEW_SWEEP, frameSweepRowsSchema } from '@/lib/personal-wizard/frame-review-sweep';
 import { QA_FRAME_SWEEP_BOOK, QA_FRAME_SWEEP_COMPLETE, QA_FRAME_SWEEP_NATIVE } from './qa-frame-sweep-policy';
-import { QA_FRAME_REPAIR_BOOK, QA_FRAME_REPAIR_COMPLETE, QA_FRAME_REPAIR_NATIVE, qaFrameRepairResultSchema, qaFrameRepairStem } from './qa-frame-repair-policy';
+import { QA_FRAME_REPAIR_BOOK, QA_FRAME_REPAIR_COMPLETE, QA_FRAME_REPAIR_NATIVE, qaFrameRepairCanDisplay, qaFrameRepairResultSchema, qaFrameRepairStem } from './qa-frame-repair-policy';
 import { canonicalHash } from '@/lib/canonical-json';
-import { PAGE_CHILD_RESEMBLANCE_MIN_THRESHOLD } from '@/lib/generation-pipeline/page-child-resemblance-vision';
 
 const assetRef = z.object({ assetId: z.string().uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export const engineMaterializedBookSchema = z.object({ version: z.literal('engine-site-reader/v1'), manifest: engineBookManifestSchema,
@@ -66,9 +65,8 @@ export function validateQaFrameRepairBook(runtime: Pick<EngineRuntime, 'checkpoi
       engineSiteFail('engine_qa_frame_repair_manifest_changed');
     if (canonicalHash(row) === canonicalHash(oldRow)) {
       if (canonicalHash(page.image) !== canonicalHash(previous.image)) engineSiteFail('engine_qa_frame_repair_manifest_changed');
-    } else if (!renewed || canonicalHash(row) !== canonicalHash(renewed) || page.image.sha256 !== row.image?.imageSha || row.withheld ||
-        row.status !== 'qa_supported' && !(target?.action === 'review_saved' && row.status === 'held' &&
-          (row.attempts[0].identityScore ?? 0) >= PAGE_CHILD_RESEMBLANCE_MIN_THRESHOLD))
+    } else if (!target || !renewed || canonicalHash(row) !== canonicalHash(renewed) || page.image.sha256 !== row.image?.imageSha ||
+        !qaFrameRepairCanDisplay(target, row))
       engineSiteFail('engine_qa_frame_repair_manifest_changed');
   }
   return { ...record, book };

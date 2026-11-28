@@ -167,6 +167,7 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       {data.repairReviews?.filter(repair => repair.pageNumber === row.pageNumber).map(repair => <details key={repair.pageNumber}>
         <summary>תוצאת התיקון האחרון</summary>
         {repair.attempts.map(attempt => <div key={attempt.attempt}>
+          {attempt.identityVerified === false && attempt.identityScore !== null && <p>בדיקת זהות הדמות לא עברה.</p>}
           {attempt.error && <p dir="ltr"><bdi>{attempt.error}</bdi></p>}
           {attempt.findings.map((finding, index) => <p key={index}><bdi>{finding.note}</bdi></p>)}
         </div>)}

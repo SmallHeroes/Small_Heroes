@@ -743,12 +743,13 @@ export type FrameSweepControl = {
   load(name: string): Promise<unknown | null>;
   restore(image: AuditionImage): Promise<AuditionImage>;
 };
-export function frameSweepRow(pageNumber: number, contextSha: string, attempts: AuditionAttempt[], selected: AuditionAttempt): FrameSweepRow {
+export function frameSweepRow(pageNumber: number, contextSha: string, attempts: AuditionAttempt[], selected: AuditionAttempt, recordIdentity?: true): FrameSweepRow {
   const withheld = !selected.candidate || !selected.assessment || selected.assessment.safetyBlocked;
   return frameSweepRowSchema.parse({
     pageNumber, contextSha, image: selected.candidate, withheld, status: selected.status,
     attempts: attempts.map(a => ({ attempt: a.attempt, status: a.status, ...(a.error ? { error: a.error } : {}),
       imageSha: a.candidate?.imageSha ?? null, identityScore: a.identity?.resemblanceScore ?? null,
+      ...(recordIdentity ? { identityVerified: identityPassed(a.identity) } : {}),
       findings: (a.assessment?.findings ?? []).map(({ requirement, impact, verdict, note }) =>
         ({ requirement: requirement.slice(0, 160), impact, verdict, note: note.slice(0, 1200) })) })),
   });

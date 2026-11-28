@@ -36,6 +36,8 @@ import { QA_FRAME_SWEEP_BOOK, QA_FRAME_SWEEP_COMPLETE, QA_FRAME_SWEEP_RECORD } f
 import { readQaFrameSweepRecord } from '../qa-frame-sweep-record';
 import { activateQaFrameRepair } from '../qa-frame-repair-continuation';
 import { readQaFrameRepairRecord } from '../qa-frame-repair-record';
+import { qaFrameRepairCanDisplay, type QaFrameRepairTarget } from '../qa-frame-repair-policy';
+import type { FrameSweepRow } from '@/lib/personal-wizard/frame-review-sweep';
 import { FRAME_REVIEW_SWEEP } from '@/lib/personal-wizard/frame-review-sweep';
 import { validateQaFrameSweepBook } from '../materialize';
 import { engineFamilyBookReady, engineQaCanReadFrameSweep, loadEngineReaderBook } from '../reader';
@@ -610,4 +612,23 @@ it.each(['same', 'unusable', 'different', 'foreign', 'missing', 'sweep', 'repair
   }
   expect((await reserveEngineCall(s.db, { authority: successor.authority, call: fresh })).dispatchGranted).toBe(false);
   expect(await inspectEngineOrderMeter(s.db, successor.authority)).toMatchObject({ logicalCalls: 20, pendingCalls: 1, knownEstimateMicroUsd: 1211 });
+});
+
+it('requires categorical identity and the exact saved candidate before showing a re-reviewed hold', () => {
+  const candidateSha = 'a'.repeat(64), contextSha = 'b'.repeat(64);
+  const target: QaFrameRepairTarget = { action: 'review_saved', pageNumber: 3, attempt: 0, candidateSha, contextSha,
+    reviewError: 'audition_review_landmark_topology' };
+  const row: FrameSweepRow = { pageNumber: 3, status: 'held', withheld: false, contextSha, image: { imageName: 'page_3_0.png', imageSha: candidateSha },
+    attempts: [{ attempt: 0, status: 'held', imageSha: candidateSha, identityScore: 1, identityVerified: false,
+      findings: [{ requirement: 'scene_plan', impact: 'story', verdict: 'defect', note: 'Visible geometry is imprecise.' }] }] };
+  expect(qaFrameRepairCanDisplay(target, row)).toBe(false);
+  delete row.attempts[0].identityVerified;
+  expect(qaFrameRepairCanDisplay(target, row)).toBe(false);
+  row.attempts[0].identityVerified = true;
+  expect(qaFrameRepairCanDisplay(target, row)).toBe(true);
+  expect(qaFrameRepairCanDisplay(target, { ...row, contextSha: 'c'.repeat(64) })).toBe(false);
+  row.attempts[0].findings[0].impact = 'identity';
+  expect(qaFrameRepairCanDisplay(target, row)).toBe(false);
+  row.attempts[0].findings[0].impact = 'safety';
+  expect(qaFrameRepairCanDisplay(target, row)).toBe(false);
 });

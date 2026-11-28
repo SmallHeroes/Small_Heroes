@@ -1,7 +1,6 @@
 import 'server-only';
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
-import { PAGE_CHILD_RESEMBLANCE_MIN_THRESHOLD } from '@/lib/generation-pipeline/page-child-resemblance-vision';
 import { previewQualityContextSha } from '@/lib/local-preview-quality';
 import type { BookDesignReferenceRole } from '@/lib/generate-image';
 import type { AuditionImage } from '@/lib/personal-wizard/simple-book-illustrations';
@@ -13,7 +12,7 @@ import type { EngineRuntime } from './durable-worker';
 import { assetBytesSha256 } from './private-assets';
 import { validateQaFrameSweepBook } from './materialize';
 import { QA_FRAME_SWEEP_BOOK } from './qa-frame-sweep-policy';
-import { qaFrameRepairResultSchema, qaFrameRepairStem, type QaFrameRepair } from './qa-frame-repair-policy';
+import { qaFrameRepairCanDisplay, qaFrameRepairResultSchema, qaFrameRepairStem, type QaFrameRepair } from './qa-frame-repair-policy';
 
 type FrameContext = ReturnType<typeof auditionPageContext>;
 type Judge = Parameters<typeof judgeReviewedAuditionCandidate>[0];
@@ -108,10 +107,9 @@ export async function runQaFrameRepair(args: {
         pictureBookReview: args.pictureBookReview, savedPageRecovery: args.savedPageRecovery,
         ...(t.action === 'review_saved' ? { savedReviewRecheck: true as const } : {}) });
     }
-    const outcome = frameSweepRow(t.pageNumber, contextSha, [result], result);
+    const outcome = frameSweepRow(t.pageNumber, contextSha, [result], result, true);
     reviews.push(outcome);
-    if (outcome.status === 'qa_supported' || t.action === 'review_saved' && !outcome.withheld && outcome.status === 'held' &&
-        (outcome.attempts[0].identityScore ?? 0) >= PAGE_CHILD_RESEMBLANCE_MIN_THRESHOLD) selected[t.pageNumber] = outcome;
+    if (qaFrameRepairCanDisplay(t, outcome)) selected[t.pageNumber] = outcome;
   }
   return qaFrameRepairResultSchema.parse({ report: frameSweepRowsSchema.parse(selected), reviews });
 }
