@@ -5,7 +5,7 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
 import { authorityDigest, engineOrderAuthoritySchema, engineQualityHoldDomain, engineSiteFail, EngineSiteError, type EngineOrderAuthority } from './contract';
 import {
-  engineCallAuthorityDigest, hasEngineCallClaim, inspectEngineOrderMeter, readEngineCallPending, readEngineCallPendingLocked,
+  engineCallAuthorityDigest, hasEngineCallClaim, inspectEngineOrderMeter, isCarriedEngineCall, readEngineCallPending, readEngineCallPendingLocked,
   readEngineCallResult, readEngineCallResultLocked,
   recordEngineCallPending, reserveEngineCall, settleEngineCall, type EngineCall,
 } from './order-meter';
@@ -37,6 +37,7 @@ const checkpointSchema = z.object({
   version: z.literal('engine-site-job/v1'), authority: engineOrderAuthoritySchema,
   storyParentAuthority: engineOrderAuthoritySchema.optional(),
   coverParentAuthority: engineOrderAuthoritySchema.optional(),
+  appearanceParentAuthority: engineOrderAuthoritySchema.optional(),
   ownerId: z.string().min(1), draftId: z.string().min(1), snapshotSha256: z.string().length(64),
   phase: z.enum(['story', 'native', 'materialize', 'accept', 'held', 'operator', 'done']),
   progressAt: z.number().int().positive().optional(),
@@ -51,7 +52,7 @@ const checkpointSchema = z.object({
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
   outputs: z.record(z.string().uuid()), waiting: z.object({ step: z.string(), requiredMs: z.number() }).strict().nullable(),
-}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority }, ctx) => {
+}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority }, ctx) => {
   if (authority.storyContinuation ? !storyParentAuthority || storyParentAuthority.storyContinuation ||
       storyParentAuthority.orderId !== authority.orderId ||
       authorityDigest(storyParentAuthority) !== authority.storyContinuation.parentAuthoritySha256 : storyParentAuthority !== undefined)
@@ -61,6 +62,10 @@ const checkpointSchema = z.object({
       authorityDigest(coverParentAuthority) !== authority.coverContinuation.parentAuthoritySha256
     : coverParentAuthority !== undefined)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['coverParentAuthority'], message: 'cover_continuation_parent_changed' });
+  if (authority.appearanceContinuation ? !appearanceParentAuthority || appearanceParentAuthority.appearanceContinuation ||
+      appearanceParentAuthority.orderId !== authority.orderId ||
+      authorityDigest(appearanceParentAuthority) !== authority.appearanceContinuation.parentAuthoritySha256 : appearanceParentAuthority !== undefined)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['appearanceParentAuthority'], message: 'appearance_continuation_parent_changed' });
 });
 export type EngineCheckpoint = z.infer<typeof checkpointSchema>;
 export type EngineProviderResult = { output: unknown; raw: unknown; estimatedMicroUsd: number | null;
@@ -227,9 +232,9 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       await fence();
       const recorded = await readEngineCallResult(db, authority, step);
       if (!recorded?.completed || !recorded.privateResultAssetId || recorded.estimatedMicroUsd === null) engineSiteFail('engine_worker_result_unavailable');
-      if (authority.coverContinuation?.historicalSteps.includes(step) &&
+      if (isCarriedEngineCall(authority, step) &&
           (checkpoint.calls[step]?.resultAssetId !== recorded.privateResultAssetId || checkpoint.calls[step]?.wireSha256 !== recorded.wireSha256))
-        engineSiteFail('engine_cover_continuation_history_changed');
+        engineSiteFail(authority.coverContinuation ? 'engine_cover_continuation_history_changed' : 'engine_appearance_continuation_history_changed');
       const saved = await readJson(recorded.privateResultAssetId);
       if (valueHash(saved) !== recorded.receiptSha256 || saved.wireSha256 !== recorded.wireSha256 || !saved.completed)
         engineSiteFail('engine_worker_result_changed');
@@ -259,10 +264,11 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         engineSiteFail('engine_worker_response_wait_policy_changed');
       const prior = checkpoint.calls[step];
       if (prior && prior.wireSha256 !== wireSha256) engineSiteFail('engine_worker_call_changed');
-      if (authority.coverContinuation?.historicalSteps.includes(step)) {
-        if (!prior?.settled || !prior.resultAssetId || !plan.admitSaved) engineSiteFail('engine_cover_continuation_history_changed');
+      if (isCarriedEngineCall(authority, step)) {
+        const changed = authority.coverContinuation ? 'engine_cover_continuation_history_changed' : 'engine_appearance_continuation_history_changed';
+        if (!prior?.settled || !prior.resultAssetId || !plan.admitSaved) engineSiteFail(changed);
         const result = await runtime.result(step);
-        if (!result.usable) engineSiteFail('engine_cover_continuation_history_changed');
+        if (!result.usable) engineSiteFail(changed);
         await plan.admitSaved(result);
         return result;
       }

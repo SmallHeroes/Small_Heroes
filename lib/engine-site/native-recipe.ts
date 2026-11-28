@@ -1,6 +1,7 @@
 import 'server-only';
 import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, SAVED_PAGE_HOLD_OUTPUT, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { coverPlanningAuthority } from './cover-continuation-record';
+import { APPEARANCE_REPLACEMENTS } from './appearance-continuation-policy';
 import { readFileSync } from 'fs';
 import { createHash } from 'crypto';
 import sharp from 'sharp';
@@ -147,6 +148,16 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
   return async runtime => {
     if(args.currentLocationsRepair)runtime=withLocalSettledMedia(args.currentLocationsRepair,runtime);
     const { snapshot, ports } = args, authority = runtime.checkpoint.authority;
+    if (authority.appearanceContinuation) {
+      if (snapshot.appearance.kind !== 'description') engineSiteFail('engine_appearance_continuation_scope');
+      const original = runtime;
+      runtime = { ...original, call(plan) {
+        const step = Object.prototype.hasOwnProperty.call(APPEARANCE_REPLACEMENTS, plan.call.step)
+          ? APPEARANCE_REPLACEMENTS[plan.call.step] : undefined;
+        if (!step) return original.call(plan);
+        return original.call({ ...plan, call: { ...plan.call, step } });
+      } };
+    }
     const pictureBook = enginePictureBookReview(authority);
     const boundPageRetry = usesBoundPageRetry(authority);
     const recovery = args.currentLocationsRepair ? localMediaRecovery(args.currentLocationsRepair) : undefined;

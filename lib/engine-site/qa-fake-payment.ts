@@ -8,6 +8,7 @@ import { assertEnginePrivateDatabase } from './private-assets';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaFakePaymentId, engineQaScope, isEngineQaOrder } from './qa-order-policy';
 import { readStoryContinuationRecord } from './story-continuation-record';
 import { readCoverContinuationRecord } from './cover-continuation-record';
+import { readAppearanceContinuationRecord } from './appearance-continuation-record';
 
 const QUEUE_PAYMENT_KIND = 'engine_site_qa_queue_payment_v1';
 const queuePaymentKey = (orderId: string) => `engine-site/v1/${orderId}/qa-queue-payment`;
@@ -23,6 +24,12 @@ export async function originalEngineQaQueuePayment(db: Pick<PrismaClient, 'atomi
 }
 
 export async function matchesEngineQaQueuePayment(db: Pick<PrismaClient, 'atomicOperationReceipt'>, orderId: string, dispatch: EngineQaQueueBinding | null) {
+  const appearance = await readAppearanceContinuationRecord(db, orderId);
+  if (appearance) {
+    if (!dispatch || canonicalHash(appearance.dispatch) !== canonicalHash(dispatch)) return false;
+    const payment = await originalEngineQaQueuePayment(db, orderId);
+    return !!payment && canonicalHash(payment) === appearance.authority.appearanceContinuation!.originalPaymentSha256;
+  }
   const cover = await readCoverContinuationRecord(db, orderId);
   if (cover) {
     if (!dispatch || canonicalHash(cover.dispatch) !== canonicalHash(dispatch)) return false;

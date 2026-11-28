@@ -10,7 +10,7 @@ import {
 import { storyboardRepairFindings, type StoryboardRepairFinding } from '@/lib/personal-wizard/storyboard-repair';
 import type { CalibrationIssue } from '@/lib/personal-wizard/storyboard-calibration';
 import type { StoryboardReviewIssue } from '@/lib/personal-wizard/storyboard-review-impact';
-import { ENGINE_STORYBOARD_HELD } from './contract';
+import { ENGINE_STORYBOARD_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED } from './contract';
 import { CUSTOMER_STORYBOARD_REPAIR_STEPS } from './current-engine-policy';
 import { parseEngineCheckpoint, type EngineProviderResult } from './durable-worker';
 import { engineCallAuthorityDigest, readEngineCallResult } from './order-meter';
@@ -18,10 +18,12 @@ import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets
 import type { EnginePrivateStorage } from './private-storage';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope } from './qa-order-policy';
 import { ENGINE_BOUND_REPAIR_REVIEW_STEP, ENGINE_BOUND_REVIEW_STEP } from './storyboard-binding-policy';
+import { APPEARANCE_CONTINUATION_SLOTS } from './appearance-continuation-policy';
 
 const steps = [
   'initial_storyboard_review', ...CUSTOMER_STORYBOARD_REPAIR_STEPS.map(step => step + '_review'),
   'prep_storyboard_0_review', ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP,
+  APPEARANCE_CONTINUATION_SLOTS.initial_storyboard_review, APPEARANCE_CONTINUATION_SLOTS.prep_child_bound_review,
 ];
 
 const archivedReview = z.union([
@@ -102,7 +104,7 @@ export async function readQaSettledResult(db: PrismaClient, storage: () => Engin
 /** An operator's view of the existing receipts, using the same finding projection as the repair input. */
 export async function readQaStoryboardReviews(db: PrismaClient, storage: () => EnginePrivateStorage,
   orderId: string, actorId: string, origin: string): Promise<QaStoryboardReview[] | undefined> {
-  const cp = await qaHeldOperatorCheckpoint(db, orderId, actorId, origin, [ENGINE_STORYBOARD_HELD]);
+  const cp = await qaHeldOperatorCheckpoint(db, orderId, actorId, origin, [ENGINE_STORYBOARD_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED]);
   if (!cp) return;
   return Promise.all(steps.filter(step => cp.calls[step]).map(async step => {
     const output = await readQaSettledOutput(db, storage, orderId, cp, step);

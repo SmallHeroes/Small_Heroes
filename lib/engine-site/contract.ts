@@ -25,8 +25,11 @@ import { COVER_CONTINUATION_PARENT_STEPS, COVER_CONTINUATION_STEPS, coverContinu
 import { ENGINE_STORY_REPAIR_SLOTS } from './story-content-repair-policy';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
+import { appearanceContinuationAuthoritySchema, APPEARANCE_CLOSED_SLOTS, APPEARANCE_PARENT_STEPS,
+  APPEARANCE_REPLACEMENTS, APPEARANCE_NEW_STEPS } from './appearance-continuation-policy';
 
 export const ENGINE_SITE_PROTOCOL = 'engine-site/v1' as const;
+export const STORYBOARD_APPEARANCE_SOURCE = 'storyboard-appearance-source/v1' as const;
 export const ENGINE_STORYBOARD_HELD = 'engine_storyboard_held' as const;
 /** A saved story reading holds the text: replaying the same receipts reaches the same decision. */
 export const ENGINE_STORY_READING_HELD = 'engine_story_reading_held' as const;
@@ -106,6 +109,7 @@ export const engineOrderAuthoritySchema = z.object({
   storyContentRepairPolicy: storyContentRepairPolicySchema.optional(),
   storyContinuation: storyContinuationAuthoritySchema.optional(),
   coverContinuation: coverContinuationAuthoritySchema.optional(),
+  appearanceContinuation: appearanceContinuationAuthoritySchema.optional(),
   storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
   savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: such holds park. */
@@ -117,6 +121,8 @@ export const engineOrderAuthoritySchema = z.object({
   storyboardRequirementShapePolicy: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: a refused planner answer stops for the operator. */
   storyboardRefusalRepairPolicy: z.literal(STORYBOARD_REFUSAL_REPAIR_VERSION).optional(),
+  /** Include a description-only child's order-bound appearance in the storyboard planner and reviewer. */
+  storyboardAppearanceSource: z.literal(STORYBOARD_APPEARANCE_SOURCE).optional(),
   /** Opus author through Message Batches (polled across invocations). Only within the current customer bundle. */
   authorTransport: z.literal(ENGINE_AUTHOR_BATCH).optional(),
   sourceRevision: z.string().regex(/^[a-f0-9]{40}$/),
@@ -152,6 +158,7 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyComparisonPolicy'], message: 'story_comparison_current_engine_only' });
   if (value.storyContentRepairPolicy && (!current || value.storyComparisonPolicy !== STORY_COMPARISON_IMPACT_V1 ||
       value.budget.maximumCalls < value.budget.steps.length || (value.storyContinuation ? STORY_CONTINUATION_STEPS : ENGINE_STORY_REPAIR_SLOTS).some(step =>
+        !(value.appearanceContinuation && APPEARANCE_CLOSED_SLOTS.includes(step.id)) &&
         !value.budget.steps.some(slot => slot.id === step.id && slot.maximumMicroUsd === step.maximumMicroUsd))))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyContentRepairPolicy'], message: 'story_content_repair_bundle_incomplete' });
   if (value.storyContinuation && (!current || value.storyContentRepairPolicy !== STORY_CONTENT_REPAIR_RANGE_POLICY ||
@@ -194,6 +201,18 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRequirementShapePolicy'], message: 'requirement_shape_current_engine_only' });
   if (value.storyboardRefusalRepairPolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRefusalRepairPolicy'], message: 'refusal_repair_current_engine_only' });
+  if (value.storyboardAppearanceSource !== undefined && !current)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardAppearanceSource'], message: 'appearance_source_current_engine_only' });
+  if (value.appearanceContinuation) {
+    const slots = new Map(value.budget.steps.map(slot => [slot.id, slot.maximumMicroUsd]));
+    if (!current || !value.storyboardAppearanceSource || value.storyContinuation || value.coverContinuation ||
+        value.budget.maximumCalls !== 121 || value.budget.maximumMicroUsd !== 12_000_000 || value.budget.steps.length !== 121 ||
+        APPEARANCE_CLOSED_SLOTS.some(step => slots.has(step)) || APPEARANCE_PARENT_STEPS.some(step => !slots.has(step)) ||
+        Object.entries(APPEARANCE_REPLACEMENTS).some(([base, next]) => !slots.has(next) || slots.get(base) !== slots.get(next)))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['appearanceContinuation'], message: 'appearance_continuation_bundle_incomplete' });
+  } else if (value.budget.steps.some(slot => APPEARANCE_NEW_STEPS.includes(slot.id))) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['appearanceContinuation'], message: 'appearance_continuation_slots_unbound' });
+  }
   if (value.hostedResponsesWaitPolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['hostedResponsesWaitPolicy'], message: 'hosted_wait_current_engine_only' });
   if (value.hostedLocationsRepairPolicy && (!current || !usesCorrectedLocationSpatialDirection(value) ||

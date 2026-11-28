@@ -68,6 +68,7 @@ type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];hol
   pageHold?: SavedPageHold;
   storyContinuationScope?: { firstPage: number; lastPage: number };
   coverContinuationAvailable?: boolean;
+  appearanceContinuationAvailable?: boolean;
   diagnosis?:StopDiagnosis|null;
   storyboardReviews?: QaStoryboardReview[]; storyReadings?: QaStoryReading[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
@@ -94,11 +95,16 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       .then(async r => { if (!r.ok) throw Error('denied'); setData(await r.json()); }).catch(() => { if (!abort.signal.aborted) setMessage('אין גישה לבדיקה, או שהספר טרם מוכן.'); });
     return () => abort.abort();
   }, [orderId]);
-  async function continueQualityHold(action: 'continue_story' | 'continue_cover') {
-    if (busy || data?.kind !== 'infrastructure' ||
-        !(action === 'continue_cover' ? data.coverContinuationAvailable : data.storyContinuationScope)) return;
+  async function continueQualityHold(action: 'continue_story' | 'continue_cover' | 'continue_appearance') {
+    if (busy || data?.kind !== 'infrastructure') return;
+    const available = { continue_cover: data.coverContinuationAvailable, continue_story: data.storyContinuationScope,
+      continue_appearance: data.appearanceContinuationAvailable };
+    if (!available[action]) return;
     setBusy(true);
-    setMessage(action === 'continue_cover' ? 'בודקים את הכריכה ואת הקבלות מההרצה הקודמת…' : 'בודקים את הטקסט ואת הקבלות מההרצה הקודמת…');
+    const messages = { continue_cover: 'בודקים את הכריכה ואת הקבלות מההרצה הקודמת…',
+      continue_story: 'בודקים את הטקסט ואת הקבלות מההרצה הקודמת…',
+      continue_appearance: 'בודקים את התיאור ואת הקבלות לפני המשך האיורים…' };
+    setMessage(messages[action]);
     try {
       const result = await fetch(`/api/engine-site/v1/review/${encodeURIComponent(orderId)}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }),
@@ -136,6 +142,9 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
   if(data?.kind==='infrastructure' && data.qualityHoldDomain==='storyboard')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
     <h1>{holdCopy?.title ?? 'לוח האיורים דורש בדיקה'}</h1>{notices}<p role="status">{message}</p>
     <p>{holdCopy?.reason ?? 'המנוע עצר בשלב לוח האיורים.'} חזרה על התוצאות השמורות תחזיר את אותה החלטה.</p>
+    {data.appearanceContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_appearance')}>
+      להתאים את הדמות לתיאור ולהמשיך את הספר
+    </button></p>}
     {data.storyboardReviews?.length ? data.storyboardReviews.map(({step, findings}, index, reviews) =>
       <details key={step} open={index===reviews.length-1}>
         <summary>{'ביקורת ' + (index+1) + ' מתוך ' + reviews.length}</summary>

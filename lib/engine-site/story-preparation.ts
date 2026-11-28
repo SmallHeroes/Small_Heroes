@@ -20,7 +20,7 @@ import { CausalHostError } from '@/scripts/personal-causal-trial-journal';
 import { STORYBOARD_REVIEW_CAPACITY } from '@/lib/personal-wizard/storyboard-review-capacity';
 import type { ExistingChildAppearance } from '@/lib/personal-wizard/existing-child-appearance';
 import { STORYBOARD_BOUND_REPAIR_VERSION, isRefusalRepair, isCompileRefusalCode, type StoryboardRepair, type AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
-import { EngineSiteError } from './contract';
+import { authorityDigest, EngineSiteError } from './contract';
 import { engineErrorChain, trustedIdentifier } from './failure-diagnosis';
 import { engineRefusalRepairAvailable, chainHasRefusalRepair, ENGINE_REFUSAL_REPAIR_STEP } from './storyboard-refusal-repair-policy';
 import { ENGINE_BOUND_REPAIR_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP } from './storyboard-binding-policy';
@@ -39,10 +39,13 @@ import {compactSchemaDefinitions} from '@/scripts/personal-opus-storyboard-trans
 import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD} from './local-trial-recovery-policy';
 import type {SimpleStoryboardDiagnosticCall} from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { enginePreparationContracts } from './storyboard-concurrency-policy';
+import { withStoryboardAppearanceSource } from './storyboard-appearance-source';
 import { isCurrentCustomerEngine, usesTypedCustomerCorrections } from './current-engine-policy';
 import { HISTORICAL_STORY_STEPS, STORY_CONTINUATION_EDITOR, STORY_CONTINUATION_READINGS, STORY_CONTINUATION_STEPS } from './story-continuation-policy';
+import { APPEARANCE_PARENT_STEPS } from './appearance-continuation-policy';
 
-export type StorySnapshot={request:ReviewedPersonalBookRequest;options:PersonalWizardOptions};
+export type StorySnapshot = { request: ReviewedPersonalBookRequest; options: PersonalWizardOptions;
+  appearance?: { kind: 'description'; description: string } | { kind: 'private_photo' } };
 export const engineStoryboardSupported=(status:string)=>['review_supported','review_supported_with_notes'].includes(status);
 /** Complete untruncated schema/source, bounded only for the explicit owner-test repair slot. */
 export function localInitialRepairBody(authority:EngineOrderAuthority,call:SimpleStoryboardDiagnosticCall,anyRepair:AnyStoryboardRepair|undefined,step='initial_storyboard_repair_1'){
@@ -95,7 +98,7 @@ export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:St
  const {source,outcomes} = runtime.checkpoint.authority.storyContinuation
    ? await readEngineStoryContinuation(runtime, snapshot, ports, db)
    : await readEngineStorySource(runtime, snapshot, ports).then(async original =>
-     await readEngineStoryRepair(runtime, snapshot, ports, original, db) ?? original);
+     runtime.checkpoint.authority.appearanceContinuation ? original : await readEngineStoryRepair(runtime, snapshot, ports, original, db) ?? original);
  // A settled answer the strict compiler refuses is the same decision on every replay: a quality hold, never an infrastructure retry.
  const readings=outcomes.map(outcome=>outcome.status==='admitted'?outcome.reading:engineSiteFail(ENGINE_STORY_READING_INVALID));
  if(readings.some(reading=>reading.findings.some(simpleStoryFindingIsMaterial)))engineSiteFail(ENGINE_STORY_READING_HELD);
@@ -107,6 +110,19 @@ export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:St
  * exactly where the recipe stops; the operator view replays the same function over the order's settled receipts.
  */
 export async function readEngineStorySource(runtime:EngineRuntime,snapshot:StorySnapshot,ports:EngineProviderPorts){
+ const { appearanceContinuation } = runtime.checkpoint.authority;
+ if (appearanceContinuation) {
+  const parent = runtime.checkpoint.appearanceParentAuthority;
+  if (!parent || authorityDigest(parent) !== appearanceContinuation.parentAuthoritySha256)
+   engineSiteFail('engine_appearance_continuation_parent_changed');
+  const successor = runtime;
+  runtime = { ...successor, checkpoint: { ...successor.checkpoint, authority: parent }, call(plan) {
+   const saved = successor.checkpoint.calls[plan.call.step];
+   if (!APPEARANCE_PARENT_STEPS.includes(plan.call.step) || !saved?.settled || !saved.resultAssetId)
+    engineSiteFail('engine_appearance_continuation_history_changed');
+   return successor.call(plan);
+  } };
+ }
  const authority=runtime.checkpoint.authority,seed=`engine-site-${authority.orderId}`;
  const simple=prepareSimpleStory(snapshot.request,snapshot.options,seed,SIMPLE_CHILD_MOMENTUM_EXPERIENCE);
  const records={} as Record<'author'|'editor',EngineProviderResult>;
@@ -362,7 +378,8 @@ export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:Sto
  let draft:unknown=null;
  const diagnostic=await runSimpleStoryboardDiagnostic({request:snapshot.request,writerResult:source,options:snapshot.options,signal:runtime.signal,
   ...enginePreparationContracts(runtime.checkpoint.authority),existingChildAppearance,...(anyRepair?{repair:anyRepair}:{}),reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
-  generate:async call=>{
+  generate:async original=>{
+   const call = withStoryboardAppearanceSource(original, runtime.checkpoint.authority, snapshot.appearance);
    if(call.stage==='review')planned.reviewed=true;
    const repairStep=prefix.replace('initial_repair_','initial_storyboard_repair_');
    const step=prefix==='initial'?(call.stage==='storyboard'?'initial_storyboard':'initial_storyboard_review'):

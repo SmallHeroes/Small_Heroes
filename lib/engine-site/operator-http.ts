@@ -8,7 +8,8 @@ import { engineFulfillmentEnabled, decideEngineBook, type EngineFulfillmentPorts
 import { readEngineLaunchPolicy, changeEngineLaunchPolicy } from './launch-policy';
 import { readEngineOperatorHistory } from './operator-review-store';
 import { operatorDecisionDigest, policyDigest } from './delivery-gate';
-import { identifierSchema, digestSchema, ENGINE_SAVED_PAGE_HELD, ENGINE_STORYBOARD_HELD, ENGINE_STORY_READING_HELD } from './contract';
+import { identifierSchema, digestSchema, ENGINE_SAVED_PAGE_HELD, ENGINE_STORYBOARD_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED,
+  ENGINE_STORY_READING_HELD } from './contract';
 import { readQaStoryboardReviews } from './qa-storyboard-reviews';
 import { readQaStoryReadings } from './qa-story-readings';
 import { readQaSavedPageHold } from './qa-saved-page';
@@ -21,7 +22,14 @@ import { readStoryContinuationRecord } from './story-continuation-record';
 import { engineQaScope } from './qa-order-policy';
 import { activateEngineCoverContinuation, canRedrawHeldCover, configuredCoverContinuationGrant } from './cover-continuation';
 import { readCoverContinuationRecord } from './cover-continuation-record';
-const continuationCommand = z.object({ action: z.enum(['continue_story', 'continue_cover']) }).strict();
+import { activateEngineAppearanceContinuation, appearanceHoldMatches, configuredAppearanceContinuationGrant } from './appearance-continuation';
+import { readAppearanceContinuationRecord } from './appearance-continuation-record';
+import { parseEngineCheckpoint } from './durable-worker';
+const continuationActions = {
+  continue_story: activateEngineStoryContinuation, continue_cover: activateEngineCoverContinuation,
+  continue_appearance: activateEngineAppearanceContinuation,
+} as const;
+const continuationCommand = z.object({ action: z.enum(['continue_story', 'continue_cover', 'continue_appearance']) }).strict();
 const decisionSchema = z.object({ expectedBookSha256: digestSchema, expectedPreviousDecisionSha256: digestSchema.nullable(),
   expectedPolicySha256: digestSchema, idempotencyKey: identifierSchema, decision: z.enum(['approve', 'reject']), reason: z.string().trim().min(1).max(500) }).strict();
 const policyCommand = z.object({ idempotencyKey: identifierSchema, expectedPolicySha256: digestSchema, mode: z.enum(['required', 'off']),
@@ -49,9 +57,10 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
     }
     if (req.method === 'POST') {
       const body=await readEngineJson(req,8192);
-      if (body && typeof body === 'object' && 'action' in body && (body.action === 'continue_story' || body.action === 'continue_cover')) {
-        const command = continuationCommand.parse(body);
-        const activate = command.action === 'continue_cover' ? activateEngineCoverContinuation : activateEngineStoryContinuation;
+      if (body && typeof body === 'object' && 'action' in body && typeof body.action === 'string' &&
+          Object.prototype.hasOwnProperty.call(continuationActions, body.action)) {
+        const { action } = continuationCommand.parse(body);
+        const activate = continuationActions[action];
         const started = await activate(ports.db, ports.storage, orderId, actorId, req.nextUrl.origin);
         if (started.runnable) {
           const { enqueueEngineQaOrder } = await import('./qa-queue');
@@ -70,7 +79,7 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
     const paymentCases=(await listEngineOperatorNotices(ports.db,orderId)).filter(notice=>notice.domain==='payment');
     const infrastructure=await readEngineInfrastructureReview(ports.db,orderId);
     if (infrastructure) {
-      const storyboardReviews = infrastructure.code === ENGINE_STORYBOARD_HELD
+      const storyboardReviews = infrastructure.code === ENGINE_STORYBOARD_HELD || infrastructure.code === ENGINE_STORYBOARD_PREPARATION_REFUSED
         ? await readQaStoryboardReviews(ports.db, ports.storage, orderId, actorId, req.nextUrl.origin).catch(() => undefined)
         : undefined;
       const storyReadings = infrastructure.qualityHoldDomain === 'story'
@@ -87,8 +96,15 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
         ? configuredCoverContinuationGrant(orderId) : null;
       const coverContinuationAvailable = coverGrant && pageHold && canRedrawHeldCover(pageHold) &&
         !await readCoverContinuationRecord(ports.db, orderId) ? true : undefined;
+      const appearanceGrant = infrastructure.code === ENGINE_STORYBOARD_PREPARATION_REFUSED && actorId === qa?.parentId &&
+        req.nextUrl.origin === qa.origin ? configuredAppearanceContinuationGrant(orderId) : null;
+      let appearanceContinuationAvailable: true | undefined;
+      if (appearanceGrant && !await readAppearanceContinuationRecord(ports.db, orderId)) {
+        const job = await ports.db.generationJob.findUnique({ where: { orderId } });
+        if (job && appearanceHoldMatches(parseEngineCheckpoint(job.pipelineCache), appearanceGrant)) appearanceContinuationAvailable = true;
+      }
       return NextResponse.json({ ...infrastructure, paymentCases, storyboardReviews, storyReadings, pageHold, storyContinuationScope,
-        coverContinuationAvailable }, { headers });
+        coverContinuationAvailable, appearanceContinuationAvailable }, { headers });
     }
     let context:Awaited<ReturnType<typeof loadEngineReaderBook>>;
     try{context=await loadEngineReaderBook(ports.db,ports.storage(),orderId);}catch(error){if(paymentCases.length)return NextResponse.json({kind:'payment_proof',orderId,cases:paymentCases},{headers});throw error;}

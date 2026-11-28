@@ -336,6 +336,12 @@ const ENGINE_AUTHORITY_WRITERS: Record<string, { signatures: readonly string[]; 
   ], guards: ['await lockEngineOrder(tx, orderId)', 'coverHoldMatches(current, grant)',
     'order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER', 'storyContinuationLedgerPin(rows) !== grant.parentLedgerSha256',
     'await tx.atomicOperationReceipt.create(', 'await executeQaQualityContinuationCas(tx,', 'qualityHold: ENGINE_SAVED_PAGE_HELD'] },
+  'lib/engine-site/appearance-continuation.ts': { signatures: [
+    'generationJob.update[currentStage,failedAt,lastError,leaseExpiresAt,lockedBy,pipelineCache,retryable,status]',
+  ], guards: ['await lockEngineOrder(tx, orderId)', 'appearanceHoldMatches(current, grant)',
+    'order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER', 'storyContinuationLedgerPin(rows) !== grant.parentLedgerSha256',
+    'engineAbsoluteDeadlineExpired(order.createdAt, now)', 'await tx.atomicOperationReceipt.create(',
+    'await executeQaQualityContinuationCas(tx,', 'qualityHold: ENGINE_STORYBOARD_PREPARATION_REFUSED'] },
   'lib/engine-site/personal-orders.ts': { signatures: [
     'order.create[addonsPrice,audioEnabled,avoidItems,basePrice,bundleEnabled,challengeItems,childAge,childGender,childImageUrl,childName,childTraits,customerEmail,customerName,expectedPageCount,frozenProductVersion,helperItems,illustrationStyle,outcomeItems,pdfEnabled,selectedVoice,selectionFilename,status,storyDirection,storyLength,storySourceHash,topic,totalPrice,userId,videoEnabled,wizardSessionId]',
   ], guards: ['assertEnginePrivateDatabase(tx)', 'FOR UPDATE', 'frozenProductVersion: ENGINE_SITE_PROTOCOL', 'storySourceHash: inputSha256', 'wizardSessionId: session.id'] },
