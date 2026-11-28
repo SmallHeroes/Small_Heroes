@@ -15,7 +15,7 @@ import { APPEARANCE_CONTINUATION, APPEARANCE_CONTINUATION_SLOTS, APPEARANCE_PARE
 import { readAppearanceContinuationRecord } from '../appearance-continuation-record';
 import { confirmEngineQaFakePayment, matchesEngineQaQueuePayment } from '../qa-fake-payment';
 import { inspectEngineOrderMeter, readEngineCallResult, reserveEngineCall, settleEngineCall } from '../order-meter';
-import { parseEngineCheckpoint } from '../durable-worker';
+import { parseEngineCheckpoint, recoverableResponseFailure } from '../durable-worker';
 import { assetBytesSha256, persistEnginePrivateAsset } from '../private-assets';
 import type { EnginePrivateStorage } from '../private-storage';
 import { enginePolicyDigest, type EngineSpendPolicy } from '../platform-policy';
@@ -27,7 +27,7 @@ import { activateEngineLandmarkReviewContinuation } from '../landmark-review-con
 import { LANDMARK_REVIEW_CONTINUATION, LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewSuccessorStep } from '../landmark-review-continuation-policy';
 import { nativePlanningAuthority, readLandmarkReviewContinuationRecord } from '../landmark-review-continuation-record';
 import { createNativeReviewCaller } from '../native-page-review';
-import type { EngineRuntime, PreparedEngineCall } from '../durable-worker';
+import type { EngineProviderResult, EngineRuntime, PreparedEngineCall } from '../durable-worker';
 import { activateEngineFrameReviewContinuation } from '../frame-review-continuation';
 import { readFrameReviewContinuationRecord } from '../frame-review-continuation-record';
 import { FRAME_REVIEW_HOLD_OUTPUT, FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewSuccessorStep } from '../frame-review-materiality';
@@ -510,6 +510,30 @@ it.each(['same', 'unusable', 'different', 'foreign', 'missing', 'sweep'] as cons
     expect((await frameCall('page_3_0')).dispatchGranted).toBe(true);
     expect((await frameCall('page_3_0')).dispatchGranted).toBe(false);
     expect(await inspectEngineOrderMeter(s.db, current.authority)).toMatchObject({ knownEstimateMicroUsd: 1281, pendingCalls: 1 });
+    const settle = async (step: string, result: EngineProviderResult) => {
+      const wireSha256 = canonicalHash(step), completed = result.usable !== false;
+      const receipt = { wireSha256, completed, result }, assetId = await write(receipt);
+      const eligibility = recoverableResponseFailure(current.authority, step, completed, result, wireSha256);
+      await settleEngineCall(s.db, { authority: current.authority, step, wireSha256, completed, estimatedMicroUsd: result.estimatedMicroUsd,
+        receiptSha256: canonicalHash(receipt), privateResultAssetId: assetId, ...eligibility });
+      return readEngineCallResult(s.db, current.authority, step);
+    };
+    await settle('page_3_0', { output: {}, raw: {}, usable: true, estimatedMicroUsd: 30 });
+    const filtered = { raw: { id: 'resp_filter', model: 'gpt-6.2-sol', service_tier: 'default', status: 'incomplete', error: null,
+      incomplete_details: { reason: 'content_filter' }, max_output_tokens: 1000, usage: { input_tokens: 100, output_tokens: 100 } },
+      output: null, estimatedMicroUsd: 1200, usable: false, sweepReviewFiltered: true as const };
+    expect(recoverableResponseFailure(current.authority, 'page_3_0_qa', false, { ...filtered, estimatedMicroUsd: null })).toEqual({});
+    expect(recoverableResponseFailure(current.authority, 'page_3_0_qa', false, { ...filtered, estimatedMicroUsd: 1199 })).toEqual({});
+    expect(recoverableResponseFailure(current.authority, 'page_3_0_qa', false, { ...filtered, raw: { ...filtered.raw, id: 'foreign' } })).toEqual({});
+    expect(recoverableResponseFailure(current.authority, 'page_2_0_qa', false, filtered)).toEqual({});
+    expect(recoverableResponseFailure(current.authority, 'page_3_0_qa2', false, filtered)).toEqual({});
+    expect(recoverableResponseFailure(successor.authority, 'page_3_0_qa', false, filtered)).toEqual({});
+    expect((await frameCall('page_3_0_qa')).dispatchGranted).toBe(true);
+    expect(await settle('page_3_0_qa', filtered)).toMatchObject({ completed: false, sweepReviewFiltered: true, estimatedMicroUsd: 1200 });
+    expect(await inspectEngineOrderMeter(s.db, current.authority)).toMatchObject({
+      blocked: false, failedCalls: 1, pendingCalls: 0, unknownCalls: 0, knownEstimateMicroUsd: 2511,
+    });
+    expect((await frameCall('page_4_0_qa')).dispatchGranted).toBe(true);
     expect(engineQaCanReadFrameSweep(s.parent.id, syntheticQaOrigin)).toBe(true);
     expect(engineQaCanReadFrameSweep(s.parent.id, 'https://unrelated.example')).toBe(false);
     await expect(loadEngineReaderBook(s.db, s.storage, orderId, true)).rejects.toThrow('engine_reader_not_materialized');

@@ -7,6 +7,8 @@ import { nativePlanningAuthority } from './landmark-review-continuation-record';
 import { nativeReviewReceiptStep } from './frame-review-materiality';
 import { prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
 import { ENGINE_RESPONSES_OUTPUT_LIMIT } from './story-comparison-retry-policy';
+import { QA_FRAME_SWEEP_REVIEW_FILTERED, qaFrameSweepFirstReview } from './qa-frame-sweep-policy';
+import { AUDITION_FRAME_SWEEP_REVIEW_FILTERED } from '@/lib/personal-wizard/frame-review-sweep';
 
 /** Page reviews keep their original wire if the provider returned a bound, known-cost output limit.
  * Worker replay raises the same error from the settled receipt; the retry still uses the only _qa2 claim. */
@@ -37,7 +39,11 @@ export function createNativeReviewCaller(runtime: EngineRuntime, ports: EnginePr
         throw new ReviewedAuditionError(AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED);
       const cause = (error as Error & { cause?: unknown }).cause;
       if (!['engine_worker_provider_result_unusable', 'engine_worker_saved_result_unusable'].includes(error.code) ||
-          !(cause instanceof EngineSiteError) || cause.code !== ENGINE_RESPONSES_OUTPUT_LIMIT) throw error;
+          !(cause instanceof EngineSiteError)) throw error;
+      if (cause.code === QA_FRAME_SWEEP_REVIEW_FILTERED && authority.qaFrameSweep &&
+          qaFrameSweepFirstReview(authority.qaFrameSweep.pageNumber, step))
+        throw new ReviewedAuditionError(AUDITION_FRAME_SWEEP_REVIEW_FILTERED);
+      if (cause.code !== ENGINE_RESPONSES_OUTPUT_LIMIT) throw error;
       const retrySlot = pageReviewRetrySlot(step);
       if (retrySlot) truncatedReviews.set(retrySlot, step);
       throw new ReviewedAuditionError(AUDITION_PIXEL_OUTPUT_LIMIT);

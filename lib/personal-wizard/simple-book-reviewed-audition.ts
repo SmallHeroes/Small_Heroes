@@ -27,7 +27,7 @@ import { assertReferenceRoleOwnership, simpleReferenceDesigns, referenceOwnershi
 import { locationSheetPolicySchema, locationSheetProjection, type LocationSheetPolicy } from './location-sheet-projection';
 import { PICTURE_BOOK_REVIEW, PICTURE_BOOK_SCALE_REVIEW, PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, type PictureBookReview } from './picture-book-direction';
 import type { AuditionImage } from './simple-book-illustrations';
-import { FRAME_ART_LETTERING, frameDrawingBrief, frameSweepDrawKey, frameSweepImageSchema, frameSweepRowKey, frameSweepRowSchema,
+import { AUDITION_FRAME_SWEEP_REVIEW_FILTERED, FRAME_ART_LETTERING, frameDrawingBrief, frameSweepDrawKey, frameSweepImageSchema, frameSweepRowKey, frameSweepRowSchema,
   frameSweepRowsSchema, type FrameSweepRow } from './frame-review-sweep';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
 import type { BookDesignReferenceRole } from '../generate-image';
@@ -1119,7 +1119,8 @@ export const FATAL_AUDITION_CODES = new Set(['audition_cancelled', 'audition_bud
   'audition_meter_rule', 'audition_meter_record', 'audition_meter_cost', 'audition_meter_debit', 'audition_rereview_wire', 'audition_transport_unavailable',
   'audition_transport_policy', 'audition_diagnostic_scope', 'local_scale_replay_wire', 'local_scale_replay_collision', 'local_scale_first_call']);
 /** A review that arrived but cannot be used is not a visual finding, so it is never a reason to draw another image. */
-export const UNUSABLE_REVIEW_CODES = new Set(['audition_pixel_schema', 'audition_pixel_provider_invalid', AUDITION_PIXEL_OUTPUT_LIMIT, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED]);
+export const UNUSABLE_REVIEW_CODES = new Set(['audition_pixel_schema', 'audition_pixel_provider_invalid', AUDITION_PIXEL_OUTPUT_LIMIT,
+  AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_FRAME_SWEEP_REVIEW_FILTERED]);
 const errorCode = (error: unknown) => error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'audition_attempt_failed';
 async function attemptStep<T>(check: () => void, work: () => Promise<T>): Promise<{ value: T } | { error: string }> {
   try { const value = await work(); check(); return { value }; }

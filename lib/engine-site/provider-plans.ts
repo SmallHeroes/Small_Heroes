@@ -18,6 +18,7 @@ import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAI
 import {responseQueueTiming} from './responses-queue-policy';
 import { isCurrentCustomerEngine, ENGINE_AUTHOR_BATCH } from './current-engine-policy';
 import { HOSTED_LOCATIONS_EDIT, LOCATIONS_SHEET_DIRECTION_V2, LOCATIONS_SHEET_DIRECTION_V3 } from './hosted-locations-policy';
+import { qaFrameSweepFilteredResponse, qaFrameSweepFirstReview } from './qa-frame-sweep-policy';
 
 export type EngineProviderPorts = {
   fetch: typeof fetch; openAIKey: () => string; anthropicKey: () => string;
@@ -274,8 +275,12 @@ export function prepareEngineResponse(a: EngineOrderAuthority, step: string, bod
           output = decodeOutput(raw); usable = true;
         }
       } catch { /* Raw failed answer and known cost survive. */ }
+      const sweepReviewFiltered = authority.qaFrameSweep && qaFrameSweepFirstReview(authority.qaFrameSweep.pageNumber, step) &&
+        !pageRetry && boundResponse && !usable && cost !== null &&
+        raw.max_output_tokens === body.max_output_tokens && qaFrameSweepFilteredResponse(raw);
       return { kind: 'completed', result: { output, raw, estimatedMicroUsd: cost, usable, model: raw.model,
         ...(responsesOutputLimit ? { responsesOutputLimit: true as const } : {}),
+        ...(sweepReviewFiltered ? { sweepReviewFiltered: true as const } : {}),
         ...(raw.usage ? { usage: { inputTokens: raw.usage.input_tokens, outputTokens: raw.usage.output_tokens } } : {}) } };
     },
   };

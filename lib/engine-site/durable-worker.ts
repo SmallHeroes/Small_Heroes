@@ -21,6 +21,8 @@ import { pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-p
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep } from './story-comparison-retry-policy';
 import { ENGINE_NARRATION_TRANSIENT, NARRATION_RETRY_POLICY, isNarrationPageStep, narrationTransientEvidence } from './narration-retry-policy';
 import { qaFrameSweepRebasedAuthorityMatches } from './qa-frame-sweep-record';
+import { QA_FRAME_SWEEP_REVIEW_FILTERED, qaFrameSweepFilteredResponse, qaFrameSweepFirstReview } from './qa-frame-sweep-policy';
+import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
 
 const logger = createLogger({ subsystem: 'engine-site-worker' });
 
@@ -86,17 +88,19 @@ const checkpointSchema = z.object({
 export type EngineCheckpoint = z.infer<typeof checkpointSchema>;
 export type EngineProviderResult = { output: unknown; raw: unknown; estimatedMicroUsd: number | null;
   usage?: { inputTokens: number; outputTokens: number }; model?: string; usable?: boolean; responsesOutputLimit?: true;
+  sweepReviewFiltered?: true;
   /** narration-retry/v1: a received transient HTTP status without audio (prepareEngineNarration). */
   narrationTransient?: true };
 /** `narrationTransient`: the caller's re-derived classification (recoverableResponseFailure), never the stored flag alone. */
 export function engineUnusableResult(code: 'engine_worker_provider_result_unusable' | 'engine_worker_saved_result_unusable',
-  result: EngineProviderResult, narrationTransient = false) {
+  result: EngineProviderResult, narrationTransient = false, sweepReviewFiltered = false) {
   const error = new EngineSiteError(code);
   if (narrationTransient) return Object.assign(error, { cause: new EngineSiteError(ENGINE_NARRATION_TRANSIENT) });
+  if (sweepReviewFiltered) return Object.assign(error, { cause: new EngineSiteError(QA_FRAME_SWEEP_REVIEW_FILTERED) });
   return result.responsesOutputLimit ? Object.assign(error, { cause: new EngineSiteError(ENGINE_RESPONSES_OUTPUT_LIMIT) }) : error;
 }
 
-/** A failure the engine may follow with its bounded repeat. Narration eligibility is re-derived from the raw receipt and exact wire. */
+/** Typed dispositions for bounded repeats and billed QA survey findings. */
 export function recoverableResponseFailure(authority: EngineOrderAuthority, step: string, completed: boolean, result: EngineProviderResult | undefined,
   wireSha256?: string) {
   if (completed || result?.usable !== false) return {};
@@ -104,6 +108,12 @@ export function recoverableResponseFailure(authority: EngineOrderAuthority, step
     return authority.narrationRetryPolicy === NARRATION_RETRY_POLICY && isNarrationPageStep(step) && narrationTransientEvidence(result, wireSha256)
       ? { narrationTransientFailure: true as const } : {};
   if (typeof result.estimatedMicroUsd !== 'number' || !Number.isSafeInteger(result.estimatedMicroUsd) || result.estimatedMicroUsd < 0) return {};
+  if (result.sweepReviewFiltered === true && !result.responsesOutputLimit && result.output === null &&
+      authority.qaFrameSweep && qaFrameSweepFirstReview(authority.qaFrameSweep.pageNumber, step)) {
+    const filtered = qaFrameSweepFilteredResponse(result.raw);
+    if (filtered && auditionUsageCost(filtered.usage, 'sol') === result.estimatedMicroUsd)
+      return { sweepReviewFiltered: true as const };
+  }
   if (result.responsesOutputLimit !== true) return {};
   if (authority.storyComparisonOutputRetryPolicy && isStoryComparisonStep(step)) return { comparisonOutputLimit: true as const };
   if (authority.savedPageRecoveryPolicy && pageReviewRetrySlot(step)) return { pageReviewOutputLimit: true as const };
@@ -300,7 +310,8 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         if (!settlement || valueHash(settlement) !== valueHash(evidence)) engineSiteFail('engine_worker_result_changed');
         if (!prior.settled) { prior.settled = true; progress(); await persist(); }
         if (saved.result.estimatedMicroUsd === null && !replayed.narrationTransientFailure) engineSiteFail('engine_worker_provider_cost_unknown');
-        if (!saved.completed) throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result, !!replayed.narrationTransientFailure);
+        if (!saved.completed) throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result,
+          !!replayed.narrationTransientFailure, !!replayed.sweepReviewFiltered);
         await plan.admitSaved?.(saved.result);
         return saved.result as EngineProviderResult;
       }
@@ -416,7 +427,8 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       await fence(); progress(); await persist();
       // Unknown usage stops here, except an evidenced transient narration failure: its debit is the meter's whole reservation.
       if (answer.result.estimatedMicroUsd === null && !recovery.narrationTransientFailure) engineSiteFail('engine_worker_provider_cost_unknown');
-      if (!completed) throw engineUnusableResult('engine_worker_provider_result_unusable', answer.result, !!recovery.narrationTransientFailure);
+      if (!completed) throw engineUnusableResult('engine_worker_provider_result_unusable', answer.result,
+        !!recovery.narrationTransientFailure, !!recovery.sweepReviewFiltered);
       const meter = await inspectEngineOrderMeter(db, authority);
       if (meter.blocked) engineSiteFail('engine_worker_meter_blocked');
       return answer.result;

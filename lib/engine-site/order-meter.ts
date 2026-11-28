@@ -26,7 +26,7 @@ import { readLandmarkReviewContinuationRecord } from './landmark-review-continua
 import { landmarkReviewContinuationKey } from './landmark-review-continuation-policy';
 import { frameReviewContinuationKey, isFrameReviewSuccessorStep } from './frame-review-materiality';
 import { readFrameReviewContinuationRecord } from './frame-review-continuation-record';
-import { qaFrameSweepAllowsStep, qaFrameSweepKey } from './qa-frame-sweep-policy';
+import { qaFrameSweepAllowsStep, qaFrameSweepFirstReview, qaFrameSweepKey } from './qa-frame-sweep-policy';
 import { readQaFrameSweepRecord } from './qa-frame-sweep-record';
 
 const KINDS = {
@@ -54,6 +54,7 @@ const resultSchema = z.object({
   privateResultAssetId: z.string().uuid().optional(),
   comparisonOutputLimit: z.literal(true).optional(),
   pageReviewOutputLimit: z.literal(true).optional(),
+  sweepReviewFiltered: z.literal(true).optional(),
   narrationTransientFailure: z.literal(true).optional(),
 }).strict();
 export type EngineCallResult = z.infer<typeof resultSchema>;
@@ -309,6 +310,13 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   // Keep all failures in accounting. A confirmed output cutoff can authorize only its one exact-wire successor.
   let coveredFailures = (comparisonRecovered || nextComparisonRetry ? 1 : 0) + (narrationRecovered ? 1 : 0);
   if (authority.savedPageRecoveryPolicy) for (const result of results.values()) {
+    if (result.sweepReviewFiltered) {
+      if (!sweep || !qaFrameSweepFirstReview(sweep.pageNumber, result.step) || result.pageReviewOutputLimit ||
+          result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId)
+        engineSiteFail('engine_qa_frame_sweep_review_evidence_invalid');
+      coveredFailures++;
+      continue;
+    }
     if (!result.pageReviewOutputLimit) continue;
     const slot = pageReviewRetrySlot(result.step);
     if (!slot || result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId)
@@ -462,6 +470,7 @@ export async function settleEngineCall(db: PrismaClient, input: {
   privateResultAssetId?: string;
   comparisonOutputLimit?: true;
   pageReviewOutputLimit?: true;
+  sweepReviewFiltered?: true;
   narrationTransientFailure?: true;
 }, deps?: AtomicOperationDeps) {
   const authority = engineOrderAuthoritySchema.parse(input.authority);
@@ -471,6 +480,7 @@ export async function settleEngineCall(db: PrismaClient, input: {
     completed: input.completed, estimatedMicroUsd: input.estimatedMicroUsd,
     ...(input.comparisonOutputLimit ? { comparisonOutputLimit: input.comparisonOutputLimit } : {}),
     ...(input.pageReviewOutputLimit ? { pageReviewOutputLimit: input.pageReviewOutputLimit } : {}),
+    ...(input.sweepReviewFiltered ? { sweepReviewFiltered: input.sweepReviewFiltered } : {}),
     ...(input.narrationTransientFailure ? { narrationTransientFailure: input.narrationTransientFailure } : {}),
     ...(input.privateResultAssetId ? { privateResultAssetId: input.privateResultAssetId } : {}) });
   if (result.narrationTransientFailure && (authority.narrationRetryPolicy !== NARRATION_RETRY_POLICY || !isNarrationPageStep(result.step) ||
@@ -482,6 +492,9 @@ export async function settleEngineCall(db: PrismaClient, input: {
   if (result.pageReviewOutputLimit && (!authority.savedPageRecoveryPolicy || !pageReviewRetrySlot(result.step) ||
       result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId))
     engineSiteFail('engine_page_review_retry_evidence_invalid');
+  if (result.sweepReviewFiltered && (!authority.qaFrameSweep || !qaFrameSweepFirstReview(authority.qaFrameSweep.pageNumber, result.step) ||
+      result.pageReviewOutputLimit || result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId))
+    engineSiteFail('engine_qa_frame_sweep_review_evidence_invalid');
   return runAtomicOperation(db, {
     operationKey: callKey(authority.orderId, result.step, 'result'), orderId: authority.orderId, kind: KINDS.result,
     payloadHash: hashOperationPayload(result),

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 export const FRAME_REVIEW_SWEEP = 'frame-review-sweep/v1' as const;
+export const AUDITION_FRAME_SWEEP_REVIEW_FILTERED = 'audition_frame_sweep_review_filtered';
 export const FRAME_ART_LETTERING = 'Draw source-required in-world markings on their actual objects. Keep narrative text, labels added by the illustrator, and panel borders out of the artwork.';
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
 export const frameSweepImageSchema = z.object({ imageName: z.string().regex(/^page_[0-8]_[0-2]\.png$/), imageSha: sha }).strict();
