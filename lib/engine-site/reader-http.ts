@@ -3,7 +3,7 @@ import type { PrismaClient } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
 import { localReaderByteRange } from '@/lib/local-reader-preview';
 import { loadEngineOrderSnapshot } from './personal-jobs';
-import { engineFamilyBookReady, engineOperatorIds, engineReaderEnabled, engineReaderPayload, loadEngineReaderBook, type EngineReaderContext } from './reader';
+import { engineFamilyBookReady, engineOperatorIds, engineQaCanReadFrameSweep, engineReaderEnabled, engineReaderPayload, loadEngineReaderBook, type EngineReaderContext } from './reader';
 import { verifyEngineBookAsset } from './materialize';
 import { loadEnginePrivateAsset } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
@@ -22,13 +22,13 @@ async function access(req: NextRequest, orderId: string, ports: EngineReaderPort
   const parent = await ports.parent(req); if (!parent) return null;
   const loaded = await loadEngineOrderSnapshot(ports.db, orderId), preview = req.nextUrl.searchParams.get('preview') === '1';
   if (preview ? !(ports.operatorIds ?? engineOperatorIds()).includes(parent.id) : parent.id !== loaded.snapshot.ownerId) return null;
-  return { parent, loaded, preview };
+  return { parent, loaded, preview, allowFrameSweep: preview && engineQaCanReadFrameSweep(parent.id, req.nextUrl.origin) };
 }
 /** Final-book assets only. Book permission can never resolve photos, references, raw candidates or receipts. */
 export async function handleEngineBookRead(req: NextRequest, orderId: string, ports: EngineReaderPorts, assetId?: string) {
   try {
     const allowed = await access(req, orderId, ports); if (!allowed) throw Error('denied');
-    const storage = ports.storage(), context = await loadEngineReaderBook(ports.db, storage, orderId);
+    const storage = ports.storage(), context = await loadEngineReaderBook(ports.db, storage, orderId, allowed.allowFrameSweep);
     if (!allowed.preview && !(await (ports.familyReady ?? engineFamilyBookReady)(ports.db, context))) throw Error('held');
     if (!assetId) return NextResponse.json(engineReaderPayload(orderId, context.book, allowed.preview), { headers });
     const book = context.book, match = book.pdf.assetId === assetId ? { ref: book.pdf, kind: 'pdf' as const, contentType: 'application/pdf' }
@@ -38,7 +38,8 @@ export async function handleEngineBookRead(req: NextRequest, orderId: string, po
     const bytes = await verifyEngineBookAsset(ports.db, storage, context, match.ref, match.kind);
     if (!ports.proxyBytes) {
       const asset = await loadEnginePrivateAsset(ports.db, match.ref.assetId);
-      return new NextResponse(null, { status: 307, headers: { ...headers, Location: await storage.sign(asset.key, match.kind === 'pdf' ? 'small-heroes-book.pdf' : undefined) } });
+      const filename = context.diagnostic ? 'small-heroes-diagnostic.pdf' : 'small-heroes-book.pdf';
+      return new NextResponse(null, { status: 307, headers: { ...headers, Location: await storage.sign(asset.key, match.kind === 'pdf' ? filename : undefined) } });
     }
     const range = localReaderByteRange(req.headers.get('range'), bytes.length);
     if (range === 'unsatisfiable') return new NextResponse(null, { status: 416, headers: { ...headers, 'Content-Range': `bytes */${bytes.length}` } });
@@ -54,7 +55,7 @@ export async function handleEngineBookStatus(req: NextRequest, orderId: string, 
     const allowed = await access(req, orderId, ports); if (!allowed) throw Error('denied');
     const order = allowed.loaded.order;
     let context: EngineReaderContext | null = null;
-    try { context = await loadEngineReaderBook(ports.db, ports.storage(), orderId); } catch { /* still preparing or held */ }
+    try { context = await loadEngineReaderBook(ports.db, ports.storage(), orderId, allowed.allowFrameSweep); } catch { /* still preparing or held */ }
     const ready = !!context && (allowed.preview || await (ports.familyReady ?? engineFamilyBookReady)(ports.db, context));
     const previewQuery = allowed.preview ? '?preview=1' : '';
     const simulatedPayment = order.paymentProvider === ENGINE_QA_FAKE_PROVIDER &&

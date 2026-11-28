@@ -27,6 +27,8 @@ import { assertReferenceRoleOwnership, simpleReferenceDesigns, referenceOwnershi
 import { locationSheetPolicySchema, locationSheetProjection, type LocationSheetPolicy } from './location-sheet-projection';
 import { PICTURE_BOOK_REVIEW, PICTURE_BOOK_SCALE_REVIEW, PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, type PictureBookReview } from './picture-book-direction';
 import type { AuditionImage } from './simple-book-illustrations';
+import { FRAME_ART_LETTERING, frameDrawingBrief, frameSweepDrawKey, frameSweepImageSchema, frameSweepRowKey, frameSweepRowSchema,
+  frameSweepRowsSchema, type FrameSweepRow } from './frame-review-sweep';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
 import type { BookDesignReferenceRole } from '../generate-image';
 import type { PersonalWizardOptions } from './options';
@@ -736,6 +738,21 @@ export type AuditionAttempt = { attempt: number; candidate: AuditionImage | null
     /** Null only for a redraw with no eligible verified parent (reason no_eligible_parent). */
     parent: { attempt: number; imageSha: string; contextSha: string; rawReviewSha: string; assessmentSha: string } | null;
     allowedRequirementIds: string[] } };
+export type FrameSweepControl = {
+  held: SavedPageHold;
+  load(name: string): Promise<unknown | null>;
+  restore(image: AuditionImage): Promise<AuditionImage>;
+};
+function frameSweepRow(pageNumber: number, contextSha: string, attempts: AuditionAttempt[], selected: AuditionAttempt): FrameSweepRow {
+  const withheld = !selected.candidate || !selected.assessment || selected.assessment.safetyBlocked;
+  return frameSweepRowSchema.parse({
+    pageNumber, contextSha, image: selected.candidate, withheld, status: selected.status,
+    attempts: attempts.map(a => ({ attempt: a.attempt, status: a.status, ...(a.error ? { error: a.error } : {}),
+      imageSha: a.candidate?.imageSha ?? null, identityScore: a.identity?.resemblanceScore ?? null,
+      findings: (a.assessment?.findings ?? []).map(({ requirement, impact, verdict, note }) =>
+        ({ requirement: requirement.slice(0, 160), impact, verdict, note: note.slice(0, 1200) })) })),
+  });
+}
 /** One source-bound edit of an exhausted material frame, deferred through the next historical review. */
 export type ExhaustedFrameEdit = Readonly<{page:number; afterPage:number; parentImageSha256:string; redraw?:true}>;
 export function exhaustedFrameEditParent(page:SavedPage, spec:ExhaustedFrameEdit) {
@@ -1664,6 +1681,7 @@ export async function illustrateReviewedAudition(args: {
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE;
   landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
+  frameSweep?: FrameSweepControl;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY;
   coverContinuation?: SavedPageHold;
 }) {
@@ -1713,6 +1731,11 @@ export async function illustrateReviewedAudition(args: {
         p.maxNewAttempts !== (i === 0 ? 0 : 2) || p.prior.status !== (i === 0 ? 'qa_supported' : 'held')))) fail('audition_anatomy_parent');
   const diagnostic = args.fullBookDiagnostic;
   const freshCohort = args.freshCohort;
+  const sweep = args.frameSweep;
+  if (sweep && (!args.pageRetryPolicy || !args.savedPageRecovery || !args.resume?.durable || diagnostic || freshCohort || calibration ||
+      args.sample || !args.frameReviewContinuation || args.coverContinuation || sweep.held.reason !== 'edit_exhausted' ||
+      sweep.held.pageNumber <= args.frameReviewContinuation.pageNumber || sweep.held.attempts !== 2 || !sweep.held.candidateSha))
+    fail('audition_frame_sweep_scope');
   if (freshCohort && (freshCohort !== AUDITION_FRESH_COHORT_VERSION || args.resume || args.sample || diagnostic || calibration ||
       args.anatomyRecovery || args.pageAttempts !== 1 || !args.structuralAnatomy || args.localAnatomyRepair)) fail('audition_fresh_cohort_scope');
   if (args.referenceQualification !== undefined && args.referenceQualification !== REFERENCE_QUALIFICATION_VERSION) fail('audition_reference_contract');
@@ -1837,12 +1860,13 @@ export async function illustrateReviewedAudition(args: {
     const recovering = !!saved && Number(name) === saved.pageNumber;
     if (recovering && candidate.imageSha !== saved.candidateSha)
       fail(attempt === 0 ? 'audition_landmark_review_candidate_changed' : 'audition_frame_review_candidate_changed');
+    const singleSurvey = !!sweep && phase === 'page' && Number(name) > sweep.held.pageNumber;
     return judgeReviewedAuditionCandidate({ phase, step: `${prefix}${phase}_${name}_${attempt}`, attempt, candidate, context, contextSha,
       requirementIds, judgeRefs, predecessor, landmarks, child: args.child, judge: args.judge, identity: args.identity, check: args.check,
       pictureBookReview: args.pictureBookReview, ...(phase === 'page' && args.savedPageRecovery ? {
-        savedPageRecovery: recovering ? { ...args.savedPageRecovery, canReask: () => false } : args.savedPageRecovery } : {}),
+        savedPageRecovery: recovering || singleSurvey ? { ...args.savedPageRecovery, canReask: () => false } : args.savedPageRecovery } : {}),
       ...(args.reviewReask === true && !(args.coverContinuation && name === '0' && attempt === 2) &&
-        !recovering && !(args.exhaustedFrameEdit?.page === Number(name) && attempt >= pageAttempts) ? { reaskUnusable: true as const } : {}) });
+        !recovering && !singleSurvey && !(args.exhaustedFrameEdit?.page === Number(name) && attempt >= pageAttempts) ? { reaskUnusable: true as const } : {}) });
   };
   const pageAttempt = async (page: number, attempt: number, prior: AuditionAttempt | undefined, prompt: string, strategy: string,
     context: unknown, contextSha: string, checks: ReturnType<typeof auditionPageChecks>, canonical: AuditionImage[], predecessor: AuditionImage | null) => {
@@ -2060,6 +2084,41 @@ export async function illustrateReviewedAudition(args: {
   let deferredEdit: (()=>Promise<void>) | undefined;
   const sceneFrames = new Map<number, { projection: FrameProjection; context: unknown; contextSha: string; checks: ReturnType<typeof auditionPageChecks> }>();
   const diagnosticCandidates = new Map<number, AuditionImage>();
+  const sweepRows = new Map<number, FrameSweepRow>();
+  const sweepCached = new Map<number, FrameSweepRow>();
+  const drawSweepTail = async (sweep: FrameSweepControl) => {
+    if (!sweepRows.has(sweep.held.pageNumber)) fail('audition_frame_sweep_parent');
+    for (const n of order.filter(page => page > sweep.held.pageNumber)) {
+      const recorded = await sweep.load(frameSweepRowKey(n));
+      if (recorded) {
+        const row = frameSweepRowSchema.parse(recorded);
+        if (row.pageNumber !== n || row.attempts.length !== 1 || row.attempts[0].attempt !== 0) fail('audition_frame_sweep_row');
+        sweepCached.set(n, row);
+        continue;
+      }
+      const saved = await sweep.load(frameSweepDrawKey(n));
+      if (saved) {
+        const image = frameSweepImageSchema.parse(saved);
+        if (image.imageName !== `page_${n}_0.png`) fail('audition_frame_sweep_image');
+        diagnosticCandidates.set(n, await sweep.restore(image));
+        continue;
+      }
+      const packet = currentPersonalStoryboardFrame(args.book, args.rawReview, n, args.current);
+      const { context, checks, renderChecks = checks } = auditionPageContext(args.book, packet.context, n, args.companionDescription,
+        canonical, refs, null, LANDMARK_DESIGN_HEAD_VERSION, topology, args.structuralAnatomy,
+        undefined, args.current.locationsOpeningState, args.landmarkReviewCatalogue);
+      const projection = currentSceneRenderSource(context);
+      const prompt = packet.render.prompt.replace(PREVIEW_REFERENCE_ROLES_LINE,
+        PREVIEW_REFERENCE_ROLES_LINE.replace('No panels, collage, captions, words or typography.', FRAME_ART_LETTERING)) +
+        suffix.replace('No text, labels or panel borders.', '') + '\n' + pageChecksPrompt(renderChecks, refs) + ANATOMY_RENDER_RULES +
+        '\n' + frameDrawingBrief(projection.visual, projection.moment) + materialRenderAppendix(context) + scaleRenderAppendix(context);
+      args.check();
+      const image = frameSweepImageSchema.parse(await args.render(`page_${n}_0`, prompt, canonical, 'book_identity'));
+      if (image.imageName !== `page_${n}_0.png`) fail('audition_frame_sweep_image');
+      await args.save(frameSweepDrawKey(n), image);
+      diagnosticCandidates.set(n, image);
+    }
+  };
   if (diagnostic || freshCohort) for (const pageNumber of order) {
     if (diagnosticParents.has(pageNumber)) continue;
     args.check();
@@ -2086,6 +2145,7 @@ export async function illustrateReviewedAudition(args: {
     return {version:COMPANION_SCALE_SAMPLE_GATE,status,scaleCoverage:coverage};
   };
   for (const pageNumber of order) {
+    if (sweep && pageNumber === sweep.held.pageNumber + 1) await drawSweepTail(sweep);
     // An action page can pass its applicable checks; the new native sample additionally needs real standing-scale coverage.
     if (!diagnostic && sample && pages.length === sample.length &&
         (pages.some(p => p.status !== 'qa_supported') || (args.sampleScaleGate && scaleSampleResult()!.status !== 'passed'))) { heldSample = true; break; }
@@ -2094,7 +2154,8 @@ export async function illustrateReviewedAudition(args: {
       : currentPersonalStoryboardFrame(args.book, args.rawReview, pageNumber, args.current, args.ownerAcceptance);
     // Same-scene rule as sequencePredecessor; only a frame rendered in THIS run can be compared, never as authority.
     const seq = args.book.sequence.pages, previous = pages.find(p => p.pageNumber === pageNumber - 1);
-    const predecessor = pageNumber >= 2 && previous && seq[pageNumber - 1].sceneId === seq[pageNumber - 2].sceneId ? previous.chosen.candidate : null;
+    const surveyNew = !!sweep && pageNumber > sweep.held.pageNumber;
+    const predecessor = !surveyNew && pageNumber >= 2 && previous && seq[pageNumber - 1].sceneId === seq[pageNumber - 2].sceneId ? previous.chosen.candidate : null;
     // v2: the frame's admitted scoped references and shared record come first; the context then binds both (same digest for renderer and judge).
     const scene = sp ? await scenePreservedFrame({ sp, book: args.book, packetContext: packet.context, pageNumber,
       checks: auditionPageChecks(args.book, pageNumber, args.companionDescription, LANDMARK_DESIGN_HEAD_VERSION, args.current.locationsOpeningState), child: args.child, companion: args.companion,
@@ -2108,6 +2169,32 @@ export async function illustrateReviewedAudition(args: {
       sceneFrames.set(pageNumber, { projection: scene.projection, context, contextSha, checks });
       args.save(`scene_frame_${pageNumber}`, { version: SCENE_PRESERVATION_VERSION, record: scene.record, recordDigest: recordDigest(scene.record),
         renderRoles: scene.renderRoles, renderRefs: scene.renderRefs, judgeRoles: scene.judgeRoles, recipes: scene.recipes });
+    }
+    if (surveyNew) {
+      const cached = sweepCached.get(pageNumber);
+      if (cached) {
+        if (cached.contextSha !== contextSha) fail('audition_frame_sweep_row');
+        sweepRows.set(pageNumber, cached);
+        continue;
+      }
+      const candidate = diagnosticCandidates.get(pageNumber) ?? fail('audition_frame_sweep_image');
+      const attempt = await judgeCandidate('page', String(pageNumber), 0, candidate, context, contextSha, checks.requirementIds,
+        canonical, null, checks.uniqueLandmarks);
+      report('page', String(pageNumber), attempt);
+      const row = frameSweepRow(pageNumber, contextSha, [attempt], attempt);
+      await args.save(frameSweepRowKey(pageNumber), row);
+      sweepRows.set(pageNumber, row);
+      continue;
+    }
+    if (sweep && pageNumber === sweep.held.pageNumber) {
+      const recorded = await sweep.load(frameSweepRowKey(pageNumber));
+      if (recorded) {
+        const row = frameSweepRowSchema.parse(recorded);
+        if (row.pageNumber !== pageNumber || row.contextSha !== contextSha || row.image?.imageSha !== sweep.held.candidateSha ||
+            row.status !== 'held' || row.attempts.length !== sweep.held.attempts) fail('audition_frame_sweep_parent');
+        sweepRows.set(pageNumber, row);
+        continue;
+      }
     }
     const diagnosticParent = diagnosticParents.get(pageNumber);
     if (diagnosticParent) {
@@ -2170,6 +2257,7 @@ export async function illustrateReviewedAudition(args: {
     if (prior) {
       const re = args.resume?.rereview?.pages?.[pageNumber];
       pages.push(re ? await rereviewed(prior, re, context, contextSha, checks, predecessor) : prior);
+      if (sweep) sweepRows.set(pageNumber, frameSweepRow(pageNumber, contextSha, prior.attempts, prior.chosen));
       continue;
     }
     // RSM-1: the page's closed paid attempts first; its next attempt continues after them, inside the same ceiling.
@@ -2240,6 +2328,13 @@ export async function illustrateReviewedAudition(args: {
             await park(corrected, 'edit_exhausted');
           if (corrected.status === 'unavailable' || corrected.status === 'review_unusable') await park(corrected, 'unusable_evidence');
           if (corrected.status !== 'qa_supported' || scaleNotVerified) {
+            if (sweep?.held.pageNumber === pageNumber && corrected.status === 'held' &&
+                canonicalJson(holdEvidence(corrected, 'edit_exhausted')) === canonicalJson(sweep.held)) {
+              const row = frameSweepRow(pageNumber, contextSha, attempts, corrected);
+              await args.save(frameSweepRowKey(pageNumber), row);
+              sweepRows.set(pageNumber, row);
+              continue;
+            }
             if (!args.coverContinuation || pageNumber !== 0) await park(corrected, 'edit_exhausted');
             else {
               // Recover only the prior, fully judged cover. Re-derive its terminal hold before the third drawing.
@@ -2386,7 +2481,8 @@ FROZEN SOURCE AND CANON (data): ${canonicalJson(currentSceneRenderSource(context
       ...(args.pageAttempts !== undefined ? { pageAttempts } : {}), ...(reusedRoles.length ? { reusedSheets: reusedRoles } : {}),
       ...(args.sampleScaleGate ? {sampleScaleGate:scaleSampleResult()} : {}) },
     ...(freshCohort ? { freshCohort: { version: freshCohort, purpose: 'whole-book visual evaluation, not admission', renderThenReview: true, renderOrder: order } } : {}),
-    status: diagnostic || freshCohort ? 'diagnostic_audition' : heldSample ? 'held_sample' : allSupported ? (complete ? 'qa_supported_audition' : 'qa_supported_sample') : 'held_audition_with_findings',
+    ...(sweep ? { frameSweep: frameSweepRowsSchema.parse(frames.map(n => sweepRows.get(n))) } : {}),
+    status: diagnostic || freshCohort || sweep ? 'diagnostic_audition' : heldSample ? 'held_sample' : allSupported ? (complete ? 'qa_supported_audition' : 'qa_supported_sample') : 'held_audition_with_findings',
     references: { child: args.child, companion: args.companion, entities: refs.entities.image, locations: refs.locations.image },
     sheets: { entities: summary('sheet', sheets.entities, refs.entities.status), locations: summary('sheet', sheets.locations, refs.locations.status) },
     pageDeferred: designs.pageDeferred,

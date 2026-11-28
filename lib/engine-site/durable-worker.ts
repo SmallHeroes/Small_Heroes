@@ -20,6 +20,7 @@ import { createLogger } from '@/lib/logger';
 import { pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep } from './story-comparison-retry-policy';
 import { ENGINE_NARRATION_TRANSIENT, NARRATION_RETRY_POLICY, isNarrationPageStep, narrationTransientEvidence } from './narration-retry-policy';
+import { qaFrameSweepRebasedAuthorityMatches } from './qa-frame-sweep-record';
 
 const logger = createLogger({ subsystem: 'engine-site-worker' });
 
@@ -40,6 +41,7 @@ const checkpointSchema = z.object({
   appearanceParentAuthority: engineOrderAuthoritySchema.optional(),
   landmarkReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   frameReviewParentAuthority: engineOrderAuthoritySchema.optional(),
+  qaFrameSweepParentAuthority: engineOrderAuthoritySchema.optional(),
   ownerId: z.string().min(1), draftId: z.string().min(1), snapshotSha256: z.string().length(64),
   phase: z.enum(['story', 'native', 'materialize', 'accept', 'held', 'operator', 'done']),
   progressAt: z.number().int().positive().optional(),
@@ -54,7 +56,7 @@ const checkpointSchema = z.object({
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
   outputs: z.record(z.string().uuid()), waiting: z.object({ step: z.string(), requiredMs: z.number() }).strict().nullable(),
-}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, landmarkReviewParentAuthority, frameReviewParentAuthority }, ctx) => {
+}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, landmarkReviewParentAuthority, frameReviewParentAuthority, qaFrameSweepParentAuthority }, ctx) => {
   if (authority.storyContinuation ? !storyParentAuthority || storyParentAuthority.storyContinuation ||
       storyParentAuthority.orderId !== authority.orderId ||
       authorityDigest(storyParentAuthority) !== authority.storyContinuation.parentAuthoritySha256 : storyParentAuthority !== undefined)
@@ -76,6 +78,10 @@ const checkpointSchema = z.object({
       frameReviewParentAuthority.orderId !== authority.orderId ||
       authorityDigest(frameReviewParentAuthority) !== authority.frameReviewContinuation.parentAuthoritySha256 : frameReviewParentAuthority !== undefined)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['frameReviewParentAuthority'], message: 'frame_review_continuation_parent_changed' });
+  if (authority.qaFrameSweep ? !qaFrameSweepParentAuthority ||
+      !qaFrameSweepRebasedAuthorityMatches(authority, qaFrameSweepParentAuthority) ||
+      authorityDigest(qaFrameSweepParentAuthority) !== authority.qaFrameSweep.parentAuthoritySha256 : qaFrameSweepParentAuthority !== undefined)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['qaFrameSweepParentAuthority'], message: 'qa_frame_sweep_parent_changed' });
 });
 export type EngineCheckpoint = z.infer<typeof checkpointSchema>;
 export type EngineProviderResult = { output: unknown; raw: unknown; estimatedMicroUsd: number | null;

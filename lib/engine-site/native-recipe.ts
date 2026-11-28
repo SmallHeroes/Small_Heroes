@@ -44,6 +44,8 @@ import { ENGINE_SITE_LAUNCH_OFFER } from './offer-definition';
 import { ENGINE_SAVED_PAGE_HELD, ENGINE_STORYBOARD_HELD, EngineSiteError, engineSiteFail } from './contract';
 import { createNativeReviewCaller } from './native-page-review';
 import { FRAME_REVIEW_HOLD_OUTPUT } from './frame-review-materiality';
+import { FRAME_SWEEP_REVIEW_RULES, frameSweepRowsSchema } from '@/lib/personal-wizard/frame-review-sweep';
+import { QA_FRAME_SWEEP_NATIVE, qaFrameSweepAllowsStep } from './qa-frame-sweep-policy';
 import { loadEnginePrivateAsset, readEnginePrivateBytes, assetBytesSha256, type EnginePrivateAsset } from './private-assets';
 import { prepareEngineImage, prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime, EngineProviderResult, EngineRecipe } from './durable-worker';
@@ -151,6 +153,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
   return async runtime => {
     if(args.currentLocationsRepair)runtime=withLocalSettledMedia(args.currentLocationsRepair,runtime);
     const { snapshot, ports } = args, authority = runtime.checkpoint.authority;
+    const sweep = authority.qaFrameSweep;
     if (authority.appearanceContinuation) {
       if (snapshot.appearance.kind !== 'description') engineSiteFail('engine_appearance_continuation_scope');
       const original = runtime;
@@ -226,7 +229,8 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(kind === 'page' && authority.savedPageRecoveryPolicy ? { savedPageRecovery: authority.savedPageRecoveryPolicy, focus } : {}),
         ...(kind === 'page' && recovery?.useReviewCapacity(step) ? { reviewCapacity: AUDITION_REVIEW_CAPACITY_VERSION } : {}),
         ...(kind === 'page' && (boundPageRetry || recovery?.useReviewCapacity(step)) ? { concisePageEvidence: true as const } : {}) });
-      return callNativeReview(step, body, kind);
+      return callNativeReview(step, sweep && kind === 'page' && qaFrameSweepAllowsStep(sweep.pageNumber, step)
+        ? { ...body, instructions: body.instructions + '\n' + FRAME_SWEEP_REVIEW_RULES } : body, kind);
     };
     if(args.locationsRepairPreparation&&args.locationsV2RepairPreparation)engineSiteFail('local_locations_v2_preparation_changed');
     let prepared: any = await runtime.load('prepared_source');
@@ -534,6 +538,10 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
       }
       const spentReviewReasks=args.currentLocationsRepair?localSpentReviewReasks(args.currentLocationsRepair):undefined;
       const replayAttempts=args.currentLocationsRepair?localReplayAttempts(args.currentLocationsRepair):undefined;
+      const sweepHold = sweep ? savedPageHoldSchema.parse(await runtime.load(FRAME_REVIEW_HOLD_OUTPUT)) : undefined;
+      if (sweep && (canonicalHash(sweepHold) !== sweep.holdSha256 || sweepHold!.pageNumber !== sweep.pageNumber ||
+          sweepHold!.candidateSha !== sweep.candidateSha || recovery || args.replayLandmarkFrames))
+        engineSiteFail('engine_qa_frame_sweep_hold_changed');
       const saved: Record<string, unknown> = {};
       const resumePages: Partial<Record<number, SavedPage>> = {};
       for (const n of spentReviewReasks ? [] : NATIVE_BOOK_FRAMES) {
@@ -561,6 +569,13 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(authority.landmarkReviewCatalogue ? { landmarkReviewCatalogue: authority.landmarkReviewCatalogue } : {}),
         ...(landmarkReview ? { landmarkReviewContinuation: { pageNumber: landmarkReview.pageNumber, candidateSha: landmarkReview.candidateSha } } : {}),
         ...(frameReview ? { frameReviewContinuation: { pageNumber: frameReview.pageNumber, candidateSha: frameReview.candidateSha } } : {}),
+        ...(sweepHold ? { frameSweep: { held: sweepHold, load: runtime.load, async restore(candidate) {
+          const result = await runtime.result(candidate.imageName.replace(/\.png$/, ''));
+          const output = z.object({ b64: z.string(), imageSha: z.literal(candidate.imageSha) }).parse(result.output);
+          const bytes = Buffer.from(output.b64, 'base64'), metadata = await sharp(bytes).metadata();
+          if (metadata.format !== 'png' || metadata.width !== 1024 || metadata.height !== 1536) engineSiteFail('engine_recipe_image_format');
+          return put(candidate, bytes);
+        } } } : {}),
         ...(args.replayLandmarkFrames ? { replayLandmarkFrames: true as const } : {}),
         ...(authority.coverCameraRecoveryPolicy ? { coverCameraRecovery: authority.coverCameraRecoveryPolicy } : {}),
         ...(coverParentHold ? { coverContinuation: coverParentHold } : {}),
@@ -596,12 +611,19 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
             return runtime.save(name, z.union([savedPageHoldSchema, coverContinuationHoldSchema]).parse(value))
               .then(() => engineSiteFail(ENGINE_SAVED_PAGE_HELD));
           saved[name] = value;
+          if (sweep && /^qa_frame_sweep_(?:draw|page)_[0-8]$/.test(name)) return runtime.save(name, value);
           if (boundPageRetry && /^page_retry_[0-8]$/.test(name)) return runtime.save(name, value);
           if (/^page_[0-8]$/.test(name)) {
             args.observeNativePage?.(structuredClone(value as SavedPage));
             if ((value as SavedPage).status === 'qa_supported') return runtime.save(`native_${name}`, value);
           }
         } });
+      if (sweep) {
+        await runtime.save(QA_FRAME_SWEEP_NATIVE, frameSweepRowsSchema.parse(audition.frameSweep));
+        await runtime.advance('materialize');
+        if (args.materialize) await args.materialize(runtime);
+        return;
+      }
       if(recovery?.localReaderCompletion)await runtime.save('native_evaluation_diagnostics',
         NATIVE_BOOK_FRAMES.map(n=>saved[`page_${n}`]??null));
       const pages = recovery?.localReaderCompletion ? selectLocalEvaluationPages(saved) : selectSupportedNativePages(saved);

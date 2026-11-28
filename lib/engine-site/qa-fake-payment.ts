@@ -11,6 +11,7 @@ import { readCoverContinuationRecord } from './cover-continuation-record';
 import { readAppearanceContinuationRecord } from './appearance-continuation-record';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
 import { readFrameReviewContinuationRecord } from './frame-review-continuation-record';
+import { readQaFrameSweepRecord } from './qa-frame-sweep-record';
 
 const QUEUE_PAYMENT_KIND = 'engine_site_qa_queue_payment_v1';
 const queuePaymentKey = (orderId: string) => `engine-site/v1/${orderId}/qa-queue-payment`;
@@ -26,6 +27,12 @@ export async function originalEngineQaQueuePayment(db: Pick<PrismaClient, 'atomi
 }
 
 export async function matchesEngineQaQueuePayment(db: Pick<PrismaClient, 'atomicOperationReceipt'>, orderId: string, dispatch: EngineQaQueueBinding | null) {
+  const sweep = await readQaFrameSweepRecord(db, orderId);
+  if (sweep) {
+    if (!dispatch || canonicalHash(sweep.dispatch) !== canonicalHash(dispatch)) return false;
+    const payment = await originalEngineQaQueuePayment(db, orderId);
+    return !!payment && canonicalHash(payment) === sweep.authority.qaFrameSweep!.originalPaymentSha256;
+  }
   const frameReview = await readFrameReviewContinuationRecord(db, orderId);
   if (frameReview) {
     if (!dispatch || canonicalHash(frameReview.dispatch) !== canonicalHash(dispatch)) return false;

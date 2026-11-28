@@ -1,6 +1,6 @@
 import 'server-only';
 import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, COVER_CAMERA_RECOVERY, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY, type SavedPageHold } from './saved-page-recovery-policy';
-import { illustrateReviewedAudition, auditionSheetDesigns, reviewedAuditionPolicy, LANDMARK_COVERAGE_TOPOLOGY_VERSION, REFERENCE_QUALIFICATION_VERSION, BOUND_PAGE_RETRY_POLICY, UNUSABLE_REVIEW_CODES, type ScenePreservationRun, type SavedPage, type ExhaustedFrameEdit, type SavedFrameReviewTarget } from './simple-book-reviewed-audition';
+import { illustrateReviewedAudition, auditionSheetDesigns, reviewedAuditionPolicy, LANDMARK_COVERAGE_TOPOLOGY_VERSION, REFERENCE_QUALIFICATION_VERSION, BOUND_PAGE_RETRY_POLICY, UNUSABLE_REVIEW_CODES, type ScenePreservationRun, type SavedPage, type ExhaustedFrameEdit, type SavedFrameReviewTarget, type FrameSweepControl } from './simple-book-reviewed-audition';
 import { SCENE_PRESERVATION_VERSION, SCENE_PRESERVATION_MODE } from './scene-preservation';
 import { COMPANION_SCALE_SAMPLE_GATE, COMPANION_SCALE_VERSION } from './companion-scale';
 import { INSTANCE_DISTINCTION_VERSION } from './storyboard-instance-distinction';
@@ -25,6 +25,7 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
   savedPageRecovery?: typeof SAVED_PAGE_RECOVERY; pageRedraw?: typeof PAGE_REDRAW_RECOVERY;
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE; landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
+  frameSweep?: FrameSweepControl;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold},
   terminalRender=false,resumePages?:Partial<Record<number,SavedPage>>,spentReviewReasks=0){
   const pages=[...args.pages],allowed=new Set(nativePageProofSteps(pages,attempts,options.reviewReask===true)),used=new Set<string>();
@@ -84,10 +85,11 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   pageRetryPolicy?: typeof BOUND_PAGE_RETRY_POLICY; savedPageRecovery?: typeof SAVED_PAGE_RECOVERY; pageRedraw?: typeof PAGE_REDRAW_RECOVERY;
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE; landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
+  frameSweep?: FrameSweepControl;
   replayLandmarkFrames?: true;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold }){
   if(!args)fail('page_proof_scope');
-  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,replayLandmarkFrames,...base}=args;
+  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,replayLandmarkFrames,...base}=args;
   if (savedPageRecovery !== undefined && (savedPageRecovery !== SAVED_PAGE_RECOVERY || pageRetryPolicy !== BOUND_PAGE_RETRY_POLICY))
     fail('page_proof_scope');
   if (pageRedraw !== undefined && (pageRedraw !== PAGE_REDRAW_RECOVERY || savedPageRecovery !== SAVED_PAGE_RECOVERY)) fail('page_proof_scope');
@@ -101,6 +103,8 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   if (frameReviewContinuation && (landmarkReviewContinuation?.pageNumber !== frameReviewContinuation.pageNumber ||
       landmarkReviewContinuation.candidateSha === frameReviewContinuation.candidateSha || !/^[a-f0-9]{64}$/.test(frameReviewContinuation.candidateSha)))
     fail('page_proof_scope');
+  if (frameSweep && (!frameReviewContinuation || !savedPageRecovery || !pageRetryPolicy ||
+      Object.keys(resumePages ?? {}).length !== frameSweep.held.pageNumber)) fail('page_proof_scope');
   if ((coverCameraRecovery !== undefined || coverContinuation) &&
       (coverCameraRecovery !== COVER_CAMERA_RECOVERY || savedPageRecovery !== SAVED_PAGE_RECOVERY))
     fail('page_proof_scope');
@@ -123,7 +127,7 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   if(!args||Object.keys(base).some(k=>!keys.has(k))||!Array.isArray(args.pages)||JSON.stringify(args.pages)!==JSON.stringify(NATIVE_BOOK_FRAMES)||!nativeSource(args,materialFunctionPolicy))fail('page_proof_scope');
   if(resumePages&&(Object.keys(resumePages).map(Number).sort((a,b)=>a-b).some((n,i)=>n!==i)||Object.values(resumePages).some(p=>!p||p.status!=='qa_supported')))fail('page_proof_scope');
   return fencedFrames(base,pageRetryPolicy ? 2 : NATIVE_BOOK_PAGE_ATTEMPTS,{reviewReask:true,pictureBookReview,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,
-    ...(pageRedraw?{pageRedraw}:{}), coverCameraRecovery, coverContinuation, landmarkReviewCatalogue, landmarkReviewContinuation, frameReviewContinuation},true,
+    ...(pageRedraw?{pageRedraw}:{}), coverCameraRecovery, coverContinuation, landmarkReviewCatalogue, landmarkReviewContinuation, frameReviewContinuation, frameSweep},true,
     resumePages,spentReviewReasks);
 }
 /**

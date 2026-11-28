@@ -6,7 +6,7 @@ export const ENGINE_PRIVATE_BUCKET = 'engine-site-private';
 export interface EnginePrivateStorage {
   put(key: string, bytes: Buffer, contentType: string): Promise<void>;
   read(key: string): Promise<Buffer>;
-  sign(key: string, downloadName?: 'small-heroes-book.pdf'): Promise<string>;
+  sign(key: string, downloadName?: 'small-heroes-book.pdf' | 'small-heroes-diagnostic.pdf'): Promise<string>;
 }
 const safeKey = (key: string) => {
   if (!/^[a-f0-9]{64}\/[a-f0-9]{64}\/[a-f0-9-]{36}\/[a-f0-9]{64}$/.test(key)) throw Error('engine_private_key_invalid');

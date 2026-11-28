@@ -1,5 +1,6 @@
 import 'server-only';
 import { z } from 'zod';
+import sharp from 'sharp';
 import type { PrismaClient } from '@prisma/client';
 import { narrationVoice, planBookNarration } from '@/scripts/personal-book-narration';
 import type { ReviewedPersonalBookRequest } from '@/lib/personal-wizard/contract';
@@ -13,6 +14,8 @@ import type { EngineRuntime } from './durable-worker';
 import {localEntitiesPreparedSource,localMediaRecovery,type LocalEntitiesPreparation} from './local-current-entities';
 import { callEngineNarration,validateEngineNarrationAudio, type EngineNarrationPorts } from './narration';
 import { buildEngineBookPdf } from './book-pdf';
+import { FRAME_REVIEW_SWEEP, frameSweepRowsSchema } from '@/lib/personal-wizard/frame-review-sweep';
+import { QA_FRAME_SWEEP_BOOK, QA_FRAME_SWEEP_COMPLETE, QA_FRAME_SWEEP_NATIVE } from './qa-frame-sweep-policy';
 
 const assetRef = z.object({ assetId: z.string().uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export const engineMaterializedBookSchema = z.object({ version: z.literal('engine-site-reader/v1'), manifest: engineBookManifestSchema,
@@ -20,6 +23,22 @@ export const engineMaterializedBookSchema = z.object({ version: z.literal('engin
   voiceId: z.string().min(1), pages: z.array(z.object({ pageNumber: z.number().int().min(0).max(8), text: z.string().min(1).max(5000),
     image: assetRef, audio: assetRef, duration: z.number().positive().max(180) }).strict()).length(9), pdf: assetRef }).strict();
 export type EngineMaterializedBook = z.infer<typeof engineMaterializedBookSchema>;
+const qaFrameSweepBookSchema = z.object({ version: z.literal(FRAME_REVIEW_SWEEP),
+  book: engineMaterializedBookSchema, report: frameSweepRowsSchema }).strict();
+export function validateQaFrameSweepBook(runtime: Pick<EngineRuntime, 'checkpoint'>, value: unknown) {
+  const result = qaFrameSweepBookSchema.parse(value);
+  const sweep = runtime.checkpoint.authority.qaFrameSweep;
+  if (!sweep) engineSiteFail('engine_qa_frame_sweep_manifest_changed');
+  const held = result.report[sweep.pageNumber];
+  if (held.image?.imageSha !== sweep.candidateSha || held.image.imageName !== `page_${sweep.pageNumber}_1.png` ||
+      held.status !== 'held' || held.withheld || held.attempts.length !== 2 ||
+      result.report.some(row => row.attempts.some((attempt, i) => attempt.attempt !== i) ||
+        !row.withheld && row.image?.imageSha !== result.book.pages[row.pageNumber].image.sha256 ||
+        row.pageNumber < sweep.pageNumber && row.status !== 'qa_supported' ||
+        row.pageNumber > sweep.pageNumber && (row.attempts.length !== 1 || !row.image)))
+    engineSiteFail('engine_qa_frame_sweep_manifest_changed');
+  return { ...result, book: validateEngineMaterializedBook(runtime, result.book) };
+}
 /** Internal test/operator storage port. Production always defaults to the private DB/storage implementation. */
 export type EngineMaterializationAssets = {
   put: (kind: 'page' | 'audio' | 'pdf', contentType: string, bytes: Buffer) => Promise<z.infer<typeof assetRef>>;
@@ -43,7 +62,8 @@ export function createEngineMaterializer(args: { db: PrismaClient; storage: Engi
   snapshot: { request: ReviewedPersonalBookRequest; options: PersonalWizardOptions }; narration: EngineNarrationPorts;
   pdf?: typeof buildEngineBookPdf; assets?: EngineMaterializationAssets; localEvaluation?:{cap:LocalEntitiesPreparation;snapshot:Parameters<typeof localEntitiesPreparedSource>[2]} }) {
   return async (runtime: EngineRuntime) => {
-    const authority = runtime.checkpoint.authority, prior = await runtime.load('materialized_book');
+    const authority = runtime.checkpoint.authority, survey = !!authority.qaFrameSweep;
+    const prior = await runtime.load(survey ? QA_FRAME_SWEEP_BOOK : 'materialized_book');
     const evaluation=args.localEvaluation?localMediaRecovery(args.localEvaluation.cap):undefined;
     if(evaluation?.localReaderCompletion){
       if(!args.assets||!args.localEvaluation)engineSiteFail('engine_local_evaluation_scope');
@@ -52,11 +72,17 @@ export function createEngineMaterializer(args: { db: PrismaClient; storage: Engi
       if(!prepared||snapshot!==args.snapshot)engineSiteFail('engine_local_evaluation_scope');
       localEntitiesPreparedSource(cap,runtime.checkpoint,snapshot,prepared);
     }
-    if (prior) { validateEngineMaterializedBook(runtime, prior); await runtime.advance('accept'); return; }
-    const prepared = await runtime.load('prepared_source') as any, native = await runtime.load('native_book') as { pages: SavedPage[] } | null;
-    if (!prepared || !native || native.pages.length !== 9 || native.pages.some((p, i) => p.pageNumber !== i || !p.chosen || (evaluation?.localReaderCompletion ? !localEvaluationEligible(p.chosen) : p.status !== 'qa_supported')))
+    if (prior) {
+      if (survey) { validateQaFrameSweepBook(runtime, prior); engineSiteFail(QA_FRAME_SWEEP_COMPLETE); }
+      validateEngineMaterializedBook(runtime, prior); await runtime.advance('accept'); return;
+    }
+    const prepared = await runtime.load('prepared_source') as any;
+    const diagnostics = survey ? frameSweepRowsSchema.parse(await runtime.load(QA_FRAME_SWEEP_NATIVE)) : undefined;
+    const native = survey ? null : await runtime.load('native_book') as { pages: SavedPage[] } | null;
+    if (!prepared || !survey && (!native || native.pages.length !== 9 ||
+        native.pages.some((p, i) => p.pageNumber !== i || !p.chosen || (evaluation?.localReaderCompletion ? !localEvaluationEligible(p.chosen) : p.status !== 'qa_supported'))))
       engineSiteFail('engine_materialization_incomplete');
-    if (authority.coverContinuation && (native.pages[0].attempts.length !== 3 || native.pages[0].chosen.attempt !== 2 ||
+    if (authority.coverContinuation && (!native || native.pages[0].attempts.length !== 3 || native.pages[0].chosen.attempt !== 2 ||
         native.pages[0].chosen.candidate.imageName !== 'page_0_2.png')) engineSiteFail('engine_materialization_frame_changed');
     const source = prepared.source, title = source.manuscript.title as string;
     const texts = [title, ...source.manuscript.pages.map((p: { text: string }) => p.text)];
@@ -79,16 +105,24 @@ export function createEngineMaterializer(args: { db: PrismaClient; storage: Engi
       await runtime.save(name, ref); return ref;
     };
     const pages: EngineMaterializedBook['pages'] = [], pdfPages: Parameters<typeof buildEngineBookPdf>[1] = [];
-    for (const page of native.pages) {
-      const n = page.pageNumber, chosen = page.chosen;
-      if (!chosen || (evaluation?.localReaderCompletion ? !localEvaluationEligible(chosen) : attemptStatus('page', chosen) !== 'qa_supported')) engineSiteFail('engine_materialization_page_held');
-      const step = chosen.candidate.imageName.replace(/\.png$/, '');
-      if (!(new RegExp(`^page_${n}_[0-2]$`)).test(step) && !(step === `page_${n}_3` && chosen.attempt === 3 &&
-          chosen.sceneRepair?.version === 'audition-local-material-scene/v1' && authority.budget.steps.some(slot=>slot.id===step)) &&
-          !(evaluation?.localReaderCompletion && evaluation.edit.page===n && step===`page_${n}_4` && chosen.attempt===4 && authority.budget.steps.some(slot=>slot.id===step)))
-        engineSiteFail('engine_materialization_frame_changed');
-      const generated = await runtime.result(step), output = z.object({ b64: z.string(), imageSha: z.literal(chosen.candidate.imageSha) }).parse(generated.output);
-      const image = Buffer.from(output.b64, 'base64'); if (assetBytesSha256(image) !== output.imageSha) engineSiteFail('engine_materialization_image_changed');
+    for (let n = 0; n < texts.length; n++) {
+      const row = diagnostics?.[n], chosen = native?.pages[n].chosen;
+      if (!row && (!chosen || (evaluation?.localReaderCompletion ? !localEvaluationEligible(chosen) : attemptStatus('page', chosen) !== 'qa_supported')))
+        engineSiteFail('engine_materialization_page_held');
+      const candidate = row ? row.withheld ? null : row.image : chosen!.candidate;
+      let image: Buffer;
+      if (candidate) {
+        const step = candidate.imageName.replace(/\.png$/, '');
+        if (!(new RegExp(`^page_${n}_[0-2]$`)).test(step) && !(step === `page_${n}_3` && chosen?.attempt === 3 &&
+            chosen.sceneRepair?.version === 'audition-local-material-scene/v1' && authority.budget.steps.some(slot=>slot.id===step)) &&
+            !(evaluation?.localReaderCompletion && evaluation.edit.page===n && step===`page_${n}_4` && chosen?.attempt===4 && authority.budget.steps.some(slot=>slot.id===step)))
+          engineSiteFail('engine_materialization_frame_changed');
+        const generated = await runtime.result(step), output = z.object({ b64: z.string(), imageSha: z.literal(candidate.imageSha) }).parse(generated.output);
+        image = Buffer.from(output.b64, 'base64');
+        if (assetBytesSha256(image) !== output.imageSha) engineSiteFail('engine_materialization_image_changed');
+      } else {
+        image = await sharp({ create: { width: 1024, height: 1536, channels: 3, background: '#edebe6' } }).png().toBuffer();
+      }
       const imageRef = await persist(`reader_image_${n}`, 'page', 'image/png', image);
       const narrated = await callEngineNarration(runtime, authority, plan.rows[n].wire, args.narration);
       const audio = z.object({ b64: z.string(), audioSha256: z.string().length(64) }).parse(narrated.output);
@@ -107,6 +141,11 @@ export function createEngineMaterializer(args: { db: PrismaClient; storage: Engi
         authoritySha256: authorityDigest(authority), sourceSha256: prepared.sourceDigest, storyboardSha256: prepared.storyboardDigest,
         imageQuality: authority.imageQuality, pages: pages.map(p => ({ pageNumber: p.pageNumber, textSha256: assetBytesSha256(Buffer.from(p.text, 'utf8')),
           imageSha256: p.image.sha256, audioSha256: p.audio.sha256 })), pdfSha256: pdf.sha256 } });
+    if (diagnostics) {
+      const surveyBook = validateQaFrameSweepBook(runtime, { version: FRAME_REVIEW_SWEEP, book, report: diagnostics });
+      await runtime.save(QA_FRAME_SWEEP_BOOK, surveyBook);
+      engineSiteFail(QA_FRAME_SWEEP_COMPLETE);
+    }
     await runtime.save('materialized_book', book); await runtime.advance('accept');
   };
 }

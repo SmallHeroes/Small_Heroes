@@ -6,8 +6,10 @@ import { loadEngineOrderSnapshot } from './personal-jobs';
 import { parseEngineCheckpoint } from './durable-worker';
 import { requireRegisteredEngineAuthority } from './order-meter';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
-import { validateEngineMaterializedBook, type EngineMaterializedBook } from './materialize';
+import { validateEngineMaterializedBook, validateQaFrameSweepBook, type EngineMaterializedBook } from './materialize';
 import type { EnginePrivateStorage } from './private-storage';
+import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope } from './qa-order-policy';
+import { QA_FRAME_SWEEP_BOOK, QA_FRAME_SWEEP_COMPLETE } from './qa-frame-sweep-policy';
 
 export function engineReaderEnabled(env: Readonly<Record<string, string | undefined>> = process.env) { return env.ENGINE_SITE_READER_ENABLED === 'true'; }
 /** Stable session user IDs, supplied by deployment configuration. No client-supplied actor or shared secret. */
@@ -15,22 +17,35 @@ export function engineOperatorIds(env: Readonly<Record<string, string | undefine
   try { const ids = JSON.parse(env.ENGINE_SITE_OPERATOR_USER_IDS ?? '[]');
     return Array.isArray(ids) && ids.length <= 30 && ids.every(id => identifierSchema.safeParse(id).success) ? ids : []; } catch { return []; }
 }
-export async function loadEngineReaderBook(db: PrismaClient, storage: EnginePrivateStorage, orderId: string) {
+export function engineQaCanReadFrameSweep(actorId: string, origin: string) {
+  const qa = engineQaScope();
+  return qa?.payment === 'fake' && qa.parentId === actorId && qa.origin === origin;
+}
+
+export async function loadEngineReaderBook(db: PrismaClient, storage: EnginePrivateStorage, orderId: string, allowFrameSweep = false) {
   const loaded = await loadEngineOrderSnapshot(db, orderId), job = await db.generationJob.findUnique({ where: { orderId } });
   const checkpoint = parseEngineCheckpoint(job?.pipelineCache);
   if (checkpoint.authority.orderId !== orderId || checkpoint.snapshotSha256 !== loaded.inputSha256 || checkpoint.ownerId !== loaded.snapshot.ownerId)
     engineSiteFail('engine_reader_order_changed');
+  const sweep = !!checkpoint.authority.qaFrameSweep;
+  if (sweep && (!allowFrameSweep || loaded.order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER ||
+      !engineOrderPaymentAccepted(loaded.order, loaded.order.wizardSession?.sessionId) ||
+      loaded.order.status !== 'needs_human_qa' || loaded.order.lastError !== QA_FRAME_SWEEP_COMPLETE ||
+      checkpoint.phase !== 'operator')) engineSiteFail('engine_reader_not_materialized');
   await db.$transaction(tx => requireRegisteredEngineAuthority(tx, checkpoint.authority));
-  const id = checkpoint.outputs.materialized_book; if (!id) engineSiteFail('engine_reader_not_materialized');
+  const id = checkpoint.outputs[sweep ? QA_FRAME_SWEEP_BOOK : 'materialized_book']; if (!id) engineSiteFail('engine_reader_not_materialized');
   const asset = await loadEnginePrivateAsset(db, id);
   if (asset.ownerId !== checkpoint.ownerId || asset.draftId !== checkpoint.draftId || asset.orderId !== orderId || asset.kind !== 'receipt')
     engineSiteFail('engine_reader_order_changed');
-  const book = validateEngineMaterializedBook({ checkpoint }, JSON.parse((await readEnginePrivateBytes(storage, asset)).toString('utf8')));
-  return { ...loaded, job: job!, checkpoint, book, bookSha256: bookDigest(book.manifest) };
+  const bytes = JSON.parse((await readEnginePrivateBytes(storage, asset)).toString('utf8'));
+  const diagnostic = sweep ? validateQaFrameSweepBook({ checkpoint }, bytes) : null;
+  const book = diagnostic?.book ?? validateEngineMaterializedBook({ checkpoint }, bytes);
+  return { ...loaded, job: job!, checkpoint, book, bookSha256: bookDigest(book.manifest), ...(diagnostic ? { diagnostic: diagnostic.report } : {}) };
 }
 export type EngineReaderContext = Awaited<ReturnType<typeof loadEngineReaderBook>>;
 /** Same current-policy/history/byte-bound publication predicate used by the outbox send CAS. */
 export async function engineFamilyBookReady(db: PrismaClient, context: EngineReaderContext): Promise<boolean> {
+  if (context.checkpoint.authority.qaFrameSweep) return false;
   return (await import('./fulfillment')).readEngineFamilyReady(db, context);
 }
 export function engineReaderPayload(orderId: string, book: EngineMaterializedBook, preview: boolean): ReaderBookPayload {

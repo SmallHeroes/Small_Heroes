@@ -30,7 +30,13 @@ import { createNativeReviewCaller } from '../native-page-review';
 import type { EngineRuntime, PreparedEngineCall } from '../durable-worker';
 import { activateEngineFrameReviewContinuation } from '../frame-review-continuation';
 import { readFrameReviewContinuationRecord } from '../frame-review-continuation-record';
-import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewSuccessorStep } from '../frame-review-materiality';
+import { FRAME_REVIEW_HOLD_OUTPUT, FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewSuccessorStep } from '../frame-review-materiality';
+import { activateQaFrameSweep } from '../qa-frame-sweep-continuation';
+import { QA_FRAME_SWEEP_BOOK, QA_FRAME_SWEEP_COMPLETE, QA_FRAME_SWEEP_RECORD } from '../qa-frame-sweep-policy';
+import { readQaFrameSweepRecord } from '../qa-frame-sweep-record';
+import { FRAME_REVIEW_SWEEP } from '@/lib/personal-wizard/frame-review-sweep';
+import { validateQaFrameSweepBook } from '../materialize';
+import { engineFamilyBookReady, engineQaCanReadFrameSweep, loadEngineReaderBook } from '../reader';
 
 const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
 afterEach(async () => { for (const s of stores.splice(0)) await s.pg.close(); vi.unstubAllEnvs(); });
@@ -319,7 +325,7 @@ describe('a diagnosed landmark catalogue mismatch on a saved image', () => {
   });
 });
 
-it.each(['same', 'unusable', 'different', 'foreign', 'missing'] as const)(
+it.each(['same', 'unusable', 'different', 'foreign', 'missing', 'sweep'] as const)(
   'atomically authenticates both frame reviews before one fresh call (%s earlier evidence)', async earlier => {
   const s = await heldLandmarkPage(), catalogue = await s.activate(), cp = await s.checkpoint();
   const write = async (value: unknown) => (await persistEnginePrivateAsset(s.db, s.storage, {
@@ -410,7 +416,7 @@ it.each(['same', 'unusable', 'different', 'foreign', 'missing'] as const)(
     },
   }) : s.db;
   const activate = (actor = s.parent.id) => activateEngineFrameReviewContinuation(activationDb, () => s.storage, orderId, actor, syntheticQaOrigin);
-  if (earlier !== 'same') {
+  if (earlier !== 'same' && earlier !== 'sweep') {
     configure();
     await expect(activate()).rejects.toThrow(earlier === 'missing'
       ? 'engine_frame_review_continuation_hold_changed' : 'engine_frame_review_continuation_evidence_changed');
@@ -442,6 +448,97 @@ it.each(['same', 'unusable', 'different', 'foreign', 'missing'] as const)(
     .rejects.toThrow('engine_frame_review_continuation_parent_closed');
   const fresh = { step: frameReviewSuccessorStep(1), wireSha256: sha, maximumMicroUsd: 600_000 };
   expect((await reserveEngineCall(s.db, { authority: successor.authority, call: fresh })).dispatchGranted).toBe(true);
+  if (earlier === 'sweep') {
+    // The previous continuation is fully metered. This exercise starts at a new held page, with the approved prefix.
+    const secondPage = [0, 1].flatMap(a => ['', '_qa', '_identity'].map(tail => `page_2_${a}${tail}`));
+    const savedSteps = [fresh.step, ...secondPage];
+    for (const step of savedSteps) {
+      const wireSha256 = step === fresh.step ? fresh.wireSha256 : canonicalHash(step);
+      const maximumMicroUsd = successor.authority.budget.steps.find(slot => slot.id === step)!.maximumMicroUsd;
+      if (step !== fresh.step) await reserveEngineCall(s.db, { authority: successor.authority, call: { step, wireSha256, maximumMicroUsd } });
+      const receipt = { wireSha256, completed: true, result: { output: { sha: candidateSha }, raw: {}, estimatedMicroUsd: 10, usable: true } };
+      const assetId = await write(receipt);
+      await settleEngineCall(s.db, { authority: successor.authority, step, wireSha256, completed: true, estimatedMicroUsd: 10,
+        receiptSha256: canonicalHash(receipt), privateResultAssetId: assetId });
+      successor.calls[step] = { wireSha256, requestAssetId: assetId, resultAssetId: assetId, settled: true, deadlineAt: Date.now() + 1000, polls: 0 };
+    }
+    const nextHold = { ...hold, pageNumber: 2 };
+    successor.outputs[FRAME_REVIEW_HOLD_OUTPUT] = await write(nextHold);
+    successor.outputs.native_page_1 = await write({ pageNumber: 1, status: 'qa_supported' });
+    successor.phase = 'operator';
+    successor.failure = cp.failure;
+    await s.db.order.update({ where: { id: orderId }, data: { status: 'needs_human_qa', manualReviewRequired: true,
+      deliveryHoldReason: 'engine_site_hold:infrastructure', lastError: ENGINE_SAVED_PAGE_HELD } });
+    await s.db.generationJob.update({ where: { orderId }, data: { currentStage: 'engine_site_operator', pipelineCache: { engineSite: successor } } });
+    const heldOrder = await s.db.order.findUniqueOrThrow({ where: { id: orderId } });
+    const history = storyContinuationLedgerPin(await s.ledger());
+    const surveyPolicy = { ...next, sourceRevision: 'e'.repeat(40) };
+    vi.stubEnv('ENGINE_SITE_SOURCE_REVISION', surveyPolicy.sourceRevision);
+    vi.stubEnv('VERCEL_GIT_COMMIT_SHA', surveyPolicy.sourceRevision);
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticSweep');
+    vi.stubEnv('ENGINE_SITE_SPEND_POLICY', JSON.stringify(surveyPolicy));
+    const survey = { version: FRAME_REVIEW_SWEEP, orderId, sourceRevision: surveyPolicy.sourceRevision,
+      pageNumber: 2, candidateSha, holdSha256: canonicalHash(nextHold), parentAuthoritySha256: authorityDigest(successor.authority),
+      parentCheckpointSha256: canonicalHash(successor), parentLedgerSha256: history, originalPaymentSha256: canonicalHash(s.payment),
+      historicalSteps: Object.keys(successor.calls).sort(), approvedReviewSha256: sha,
+      expectedDeliveryFence: heldOrder.deliveryFenceVersion, expiresAt: Date.now() + 120_000 };
+    const setSweep = (preset = survey) => vi.stubEnv('ENGINE_SITE_QA_FRAME_SWEEP', JSON.stringify(preset));
+    const start = (actor = s.parent.id, origin = syntheticQaOrigin) => activateQaFrameSweep(s.db, () => s.storage, orderId, actor, origin);
+    setSweep({ ...survey, holdSha256: sha });
+    await expect(start()).rejects.toThrow('engine_qa_frame_sweep_parent_changed');
+    setSweep();
+    await expect(start('foreign_actor')).rejects.toThrow('engine_qa_frame_sweep_unavailable');
+    await expect(start(s.parent.id, 'https://unrelated.example')).rejects.toThrow('engine_qa_frame_sweep_unavailable');
+    expect(await readQaFrameSweepRecord(s.db, orderId)).toBeNull();
+    const surveyActivation = await start();
+    expect(await start()).toEqual(surveyActivation);
+    expect((await s.db.atomicOperationReceipt.findMany({ where: { orderId, kind: QA_FRAME_SWEEP_RECORD } }))).toHaveLength(1);
+    expect(await matchesEngineQaQueuePayment(s.db, orderId, activated.dispatch)).toBe(false);
+    expect(await matchesEngineQaQueuePayment(s.db, orderId, surveyActivation.dispatch)).toBe(true);
+    const current = await s.checkpoint();
+    expect(current.phase).toBe('native');
+    expect(current.calls).toEqual(successor.calls);
+    expect(current.outputs).toEqual(successor.outputs);
+    expect(current.qaFrameSweepParentAuthority).toEqual(successor.authority);
+    expect(storyContinuationLedgerPin(await s.ledger())).toBe(history);
+    const frameCall = (step: string, authority = current.authority) => reserveEngineCall(s.db, { authority,
+      call: { step, wireSha256: canonicalHash(step), maximumMicroUsd: authority.budget.steps.find(slot => slot.id === step)!.maximumMicroUsd } });
+    await expect(frameCall('page_3_0', successor.authority)).rejects.toThrow('engine_qa_frame_sweep_parent_closed');
+    await expect(frameCall('page_3_1')).rejects.toThrow('engine_step_not_authorized');
+    await expect(frameCall('page_3_0_qa2')).rejects.toThrow('engine_step_not_authorized');
+    await expect(frameCall('page_2_0')).rejects.toThrow('engine_step_not_authorized');
+    expect((await frameCall('page_3_0')).dispatchGranted).toBe(true);
+    expect((await frameCall('page_3_0')).dispatchGranted).toBe(false);
+    expect(await inspectEngineOrderMeter(s.db, current.authority)).toMatchObject({ knownEstimateMicroUsd: 1281, pendingCalls: 1 });
+    expect(engineQaCanReadFrameSweep(s.parent.id, syntheticQaOrigin)).toBe(true);
+    expect(engineQaCanReadFrameSweep(s.parent.id, 'https://unrelated.example')).toBe(false);
+    await expect(loadEngineReaderBook(s.db, s.storage, orderId, true)).rejects.toThrow('engine_reader_not_materialized');
+    // A well-formed diagnostic stays within private QA even when all materialized assets exist.
+    const image = { assetId: 'ca0336c8-544d-4475-802a-62db7bab2199', sha256: candidateSha };
+    const report = Array.from({ length: 9 }, (_, n) => ({ pageNumber: n, contextSha: sha, image: { imageName: `page_${n}_${n === 2 ? 1 : 0}.png`, imageSha: candidateSha },
+      withheld: false, status: n === 2 ? 'held' : 'qa_supported', attempts: Array.from({ length: n === 2 ? 2 : 1 }, (_, attempt) => ({
+        attempt, status: n === 2 ? 'held' : 'qa_supported', imageSha: candidateSha, identityScore: 0.94, findings: [],
+      })) }));
+    const text = 'Synthetic text', textSha256 = assetBytesSha256(Buffer.from(text));
+    const book = { version: 'engine-site-reader/v1', title: text, childName: s.prepared.snapshot.request.child.name, voiceId: 'dad_v2', pdf: image,
+      pages: report.map(row => ({ pageNumber: row.pageNumber, text, image, audio: image, duration: 1.2 })),
+      manifest: { version: 'engine-site-book/v1', orderId, authoritySha256: authorityDigest(current.authority), sourceSha256: sha,
+        storyboardSha256: sha, imageQuality: current.authority.imageQuality, pdfSha256: candidateSha,
+        pages: report.map(row => ({ pageNumber: row.pageNumber, textSha256, imageSha256: candidateSha, audioSha256: candidateSha })) } };
+    const envelope = { version: FRAME_REVIEW_SWEEP, book, report };
+    expect(() => validateQaFrameSweepBook({ checkpoint: current }, { ...envelope, report: report.slice(0, 8) })).toThrow();
+    current.phase = 'operator';
+    current.outputs[QA_FRAME_SWEEP_BOOK] = await write(envelope);
+    await s.db.generationJob.update({ where: { orderId }, data: { currentStage: 'engine_site_operator', pipelineCache: { engineSite: current } } });
+    await s.db.order.update({ where: { id: orderId }, data: { status: 'needs_human_qa', manualReviewRequired: true,
+      deliveryHoldReason: 'engine_site_hold:infrastructure', lastError: QA_FRAME_SWEEP_COMPLETE } });
+    await expect(loadEngineReaderBook(s.db, s.storage, orderId)).rejects.toThrow('engine_reader_not_materialized');
+    const diagnostic = await loadEngineReaderBook(s.db, s.storage, orderId, true);
+    expect(diagnostic.diagnostic).toEqual(report);
+    expect(await engineFamilyBookReady(s.db, diagnostic)).toBe(false);
+    expect((await start()).runnable).toBe(false);
+    return;
+  }
   expect((await reserveEngineCall(s.db, { authority: successor.authority, call: fresh })).dispatchGranted).toBe(false);
   expect(await inspectEngineOrderMeter(s.db, successor.authority)).toMatchObject({ logicalCalls: 20, pendingCalls: 1, knownEstimateMicroUsd: 1211 });
 });

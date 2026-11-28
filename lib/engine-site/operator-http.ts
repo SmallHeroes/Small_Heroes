@@ -2,7 +2,7 @@ import 'server-only';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import type { EngineReaderPorts } from './reader-http';
-import { engineOperatorIds, loadEngineReaderBook } from './reader';
+import { engineOperatorIds, engineQaCanReadFrameSweep, loadEngineReaderBook } from './reader';
 import { engineHttpGuard, readEngineJson } from './order-http';
 import { engineFulfillmentEnabled, decideEngineBook, type EngineFulfillmentPorts, ENGINE_BOOK_SCOPE } from './fulfillment';
 import { readEngineLaunchPolicy, changeEngineLaunchPolicy } from './launch-policy';
@@ -31,13 +31,17 @@ import { activateEngineFrameReviewContinuation, canRecheckHeldFrame, configuredF
   frameReviewHoldMatches } from './frame-review-continuation';
 import { readFrameReviewContinuationRecord } from './frame-review-continuation-record';
 import { parseEngineCheckpoint } from './durable-worker';
+import { activateQaFrameSweep, configuredQaFrameSweepGrant, qaFrameSweepCanUseHold, qaFrameSweepHoldMatches } from './qa-frame-sweep-continuation';
+import { readQaFrameSweepRecord } from './qa-frame-sweep-record';
+import { QA_FRAME_SWEEP_COMPLETE } from './qa-frame-sweep-policy';
 const continuationActions = {
   continue_story: activateEngineStoryContinuation, continue_cover: activateEngineCoverContinuation,
   continue_appearance: activateEngineAppearanceContinuation,
   continue_landmark_review: activateEngineLandmarkReviewContinuation,
   continue_frame_review: activateEngineFrameReviewContinuation,
+  collect_illustration_diagnostics: activateQaFrameSweep,
 } as const;
-const continuationCommand = z.object({ action: z.enum(['continue_story', 'continue_cover', 'continue_appearance', 'continue_landmark_review', 'continue_frame_review']) }).strict();
+const continuationCommand = z.object({ action: z.enum(['continue_story', 'continue_cover', 'continue_appearance', 'continue_landmark_review', 'continue_frame_review', 'collect_illustration_diagnostics']) }).strict();
 const decisionSchema = z.object({ expectedBookSha256: digestSchema, expectedPreviousDecisionSha256: digestSchema.nullable(),
   expectedPolicySha256: digestSchema, idempotencyKey: identifierSchema, decision: z.enum(['approve', 'reject']), reason: z.string().trim().min(1).max(500) }).strict();
 const policyCommand = z.object({ idempotencyKey: identifierSchema, expectedPolicySha256: digestSchema, mode: z.enum(['required', 'off']),
@@ -87,6 +91,17 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
     const paymentCases=(await listEngineOperatorNotices(ports.db,orderId)).filter(notice=>notice.domain==='payment');
     const infrastructure=await readEngineInfrastructureReview(ports.db,orderId);
     if (infrastructure) {
+      if (infrastructure.code === QA_FRAME_SWEEP_COMPLETE && engineQaCanReadFrameSweep(actorId, req.nextUrl.origin)) {
+        const diagnostic = await loadEngineReaderBook(ports.db, ports.storage(), orderId, true);
+        if (!diagnostic.diagnostic) throw Error('Missing frame diagnostics');
+        const path = encodeURIComponent(orderId), assets = `/api/engine-site/v1/books/${path}/assets`;
+        return NextResponse.json({ kind: 'frame_diagnostic', title: diagnostic.book.title,
+          previewUrl: `/personal/book/${path}?preview=1`,
+          pdfUrl: `${assets}/${diagnostic.book.pdf.assetId}?preview=1`,
+          pages: diagnostic.diagnostic.map(row => ({ ...row,
+            imageUrl: row.withheld ? null : `${assets}/${diagnostic.book.pages[row.pageNumber].image.assetId}?preview=1` })),
+        }, { headers });
+      }
       const storyboardReviews = infrastructure.code === ENGINE_STORYBOARD_HELD || infrastructure.code === ENGINE_STORYBOARD_PREPARATION_REFUSED
         ? await readQaStoryboardReviews(ports.db, ports.storage, orderId, actorId, req.nextUrl.origin).catch(() => undefined)
         : undefined;
@@ -126,8 +141,15 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
         const job = await ports.db.generationJob.findUnique({ where: { orderId } });
         if (job && frameReviewHoldMatches(parseEngineCheckpoint(job.pipelineCache), frameGrant)) frameReviewContinuationAvailable = true;
       }
+      const sweepGrant = pageHold && infrastructure.code === ENGINE_SAVED_PAGE_HELD &&
+        engineQaCanReadFrameSweep(actorId, req.nextUrl.origin) ? configuredQaFrameSweepGrant(orderId) : null;
+      let frameSweepAvailable: true | undefined;
+      if (sweepGrant && pageHold && qaFrameSweepCanUseHold(pageHold, sweepGrant) && !await readQaFrameSweepRecord(ports.db, orderId)) {
+        const job = await ports.db.generationJob.findUnique({ where: { orderId } });
+        if (job && qaFrameSweepHoldMatches(parseEngineCheckpoint(job.pipelineCache), sweepGrant)) frameSweepAvailable = true;
+      }
       return NextResponse.json({ ...infrastructure, paymentCases, storyboardReviews, storyReadings, pageHold, storyContinuationScope,
-        coverContinuationAvailable, appearanceContinuationAvailable, landmarkReviewContinuationAvailable, frameReviewContinuationAvailable }, { headers });
+        coverContinuationAvailable, appearanceContinuationAvailable, landmarkReviewContinuationAvailable, frameReviewContinuationAvailable, frameSweepAvailable }, { headers });
     }
     let context:Awaited<ReturnType<typeof loadEngineReaderBook>>;
     try{context=await loadEngineReaderBook(ports.db,ports.storage(),orderId);}catch(error){if(paymentCases.length)return NextResponse.json({kind:'payment_proof',orderId,cases:paymentCases},{headers});throw error;}

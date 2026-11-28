@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-28 — Whole-book illustration diagnostics in protected QA
+
+- The existing `מגדל בשביל גלית` order stopped at page 2 after two illustrations. Both show a bottle that appears open. The letter and whale-tail clue are present. The saved storyboard calls for an unopened bottle, and its correction request included a blanket instruction to omit text. Guy asked to see the entire eight-page sequence and its actual findings together.
+- The optional `frame-review-sweep/v1` continuation carries the same fake-payment order, approved cover and prefix, held frame and its attempts, source, ledger, cutoff, and $12/121 limits. It draws each missing frame once before the new review pass. Each draw receives a standalone scene brief with visible actions, composition, props, effective states and source-bound clues. A required closed container gets a visible closure. Source-required markings can be drawn on their objects.
+- The private operator report records each frame and its findings. The Reader with Dad narration and the PDF use a separately bound diagnostic manifest. A known unusable safety review keeps its image private and shows a missing-image notice in the report. Ordinary clearance and family delivery still require the normal approval evidence. No order slot or retry allowance is reset.
+- Source-bound local rehearsal used the archived fictional manuscript with synthetic providers. It drew all six missing frames before review, recorded quality and malformed-review outcomes through page 8, resumed without additional calls, and assembled a private nine-scene PDF and nine Dad tracks. SQL tests verify the one-use continuation, historical and dispatcher binding, and private Reader scope. Live paid output and visual Linux PDF verification remain pending. [Decision Gate and evidence](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/overnight-book-20261127/whole-book-diagnostics-20261128/DECISION-GATE.md>)
+
 ## 2026-11-28 — Saved-frame activation receipt reads
 
 - Two authenticated attempts reached private receipt validation and returned to the held screen. Both Storage traces omitted the identity receipt despite intact private bytes, a matching settled meter row and a passing 1.0 identity score. The order remained at fence 2 with 37 settled calls and $2.348916 in estimates.

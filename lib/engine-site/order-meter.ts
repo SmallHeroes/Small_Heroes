@@ -26,6 +26,8 @@ import { readLandmarkReviewContinuationRecord } from './landmark-review-continua
 import { landmarkReviewContinuationKey } from './landmark-review-continuation-policy';
 import { frameReviewContinuationKey, isFrameReviewSuccessorStep } from './frame-review-materiality';
 import { readFrameReviewContinuationRecord } from './frame-review-continuation-record';
+import { qaFrameSweepAllowsStep, qaFrameSweepKey } from './qa-frame-sweep-policy';
+import { readQaFrameSweepRecord } from './qa-frame-sweep-record';
 
 const KINDS = {
   authority: 'engine_site_authority_v1', claim: 'engine_site_call_claim_v1', result: 'engine_site_call_result_v1',
@@ -68,20 +70,23 @@ export function engineCallAuthorityDigest(authority: EngineOrderAuthority, step:
   if (authority.appearanceContinuation && APPEARANCE_PARENT_STEPS.includes(step)) return authority.appearanceContinuation.parentAuthoritySha256;
   if (authority.landmarkReviewContinuation?.historicalSteps.includes(step)) return authority.landmarkReviewContinuation.parentAuthoritySha256;
   if (authority.frameReviewContinuation?.historicalSteps.includes(step)) return authority.frameReviewContinuation.parentAuthoritySha256;
+  if (authority.qaFrameSweep?.historicalSteps.includes(step)) return authority.qaFrameSweep.parentAuthoritySha256;
   return authorityDigest(authority);
 }
 
 export const isCarriedEngineCall = (authority: EngineOrderAuthority, step: string) =>
-  authority.frameReviewContinuation?.historicalSteps.includes(step) || authority.landmarkReviewContinuation?.historicalSteps.includes(step) ||
+  authority.qaFrameSweep?.historicalSteps.includes(step) || authority.frameReviewContinuation?.historicalSteps.includes(step) || authority.landmarkReviewContinuation?.historicalSteps.includes(step) ||
   authority.coverContinuation?.historicalSteps.includes(step) ||
   !!authority.appearanceContinuation && APPEARANCE_PARENT_STEPS.includes(step);
 
-export const carriedHistoryError = (authority: EngineOrderAuthority) => authority.frameReviewContinuation
+export const carriedHistoryError = (authority: EngineOrderAuthority) => authority.qaFrameSweep
+  ? 'engine_qa_frame_sweep_history_changed' : authority.frameReviewContinuation
   ? 'engine_frame_review_continuation_history_changed' : authority.landmarkReviewContinuation
   ? 'engine_landmark_review_continuation_history_changed'
   : authority.coverContinuation ? 'engine_cover_continuation_history_changed' : 'engine_appearance_continuation_history_changed';
 
-const carriedWriteError = (authority: EngineOrderAuthority) => authority.frameReviewContinuation
+const carriedWriteError = (authority: EngineOrderAuthority) => authority.qaFrameSweep
+  ? 'engine_qa_frame_sweep_parent_closed' : authority.frameReviewContinuation
   ? 'engine_frame_review_continuation_parent_closed' : authority.landmarkReviewContinuation
   ? 'engine_landmark_review_continuation_parent_closed'
   : authority.coverContinuation ? 'engine_cover_continuation_parent_closed' : 'engine_appearance_continuation_parent_closed';
@@ -121,6 +126,12 @@ async function assertDispatchable(tx: Tx, order: LockedOrder) {
 }
 
 async function requireAuthority(tx: Tx, authority: EngineOrderAuthority): Promise<void> {
+  if (authority.qaFrameSweep) {
+    const record = await readQaFrameSweepRecord(tx, authority.orderId);
+    if (!record || authorityDigest(record.authority) !== authorityDigest(authority)) engineSiteFail('engine_authority_missing_or_changed');
+    await requireAuthority(tx, record.parentCheckpoint.authority);
+    return;
+  }
   if (authority.frameReviewContinuation) {
     const record = await readFrameReviewContinuationRecord(tx, authority.orderId);
     if (!record || authorityDigest(record.authority) !== authorityDigest(authority)) engineSiteFail('engine_authority_missing_or_changed');
@@ -208,11 +219,13 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   const carriedSteps = authority.landmarkReviewContinuation?.historicalSteps ?? authority.coverContinuation?.historicalSteps ??
     (authority.appearanceContinuation ? APPEARANCE_PARENT_STEPS : []);
   const frameReview = authority.frameReviewContinuation;
-  const historical: typeof rows = [], carriedRows: typeof rows = [], frameReviewRows: typeof rows = [];
+  const sweep = authority.qaFrameSweep;
+  const historical: typeof rows = [], carriedRows: typeof rows = [], frameReviewRows: typeof rows = [], sweepRows: typeof rows = [];
   const stepAuthority = (step: string, row: typeof rows[number]) => {
     if (continuation && HISTORICAL_STORY_STEPS.includes(step)) historical.push(row);
     if (carriedSteps.includes(step)) carriedRows.push(row);
     if (frameReview?.historicalSteps.includes(step)) frameReviewRows.push(row);
+    if (sweep?.historicalSteps.includes(step)) sweepRows.push(row);
     return engineCallAuthorityDigest(authority, step);
   };
   for (const row of rows) {
@@ -245,6 +258,9 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   if (frameReview && (storyContinuationLedgerPin(frameReviewRows) !== frameReview.parentLedgerSha256 ||
       frameReview.historicalSteps.some(step => !results.get(step)?.completed || results.get(step)?.estimatedMicroUsd === null ||
         !results.get(step)?.privateResultAssetId))) engineSiteFail('engine_frame_review_continuation_parent_ledger_changed');
+  if (sweep && (storyContinuationLedgerPin(sweepRows) !== sweep.parentLedgerSha256 ||
+      sweep.historicalSteps.some(step => !results.get(step)?.completed || results.get(step)?.estimatedMicroUsd === null ||
+        !results.get(step)?.privateResultAssetId))) engineSiteFail('engine_qa_frame_sweep_history_changed');
   if ([...results.values()].some(result => claims.get(result.step)?.wireSha256 !== result.wireSha256)) {
     engineSiteFail('engine_result_without_claim');
   }
@@ -297,6 +313,11 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
     const slot = pageReviewRetrySlot(result.step);
     if (!slot || result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId)
       engineSiteFail('engine_page_review_retry_evidence_invalid');
+    // An isolated QA survey records the cutoff beside its saved frame. This known debit has no replacement attempt.
+    if (sweep && qaFrameSweepAllowsStep(sweep.pageNumber, result.step)) {
+      coveredFailures++;
+      continue;
+    }
     const next = nextCall?.step === slot ? nextCall : undefined;
     const successor = claims.get(slot) ?? next, outcome = results.get(slot);
     if (successor?.wireSha256 === result.wireSha256 &&
@@ -331,6 +352,7 @@ export async function reserveEngineCall(db: PrismaClient, input: {
   // A caller cannot lower a claim below the approved worst-case reserve to squeeze in more calls.
   if (!slot || call.maximumMicroUsd !== slot.maximumMicroUsd ||
       authority.storyContinuation && HISTORICAL_STORY_STEPS.includes(call.step) ||
+      authority.qaFrameSweep && !qaFrameSweepAllowsStep(authority.qaFrameSweep.pageNumber, call.step) ||
       isCarriedEngineCall(authority, call.step))
     engineSiteFail('engine_step_not_authorized');
   const key = callKey(authority.orderId, call.step, 'claim');
@@ -349,6 +371,8 @@ export async function reserveEngineCall(db: PrismaClient, input: {
         engineSiteFail('engine_landmark_review_continuation_parent_closed');
       if (!authority.frameReviewContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: frameReviewContinuationKey(authority.orderId) } }))
         engineSiteFail('engine_frame_review_continuation_parent_closed');
+      if (!authority.qaFrameSweep && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: qaFrameSweepKey(authority.orderId) } }))
+        engineSiteFail('engine_qa_frame_sweep_parent_closed');
       await input.assertWorker?.(tx);
     },
     run: async tx => {

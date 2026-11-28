@@ -30,6 +30,7 @@ import { appearanceContinuationAuthoritySchema, APPEARANCE_CLOSED_SLOTS, APPEARA
 import { LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewContinuationAuthoritySchema, landmarkReviewSuccessorStep } from './landmark-review-continuation-policy';
 import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinuationAuthoritySchema,
   frameReviewSuccessorStep, isFrameReviewSuccessorStep } from './frame-review-materiality';
+import { QA_FRAME_SWEEP_COMPLETE, qaFrameSweepAllowsStep, qaFrameSweepAuthoritySchema } from './qa-frame-sweep-policy';
 
 export const ENGINE_SITE_PROTOCOL = 'engine-site/v1' as const;
 export const STORYBOARD_APPEARANCE_SOURCE = 'storyboard-appearance-source/v1' as const;
@@ -65,6 +66,7 @@ const ENGINE_QUALITY_HOLDS: Readonly<Record<string, 'storyboard' | 'story' | 'il
   [ENGINE_STORY_CONTENT_REPAIR_REFUSED]: 'story', [ENGINE_STORY_COMPARISON_RETRY_HELD]: 'story',
   [ENGINE_STORYBOARD_PACKET_LIMIT]: 'storyboard',
   [ENGINE_SAVED_PAGE_HELD]: 'illustration',
+  [QA_FRAME_SWEEP_COMPLETE]: 'illustration',
 });
 export function engineQualityHoldDomain(code: string | null | undefined) {
   return code && Object.prototype.hasOwnProperty.call(ENGINE_QUALITY_HOLDS, code) ? ENGINE_QUALITY_HOLDS[code] : undefined;
@@ -117,6 +119,7 @@ export const engineOrderAuthoritySchema = z.object({
   landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
   frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
   frameReviewContinuation: frameReviewContinuationAuthoritySchema.optional(),
+  qaFrameSweep: qaFrameSweepAuthoritySchema.optional(),
   storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
   savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: such holds park. */
@@ -220,6 +223,17 @@ export const engineOrderAuthoritySchema = z.object({
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['frameReviewContinuation'], message: 'frame_review_continuation_bundle_incomplete' });
   } else if (frameReviewSlots.length) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['frameReviewContinuation'], message: 'frame_review_continuation_slots_unbound' });
+  }
+  if (value.qaFrameSweep) {
+    const sweep = value.qaFrameSweep, parent = value.frameReviewContinuation;
+    const historical = new Set(sweep.historicalSteps);
+    const consumedPage = [0, 1].flatMap(a => ['', '_qa', '_identity'].map(suffix => `page_${sweep.pageNumber}_${a}${suffix}`));
+    if (!parent || sweep.pageNumber <= parent.pageNumber || parent.originalPaymentSha256 !== sweep.originalPaymentSha256 ||
+        sweep.activatedAt < parent.activatedAt || !value.entitlements.narration || !value.entitlements.pdf ||
+        ![...parent.historicalSteps, frameReviewSuccessorStep(parent.pageNumber), ...consumedPage].every(id => historical.has(id)) ||
+        sweep.historicalSteps.some(id => qaFrameSweepAllowsStep(sweep.pageNumber, id) ||
+          !value.budget.steps.some(slot => slot.id === id)))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['qaFrameSweep'], message: 'qa_frame_sweep_bundle_incomplete' });
   }
   const narrationRetrySlot = value.budget.steps.find(slot => slot.id === NARRATION_RETRY_SLOT.id);
   if (value.narrationRetryPolicy

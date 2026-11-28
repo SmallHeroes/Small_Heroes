@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import type { QaStoryboardIssue, QaStoryboardReview } from '@/lib/engine-site/qa-storyboard-reviews';
 import type { QaStoryReading } from '@/lib/engine-site/qa-story-readings';
 import type { SavedPageHold } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import type { FrameSweepRow } from '@/lib/personal-wizard/frame-review-sweep';
 const storyReviewTitle = 'ביקורת הטקסט עצרה את הספר';
 const qualityHoldCopy: Partial<Record<string, { title: string; reason: string; reviewsExpected?: true }>> = {
   engine_story_preparation_refused: {
@@ -71,10 +72,13 @@ type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];hol
   appearanceContinuationAvailable?: boolean;
   landmarkReviewContinuationAvailable?: boolean;
   frameReviewContinuationAvailable?: boolean;
+  frameSweepAvailable?: boolean;
   diagnosis?:StopDiagnosis|null;
   storyboardReviews?: QaStoryboardReview[]; storyReadings?: QaStoryReading[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
-type Review=BookReview|InfrastructureReview|PaymentProofReview;
+type FrameDiagnosticReview = { kind: 'frame_diagnostic'; title: string; previewUrl: string; pdfUrl: string;
+  paymentCases?: PaymentCase[]; pages: (FrameSweepRow & { imageUrl: string | null })[] };
+type Review=BookReview|InfrastructureReview|PaymentProofReview|FrameDiagnosticReview;
 const pageHoldReasons: Record<SavedPageHold['reason'], string> = {
   unusable_evidence: 'ביקורת האיור לא סיפקה ראיות שאפשר להשתמש בהן.',
   unsafe_or_invalid: 'בדיקת הבטיחות או התאמת הראיות לדרישות לא עברה.',
@@ -97,18 +101,19 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       .then(async r => { if (!r.ok) throw Error('denied'); setData(await r.json()); }).catch(() => { if (!abort.signal.aborted) setMessage('אין גישה לבדיקה, או שהספר טרם מוכן.'); });
     return () => abort.abort();
   }, [orderId]);
-  async function continueQualityHold(action: 'continue_story' | 'continue_cover' | 'continue_appearance' | 'continue_landmark_review' | 'continue_frame_review') {
+  async function continueQualityHold(action: 'continue_story' | 'continue_cover' | 'continue_appearance' | 'continue_landmark_review' | 'continue_frame_review' | 'collect_illustration_diagnostics') {
     if (busy || data?.kind !== 'infrastructure') return;
     const available = { continue_cover: data.coverContinuationAvailable, continue_story: data.storyContinuationScope,
       continue_appearance: data.appearanceContinuationAvailable, continue_landmark_review: data.landmarkReviewContinuationAvailable,
-      continue_frame_review: data.frameReviewContinuationAvailable };
+      continue_frame_review: data.frameReviewContinuationAvailable, collect_illustration_diagnostics: data.frameSweepAvailable };
     if (!available[action]) return;
     setBusy(true);
     const messages = { continue_cover: 'בודקים את הכריכה ואת הקבלות מההרצה הקודמת…',
       continue_story: 'בודקים את הטקסט ואת הקבלות מההרצה הקודמת…',
       continue_appearance: 'בודקים את התיאור ואת הקבלות לפני המשך האיורים…',
       continue_landmark_review: 'בודקים את האיור השמור ואת הקבלות לפני ביקורת חדשה…',
-      continue_frame_review: 'בודקים את האיור המתוקן ואת הקבלות לפני ביקורת חדשה…' };
+      continue_frame_review: 'בודקים את האיור המתוקן ואת הקבלות לפני ביקורת חדשה…',
+      collect_illustration_diagnostics: 'בודקים את האיורים והקבלות ומכינים את העמודים החסרים…' };
     setMessage(messages[action]);
     try {
       const result = await fetch(`/api/engine-site/v1/review/${encodeURIComponent(orderId)}`, {
@@ -121,7 +126,7 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     } finally { setBusy(false); }
   }
   async function act(decision: 'approve' | 'reject' | 'off' | 'required' | 'resume' | 'fail') {
-    if (!data || data.kind==='payment_proof' || !reason.trim() || busy) return; setBusy(true); setMessage('');
+    if (!data || data.kind==='payment_proof' || data.kind==='frame_diagnostic' || !reason.trim() || busy) return; setBusy(true); setMessage('');
     const policy = decision === 'off' || decision === 'required';
     try {
       const res = await fetch(policy ? '/api/engine-site/v1/review-policy' : `/api/engine-site/v1/review/${encodeURIComponent(orderId)}`, {
@@ -137,6 +142,26 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     } catch { setMessage('תוצאת הפעולה אינה ידועה. רעננו כדי לקרוא את הרשומה השמורה לפני פעולה נוספת.'); }
     finally { setBusy(false); }
   }
+  if (data?.kind === 'frame_diagnostic') return <main dir="rtl" style={{ maxWidth: 920, margin: '3rem auto', padding: 24 }}>
+    <h1>{data.title}</h1>
+    <p>תצוגת בדיקה פרטית עם תוצאות הביקורת לכל העמודים.</p>
+    <p><a href={data.previewUrl}>לרידר עם קריינות אבא</a>{' · '}<a href={data.pdfUrl}>להורדת PDF הבדיקה</a></p>
+    {data.pages.map(row => <section key={row.pageNumber} style={{ paddingBlock: 20, borderBlockStart: '1px solid #ddd' }}>
+      <h2>{row.pageNumber ? `עמוד ${row.pageNumber}` : 'כריכה'}</h2>
+      <p>{row.status === 'qa_supported' ? 'עבר ביקורת' : 'נשמר עם ממצאים'}</p>
+      {row.imageUrl ? <img src={row.imageUrl} alt={row.pageNumber ? `האיור של עמוד ${row.pageNumber}` : 'איור הכריכה'}
+        loading="lazy" style={{ width: 'min(100%, 300px)', height: 'auto' }} /> :
+        <p>התמונה ממתינה לראיית בטיחות שמאפשרת להציג אותה.</p>}
+      {row.attempts.map(attempt => <details key={attempt.attempt} open={row.status !== 'qa_supported'}>
+        <summary>ניסיון {attempt.attempt + 1}{attempt.identityScore !== null && ` · דמיון ${attempt.identityScore.toFixed(2)}`}</summary>
+        {attempt.error && <p dir="ltr"><bdi>{attempt.error}</bdi></p>}
+        {attempt.findings.length ? <ul>{attempt.findings.map((finding, index) => <li key={index}>
+          <strong>{impactLabels[finding.impact as keyof typeof impactLabels] ?? finding.impact}</strong>{' · '}
+          <bdi>{finding.requirement}</bdi>{' · '}<bdi>{finding.note}</bdi>
+        </li>)}</ul> : <p>אין ממצאים מתועדים לניסיון.</p>}
+      </details>)}
+    </section>)}
+  </main>;
   if(data?.kind==='payment_proof')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
     <h1>אימות התשלום דורש בדיקה</h1><p>הספק או ההודעה החתומה לא עברו את בדיקת ההתאמה להזמנה. אין כאן אישור תשלום או הרשאה ליצירת ספר.</p>
     <p>יש לבדוק את הגדרות ערוץ התשלום ואת הרשומה המאומתת של הספק. הוכחה תקינה במסלול הרגיל תסגור התראות על ניסיון התשלום; התראה על חיוב נוסף דורשת טיפול מתועד נפרד.</p>
@@ -215,6 +240,9 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     </button></p>}
     {data.frameReviewContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_frame_review')}>
       ביקורת אחת על האיור המתוקן והמשך הספר
+    </button></p>}
+    {data.frameSweepAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('collect_illustration_diagnostics')}>
+      השלמת האיורים והצגת הממצאים לכל הספר
     </button></p>}
     {data.pageHold && <section aria-label="פרטי האיור">
       <h2>{data.pageHold.pageNumber === 0 ? 'כריכה' : 'עמוד ' + data.pageHold.pageNumber}</h2>

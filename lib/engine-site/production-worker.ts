@@ -10,6 +10,7 @@ import { createEngineMaterializer } from './materialize';
 import { engineFulfillmentEnabled, reconcileEngineBook, failEngineOrder, engineSiteOrigin } from './fulfillment';
 import { assertEnvSeparation, assertProdGenerationAllowed } from '@/lib/generation-chunked/env-separation-guard';
 import { engineAbsoluteDeadlineExpired } from './execution-deadlines';
+import { ENGINE_QA_FAKE_PROVIDER, ENGINE_QA_VOICE, engineQaScope } from './qa-order-policy';
 
 export async function startProductionPersonalJob(db: PrismaClient, orderId: string) {
   const policy = configuredEngineSpendPolicy();
@@ -39,6 +40,10 @@ async function runWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 
       queued && checkpoint.authority.policySha256 !== enginePolicyDigest(policy)))
     return { kind: 'skipped' as const, code: 'engine_executor_revision_mismatch' };
   const loaded = await loadEngineOrderSnapshot(db, orderId), storage = productionEnginePrivateStorage();
+  if (checkpoint?.authority.qaFrameSweep && (!queued || engineQaScope()?.payment !== 'fake' ||
+      loaded.order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER || loaded.snapshot.request.bookOptions.voiceId !== ENGINE_QA_VOICE ||
+      checkpoint.phase === 'accept'))
+    engineSiteFail('engine_qa_frame_sweep_scope');
   const reconcile = async () => {
     const result = await reconcileEngineBook(db, orderId, { storage, origin: engineSiteOrigin() });
     return ['retry_scheduled', 'busy'].includes(result.status);
