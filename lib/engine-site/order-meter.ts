@@ -24,6 +24,8 @@ import { readAppearanceContinuationRecord } from './appearance-continuation-reco
 import { appearanceContinuationKey, APPEARANCE_PARENT_STEPS } from './appearance-continuation-policy';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
 import { landmarkReviewContinuationKey } from './landmark-review-continuation-policy';
+import { frameReviewContinuationKey, isFrameReviewSuccessorStep } from './frame-review-materiality';
+import { readFrameReviewContinuationRecord } from './frame-review-continuation-record';
 
 const KINDS = {
   authority: 'engine_site_authority_v1', claim: 'engine_site_call_claim_v1', result: 'engine_site_call_result_v1',
@@ -65,21 +67,25 @@ export function engineCallAuthorityDigest(authority: EngineOrderAuthority, step:
   if (authority.coverContinuation?.historicalSteps.includes(step)) return authority.coverContinuation.parentAuthoritySha256;
   if (authority.appearanceContinuation && APPEARANCE_PARENT_STEPS.includes(step)) return authority.appearanceContinuation.parentAuthoritySha256;
   if (authority.landmarkReviewContinuation?.historicalSteps.includes(step)) return authority.landmarkReviewContinuation.parentAuthoritySha256;
+  if (authority.frameReviewContinuation?.historicalSteps.includes(step)) return authority.frameReviewContinuation.parentAuthoritySha256;
   return authorityDigest(authority);
 }
 
 export const isCarriedEngineCall = (authority: EngineOrderAuthority, step: string) =>
-  authority.landmarkReviewContinuation?.historicalSteps.includes(step) ||
+  authority.frameReviewContinuation?.historicalSteps.includes(step) || authority.landmarkReviewContinuation?.historicalSteps.includes(step) ||
   authority.coverContinuation?.historicalSteps.includes(step) ||
   !!authority.appearanceContinuation && APPEARANCE_PARENT_STEPS.includes(step);
 
-export const carriedHistoryError = (authority: EngineOrderAuthority) => authority.landmarkReviewContinuation
+export const carriedHistoryError = (authority: EngineOrderAuthority) => authority.frameReviewContinuation
+  ? 'engine_frame_review_continuation_history_changed' : authority.landmarkReviewContinuation
   ? 'engine_landmark_review_continuation_history_changed'
   : authority.coverContinuation ? 'engine_cover_continuation_history_changed' : 'engine_appearance_continuation_history_changed';
 
-const carriedWriteError = (authority: EngineOrderAuthority) => authority.landmarkReviewContinuation
+const carriedWriteError = (authority: EngineOrderAuthority) => authority.frameReviewContinuation
+  ? 'engine_frame_review_continuation_parent_closed' : authority.landmarkReviewContinuation
   ? 'engine_landmark_review_continuation_parent_closed'
   : authority.coverContinuation ? 'engine_cover_continuation_parent_closed' : 'engine_appearance_continuation_parent_closed';
+const isNativeReviewReask = (step: string) => /^page_[0-8]_[0-2]_qa2$/.test(step) || isFrameReviewSuccessorStep(step);
 
 type LockedOrder = {
   id: string; status: string; deliveryHoldReason: string | null; manualReviewRequired: boolean;
@@ -115,6 +121,12 @@ async function assertDispatchable(tx: Tx, order: LockedOrder) {
 }
 
 async function requireAuthority(tx: Tx, authority: EngineOrderAuthority): Promise<void> {
+  if (authority.frameReviewContinuation) {
+    const record = await readFrameReviewContinuationRecord(tx, authority.orderId);
+    if (!record || authorityDigest(record.authority) !== authorityDigest(authority)) engineSiteFail('engine_authority_missing_or_changed');
+    await requireAuthority(tx, record.parentCheckpoint.authority);
+    return;
+  }
   if (authority.landmarkReviewContinuation) {
     const record = await readLandmarkReviewContinuationRecord(tx, authority.orderId);
     if (!record || authorityDigest(record.authority) !== authorityDigest(authority))
@@ -195,10 +207,12 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   const carried = authority.landmarkReviewContinuation ?? authority.coverContinuation ?? authority.appearanceContinuation;
   const carriedSteps = authority.landmarkReviewContinuation?.historicalSteps ?? authority.coverContinuation?.historicalSteps ??
     (authority.appearanceContinuation ? APPEARANCE_PARENT_STEPS : []);
-  const historical: typeof rows = [], carriedRows: typeof rows = [];
+  const frameReview = authority.frameReviewContinuation;
+  const historical: typeof rows = [], carriedRows: typeof rows = [], frameReviewRows: typeof rows = [];
   const stepAuthority = (step: string, row: typeof rows[number]) => {
     if (continuation && HISTORICAL_STORY_STEPS.includes(step)) historical.push(row);
     if (carriedSteps.includes(step)) carriedRows.push(row);
+    if (frameReview?.historicalSteps.includes(step)) frameReviewRows.push(row);
     return engineCallAuthorityDigest(authority, step);
   };
   for (const row of rows) {
@@ -228,6 +242,9 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
         !results.get(step)?.privateResultAssetId)))
     engineSiteFail(authority.landmarkReviewContinuation ? 'engine_landmark_review_continuation_parent_ledger_changed'
       : authority.coverContinuation ? 'engine_cover_continuation_parent_ledger_changed' : 'engine_appearance_continuation_parent_ledger_changed');
+  if (frameReview && (storyContinuationLedgerPin(frameReviewRows) !== frameReview.parentLedgerSha256 ||
+      frameReview.historicalSteps.some(step => !results.get(step)?.completed || results.get(step)?.estimatedMicroUsd === null ||
+        !results.get(step)?.privateResultAssetId))) engineSiteFail('engine_frame_review_continuation_parent_ledger_changed');
   if ([...results.values()].some(result => claims.get(result.step)?.wireSha256 !== result.wireSha256)) {
     engineSiteFail('engine_result_without_claim');
   }
@@ -288,7 +305,7 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   const blocked = pendingCalls > 0 || unknownCalls > 0 || failedCalls > coveredFailures || overReservedCalls > 0 ||
     accountedMicroUsd > authority.budget.maximumMicroUsd || claims.size > authority.budget.maximumCalls;
   return { accountedMicroUsd, knownEstimateMicroUsd, pendingCalls, unknownCalls, failedCalls, overReservedCalls,
-    nativeReviewReasks: [...claims.keys()].filter(step => /^page_[0-8]_[0-2]_qa2$/.test(step)).length,
+    nativeReviewReasks: [...claims.keys()].filter(isNativeReviewReask).length,
     logicalCalls: claims.size, blocked, kind: 'estimate_not_invoice' as const };
 }
 
@@ -330,12 +347,14 @@ export async function reserveEngineCall(db: PrismaClient, input: {
         engineSiteFail('engine_appearance_continuation_parent_closed');
       if (!authority.landmarkReviewContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: landmarkReviewContinuationKey(authority.orderId) } }))
         engineSiteFail('engine_landmark_review_continuation_parent_closed');
+      if (!authority.frameReviewContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: frameReviewContinuationKey(authority.orderId) } }))
+        engineSiteFail('engine_frame_review_continuation_parent_closed');
       await input.assertWorker?.(tx);
     },
     run: async tx => {
       const state = await snapshot(tx, authority, key, call);
       if (state.blocked) engineSiteFail('engine_previous_call_unresolved_or_failed');
-      if (/^page_[0-8]_[0-2]_qa2$/.test(call.step) && state.nativeReviewReasks >= NATIVE_BOOK_REVIEW_REASKS)
+      if (isNativeReviewReask(call.step) && state.nativeReviewReasks >= NATIVE_BOOK_REVIEW_REASKS)
         engineSiteFail('engine_native_review_reask_limit');
       if (state.logicalCalls >= authority.budget.maximumCalls ||
           add(state.accountedMicroUsd, call.maximumMicroUsd) > authority.budget.maximumMicroUsd) engineSiteFail('engine_budget_exhausted');

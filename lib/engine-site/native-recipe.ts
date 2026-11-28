@@ -43,6 +43,7 @@ import { canonicalHash } from '@/lib/canonical-json';
 import { ENGINE_SITE_LAUNCH_OFFER } from './offer-definition';
 import { ENGINE_SAVED_PAGE_HELD, ENGINE_STORYBOARD_HELD, EngineSiteError, engineSiteFail } from './contract';
 import { createNativeReviewCaller } from './native-page-review';
+import { FRAME_REVIEW_HOLD_OUTPUT } from './frame-review-materiality';
 import { loadEnginePrivateAsset, readEnginePrivateBytes, assetBytesSha256, type EnginePrivateAsset } from './private-assets';
 import { prepareEngineImage, prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime, EngineProviderResult, EngineRecipe } from './durable-worker';
@@ -231,10 +232,13 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     let prepared: any = await runtime.load('prepared_source');
     const cover = authority.coverContinuation;
     const landmarkReview = authority.landmarkReviewContinuation;
+    const frameReview = authority.frameReviewContinuation;
     const coverParentHold = cover ? savedPageHoldSchema.parse(await runtime.load(SAVED_PAGE_HOLD_OUTPUT)) : undefined;
     if (landmarkReview && (!prepared || canonicalHash(prepared) !== landmarkReview.preparedSourceSha256 ||
         canonicalHash(savedPageHoldSchema.parse(await runtime.load(SAVED_PAGE_HOLD_OUTPUT))) !== landmarkReview.savedPageHoldSha256))
       engineSiteFail('engine_landmark_review_continuation_parent_changed');
+    if (frameReview && canonicalHash(savedPageHoldSchema.parse(await runtime.load(LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT))) !== frameReview.savedPageHoldSha256)
+      engineSiteFail('engine_frame_review_continuation_parent_changed');
     if (cover && (!prepared || snapshot.appearance.kind !== 'description' ||
         canonicalHash(prepared) !== cover.preparedSourceSha256 || canonicalHash(coverParentHold) !== cover.savedPageHoldSha256))
       engineSiteFail('engine_cover_continuation_evidence_changed');
@@ -556,6 +560,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(authority.savedPageRecoveryPolicy && authority.pageRedrawRecoveryPolicy ? { pageRedraw: authority.pageRedrawRecoveryPolicy } : {}),
         ...(authority.landmarkReviewCatalogue ? { landmarkReviewCatalogue: authority.landmarkReviewCatalogue } : {}),
         ...(landmarkReview ? { landmarkReviewContinuation: { pageNumber: landmarkReview.pageNumber, candidateSha: landmarkReview.candidateSha } } : {}),
+        ...(frameReview ? { frameReviewContinuation: { pageNumber: frameReview.pageNumber, candidateSha: frameReview.candidateSha } } : {}),
         ...(args.replayLandmarkFrames ? { replayLandmarkFrames: true as const } : {}),
         ...(authority.coverCameraRecoveryPolicy ? { coverCameraRecovery: authority.coverCameraRecoveryPolicy } : {}),
         ...(coverParentHold ? { coverContinuation: coverParentHold } : {}),
@@ -585,7 +590,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
           });
         }, judge: judged, identity, save: (name, value) => {
           if (name === SAVED_PAGE_HOLD_OUTPUT && authority.savedPageRecoveryPolicy)
-            return runtime.save(landmarkReview ? LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT : name, savedPageHoldSchema.parse(value))
+            return runtime.save(frameReview ? FRAME_REVIEW_HOLD_OUTPUT : landmarkReview ? LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT : name, savedPageHoldSchema.parse(value))
               .then(() => engineSiteFail(ENGINE_SAVED_PAGE_HELD));
           if (name === COVER_CONTINUATION_HOLD_OUTPUT && cover)
             return runtime.save(name, z.union([savedPageHoldSchema, coverContinuationHoldSchema]).parse(value))

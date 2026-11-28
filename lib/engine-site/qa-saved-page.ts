@@ -3,6 +3,7 @@ import type { PrismaClient } from '@prisma/client';
 import { COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { z } from 'zod';
 import { ENGINE_SAVED_PAGE_HELD } from './contract';
+import { FRAME_REVIEW_HOLD_OUTPUT } from './frame-review-materiality';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
 import { qaHeldOperatorCheckpoint } from './qa-storyboard-reviews';
@@ -13,7 +14,8 @@ export async function readQaSavedPageHold(db: PrismaClient, storage: () => Engin
   const checkpoint = await qaHeldOperatorCheckpoint(db, orderId, actorId, origin, [ENGINE_SAVED_PAGE_HELD]);
   if (checkpoint?.authority.savedPageRecoveryPolicy !== SAVED_PAGE_RECOVERY) return;
   const output = checkpoint.authority.coverContinuation ? COVER_CONTINUATION_HOLD_OUTPUT
-    : checkpoint.authority.landmarkReviewContinuation ? LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT : SAVED_PAGE_HOLD_OUTPUT;
+    : checkpoint.authority.frameReviewContinuation ? FRAME_REVIEW_HOLD_OUTPUT
+      : checkpoint.authority.landmarkReviewContinuation ? LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT : SAVED_PAGE_HOLD_OUTPUT;
   const id = checkpoint.outputs[output];
   if (!id) return;
   const asset = await loadEnginePrivateAsset(db, id);

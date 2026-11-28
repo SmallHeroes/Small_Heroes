@@ -70,6 +70,7 @@ type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];hol
   coverContinuationAvailable?: boolean;
   appearanceContinuationAvailable?: boolean;
   landmarkReviewContinuationAvailable?: boolean;
+  frameReviewContinuationAvailable?: boolean;
   diagnosis?:StopDiagnosis|null;
   storyboardReviews?: QaStoryboardReview[]; storyReadings?: QaStoryReading[]; actions:{result:{value:{actorId:string;decidedAt:string;action:string;reason:string}}}[]};
 type PaymentProofReview={kind:'payment_proof';orderId:string;cases:PaymentCase[]};
@@ -96,16 +97,18 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       .then(async r => { if (!r.ok) throw Error('denied'); setData(await r.json()); }).catch(() => { if (!abort.signal.aborted) setMessage('אין גישה לבדיקה, או שהספר טרם מוכן.'); });
     return () => abort.abort();
   }, [orderId]);
-  async function continueQualityHold(action: 'continue_story' | 'continue_cover' | 'continue_appearance' | 'continue_landmark_review') {
+  async function continueQualityHold(action: 'continue_story' | 'continue_cover' | 'continue_appearance' | 'continue_landmark_review' | 'continue_frame_review') {
     if (busy || data?.kind !== 'infrastructure') return;
     const available = { continue_cover: data.coverContinuationAvailable, continue_story: data.storyContinuationScope,
-      continue_appearance: data.appearanceContinuationAvailable, continue_landmark_review: data.landmarkReviewContinuationAvailable };
+      continue_appearance: data.appearanceContinuationAvailable, continue_landmark_review: data.landmarkReviewContinuationAvailable,
+      continue_frame_review: data.frameReviewContinuationAvailable };
     if (!available[action]) return;
     setBusy(true);
     const messages = { continue_cover: 'בודקים את הכריכה ואת הקבלות מההרצה הקודמת…',
       continue_story: 'בודקים את הטקסט ואת הקבלות מההרצה הקודמת…',
       continue_appearance: 'בודקים את התיאור ואת הקבלות לפני המשך האיורים…',
-      continue_landmark_review: 'בודקים את האיור השמור ואת הקבלות לפני ביקורת חדשה…' };
+      continue_landmark_review: 'בודקים את האיור השמור ואת הקבלות לפני ביקורת חדשה…',
+      continue_frame_review: 'בודקים את האיור המתוקן ואת הקבלות לפני ביקורת חדשה…' };
     setMessage(messages[action]);
     try {
       const result = await fetch(`/api/engine-site/v1/review/${encodeURIComponent(orderId)}`, {
@@ -209,6 +212,9 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     </button></p>}
     {data.landmarkReviewContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_landmark_review')}>
       בדיקה חדשה של האיור השמור והמשך הספר
+    </button></p>}
+    {data.frameReviewContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_frame_review')}>
+      ביקורת אחת על האיור המתוקן והמשך הספר
     </button></p>}
     {data.pageHold && <section aria-label="פרטי האיור">
       <h2>{data.pageHold.pageNumber === 0 ? 'כריכה' : 'עמוד ' + data.pageHold.pageNumber}</h2>

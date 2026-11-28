@@ -4,6 +4,7 @@ import { canonicalHash } from '@/lib/canonical-json';
 import { planGPTImageRequest, generateGPTImage, type GenerateGPTImageInput } from '@/lib/generate-image';
 import { generationTimeoutMs } from '@/lib/personal-wizard/story-config';
 import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
+import { FRAME_REVIEW_MATERIALITY_INSTRUCTION, FRAME_REVIEW_MODEL, frameReviewModel } from './frame-review-materiality';
 import { renderMaximum } from '@/scripts/personal-simple-book-reviewed-audition';
 import { authorityDigest, engineOrderAuthoritySchema, engineSiteFail, type EngineOrderAuthority } from './contract';
 import { assetBytesSha256 } from './private-assets';
@@ -186,6 +187,11 @@ export function prepareEngineResponse(a: EngineOrderAuthority, step: string, bod
       !Number.isInteger(bodyInput.max_output_tokens) || bodyInput.max_output_tokens < 1 || bodyInput.max_output_tokens > 55_000)
     engineSiteFail('engine_responses_plan_invalid');
   const body: Record<string, any> = structuredClone({ ...bodyInput, background: true, store: false });
+  if (frameReviewModel(step, authority.frameReviewMateriality) === FRAME_REVIEW_MODEL) {
+    if (bodyInput.model !== 'gpt-6.1-sol' || typeof bodyInput.instructions !== 'string') engineSiteFail('engine_frame_review_plan_invalid');
+    body.model = FRAME_REVIEW_MODEL;
+    body.instructions += FRAME_REVIEW_MATERIALITY_INSTRUCTION;
+  }
   if (schemaPolicy) {
     if (body.text?.format?.type !== 'json_schema' || body.text.format.strict !== true) engineSiteFail('engine_response_schema_format');
     const originalBytes = Buffer.byteLength(JSON.stringify(body));
@@ -231,7 +237,7 @@ export function prepareEngineResponse(a: EngineOrderAuthority, step: string, bod
     admitSaved(answer) {
       if (schemaPolicy) assertWire();
       const raw = answer.raw as any, cost = raw.model === body.model && raw.service_tier === 'default'
-        ? auditionUsageCost(raw.usage, body.model === 'gpt-6.1-sol' ? 'sol' : 'astra') : null;
+        ? auditionUsageCost(raw.usage, body.model === 'gpt-6-astra' ? 'astra' : 'sol') : null;
       if (answer.usable !== true || raw.status !== 'completed' || !/^resp_[A-Za-z0-9_-]+$/.test(raw.id) ||
           raw.usage?.output_tokens > body.max_output_tokens || cost === null || cost !== answer.estimatedMicroUsd ||
           canonicalHash(decodeOutput(raw)) !== canonicalHash(answer.output)) engineSiteFail('engine_saved_response_invalid');
@@ -255,7 +261,7 @@ export function prepareEngineResponse(a: EngineOrderAuthority, step: string, bod
       if (response.ok && /^resp_[A-Za-z0-9_-]+$/.test(raw.id) && (!pendingId || raw.id === pendingId) && ['queued', 'in_progress'].includes(raw.status))
         return { kind: 'pending', id: raw.id, raw };
       const cost = raw.model === body.model && raw.service_tier === 'default'
-        ? auditionUsageCost(raw.usage, body.model === 'gpt-6.1-sol' ? 'sol' : 'astra') : null;
+        ? auditionUsageCost(raw.usage, body.model === 'gpt-6-astra' ? 'astra' : 'sol') : null;
       const boundResponse = response.ok && typeof raw.id === 'string' && /^resp_[A-Za-z0-9_-]+$/.test(raw.id) &&
         (!pendingId || raw.id === pendingId);
       const responsesOutputLimit = boundResponse && raw.status === 'incomplete' && raw.error === null &&

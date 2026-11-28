@@ -8,6 +8,8 @@ import { authority as baseAuthority } from './fixtures';
 import { ENGINE_CURRENT_CUSTOMER_V9 } from '../current-engine-policy';
 import { engineProfileAuthority } from '../platform-policy';
 import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_MATERIALITY_INSTRUCTION, FRAME_REVIEW_MODEL, nativeReviewReceiptStep } from '../frame-review-materiality';
+import { prepareEngineResponse } from '../provider-plans';
 
 const ids = ['page_2_0_qa', 'page_2_0_qa2', 'page_2_1_qa', 'page_2_1_qa2', 'page_2_2_qa', 'sheet_entities_0_qa'];
 function authority(policy: boolean) {
@@ -52,5 +54,50 @@ describe('native page review: budget refusal of a page review keeps the paid fra
     for (const error of [new EngineSiteError('engine_previous_call_unresolved_or_failed'),
       Object.assign(Error('engine_budget_exhausted'), { code: 'engine_budget_exhausted' })])
       expect((await outcome(caller(error)('page_2_1_qa', body(), 'page'))).error).toBe(error);
+  });
+});
+
+describe('frame review materiality and Sol 6.2', () => {
+  it('changes a fresh frame wire only under the explicit policy, keeping its source, reserve and MED effort', () => {
+    const previous = authority(true), current = { ...previous, frameReviewMateriality: FRAME_REVIEW_MATERIALITY };
+    const input = body();
+    const initial = prepareEngineResponse(previous, 'page_2_1_qa', input, x => x, ports);
+    const updated = prepareEngineResponse(current, 'page_2_1_qa', input, x => x, ports);
+    const sheet = prepareEngineResponse(current, 'sheet_entities_0_qa', input, x => x, ports);
+    const repeat = prepareEngineResponse(current, 'page_2_1_qa', input, x => x, ports, { repeatPageReview: true });
+    expect(updated.wire).toMatchObject({ body: { ...input, model: FRAME_REVIEW_MODEL,
+      instructions: input.instructions + FRAME_REVIEW_MATERIALITY_INSTRUCTION } });
+    expect(initial.wire).toMatchObject({ body: input });
+    expect(sheet.wire).toMatchObject({ body: input });
+    expect(updated.call.maximumMicroUsd).toBe(initial.call.maximumMicroUsd);
+    expect(repeat.wire).toEqual(updated.wire);
+    expect(repeat.call.step).toBe('page_2_1_qa2');
+    expect(input.model).toBe('gpt-6.1-sol');
+    expect(() => prepareEngineResponse(previous, 'page_2_1_qa', { ...input, model: FRAME_REVIEW_MODEL }, x => x, ports))
+      .toThrow('engine_responses_plan_invalid');
+  });
+
+  it('admits only the planned standard model and its conservative Sol usage estimate', async () => {
+    const current = { ...authority(true), frameReviewMateriality: FRAME_REVIEW_MATERIALITY };
+    const raw = { id: 'resp_synthetic', status: 'completed', model: FRAME_REVIEW_MODEL, service_tier: 'default',
+      output_text: '{"a":"synthetic"}', usage: { input_tokens: 1_000, output_tokens: 100 } };
+    const fetch = vi.fn(async () => Response.json(raw, { headers: { 'x-request-id': 'req_synthetic' } }));
+    const plan = prepareEngineResponse(current, 'page_2_0_qa', body(), x => x, { ...ports, fetch });
+    const response = await plan.execute(undefined, new AbortController().signal, async () => {});
+    expect(response.kind).toBe('completed');
+    if (response.kind !== 'completed') throw Error('expected_synthetic_completion');
+    expect(response.result.estimatedMicroUsd).toBe(3_000);
+    expect(response.result.output).toEqual({ a: 'synthetic' });
+    expect(() => plan.admitSaved!(response.result)).not.toThrow();
+    expect(() => plan.admitSaved!({ ...response.result, raw: { ...raw, model: 'gpt-6.1-sol' } })).toThrow('engine_saved_response_invalid');
+    expect(() => plan.admitSaved!({ ...response.result, raw: { ...raw, service_tier: 'flex' } })).toThrow('engine_saved_response_invalid');
+    expect(() => plan.admitSaved!({ ...response.result, estimatedMicroUsd: 0 })).toThrow('engine_saved_response_invalid');
+  });
+
+  it('uses separate receipt identities for the first and corrected image with no override for adjacent frames or re-asks', () => {
+    expect(nativeReviewReceiptStep('page_2_0_qa', 2, 2)).toBe('catalogue_page_2_qa');
+    expect(nativeReviewReceiptStep('page_2_1_qa', 2, 2)).toBe('material_page_2_qa');
+    for (const step of ['page_2_1_qa2', 'page_1_1_qa', 'page_3_1_qa', 'sheet_entities_0_qa'])
+      expect(nativeReviewReceiptStep(step, 2, 2)).toBe(step);
   });
 });

@@ -10,7 +10,8 @@ import { enginePictureBookReview } from './current-engine-policy';
 import { HOSTED_LOCATIONS_REPAIR_PARENT } from './hosted-locations-policy';
 import { HOSTED_ENTITIES_REPAIR_PARENT } from './hosted-entities-policy';
 import { createEngineNativeRecipe } from './native-recipe';
-import { landmarkReviewReceiptStep } from './landmark-review-continuation-policy';
+import { frameReviewModel, nativeReviewReceiptStep } from './frame-review-materiality';
+import { nativePlanningAuthority } from './landmark-review-continuation-record';
 import { engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import { engineCallAuthorityDigest, readEngineCallResult } from './order-meter';
@@ -165,7 +166,8 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
           auditionUsageCost(rawImage.usage, 'image') !== image.estimatedMicroUsd) engineSiteFail('engine_readmission_image_changed');
       // An unusable semantic recheck is replayed above, but the attempt still carries its original valid assessment.
       const acceptedRecheck = attempt.reviewReask && attempt.reviewReask.recoveryError === undefined;
-      const qaStep = landmarkReviewReceiptStep(`${step}_${acceptedRecheck ? 'qa2' : 'qa'}`, landmark?.pageNumber);
+      const plannedStep = `${step}_${acceptedRecheck ? 'qa2' : 'qa'}`;
+      const qaStep = nativeReviewReceiptStep(plannedStep, landmark?.pageNumber, checkpoint.authority.frameReviewContinuation?.pageNumber);
       const oldQa = archived(qaStep);
       const qa = oldQa?.result ?? await result(qaStep), rawQa = qa.raw as any;
       const claim = checkpoint.calls[qaStep], request = oldQa?.request ?? await readJson(claim.requestAssetId);
@@ -183,7 +185,8 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       let parsedRaw: unknown, parsedOutput: unknown;
       try { parsedRaw = reviewSchema.parse(JSON.parse(engineResponseText(rawQa))); parsedOutput = reviewSchema.parse(qa.output); }
       catch { engineSiteFail('engine_readmission_review_changed'); }
-      if (!qa.usable || rawQa.model !== 'gpt-6.1-sol' || rawQa.service_tier !== 'default' || rawQa.status !== 'completed' ||
+      const expectedModel = frameReviewModel(plannedStep, nativePlanningAuthority(checkpoint, qaStep).frameReviewMateriality);
+      if (!qa.usable || rawQa.model !== expectedModel || rawQa.service_tier !== 'default' || rawQa.status !== 'completed' ||
           canonicalHash(parsedRaw) !== canonicalHash(attempt.review) ||
           canonicalHash(parsedOutput) !== canonicalHash(attempt.review) || auditionUsageCost(rawQa.usage, 'sol') !== qa.estimatedMicroUsd)
         engineSiteFail('engine_readmission_review_changed');

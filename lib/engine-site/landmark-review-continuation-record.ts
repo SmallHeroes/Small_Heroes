@@ -35,7 +35,13 @@ export function nativePlanningAuthority(checkpoint: EngineCheckpoint, step: stri
     if (!checkpoint.landmarkReviewParentAuthority) engineSiteFail('engine_landmark_review_continuation_parent_changed');
     return checkpoint.landmarkReviewParentAuthority;
   }
-  if (!checkpoint.authority.coverContinuation?.historicalSteps.includes(step)) return checkpoint.authority;
-  if (!checkpoint.coverParentAuthority) engineSiteFail('engine_cover_continuation_parent_changed');
-  return checkpoint.coverParentAuthority;
+  if (checkpoint.authority.coverContinuation?.historicalSteps.includes(step)) {
+    if (!checkpoint.coverParentAuthority) engineSiteFail('engine_cover_continuation_parent_changed');
+    return checkpoint.coverParentAuthority;
+  }
+  if (checkpoint.authority.frameReviewContinuation?.historicalSteps.includes(step)) {
+    if (!checkpoint.frameReviewParentAuthority) engineSiteFail('engine_frame_review_continuation_parent_changed');
+    return checkpoint.frameReviewParentAuthority;
+  }
+  return checkpoint.authority;
 }

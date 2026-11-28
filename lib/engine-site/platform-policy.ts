@@ -27,6 +27,7 @@ import { ENGINE_STORY_REPAIR_SLOTS } from './story-content-repair-policy';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
 import { SOURCE_CONCURRENCY_VERSION as ENGINE_SOURCE_CONCURRENCY_POLICY } from '@/lib/personal-wizard/storyboard-source-concurrency';
+import { FRAME_REVIEW_MATERIALITY } from './frame-review-materiality';
 
 export const ENGINE_RECIPE_VERSION = 'engine-site-native-production/v1';
 export const ENGINE_QA_QUEUE_DISPATCH = 'vercel-qa-queue/v1' as const;
@@ -56,6 +57,7 @@ export const engineSpendPolicySchema = z.object({
     storyboardRefusalRepairPolicy: z.literal(STORYBOARD_REFUSAL_REPAIR_VERSION).optional(),
     storyboardAppearanceSource: z.literal(STORYBOARD_APPEARANCE_SOURCE).optional(),
     landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
+    frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
   }).strict().optional(),
 }).strict();
 export type EngineSpendPolicy = z.infer<typeof engineSpendPolicySchema>;
@@ -64,7 +66,8 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
   if (!policy.engineProfile) return {};
   const { hostedResponsesWaitPolicy, hostedLocationsRepairPolicy, locationsSheetDirectionPolicy, hostedSheetRepairPolicy, materialFunctionPolicy, storyComparisonPolicy, storyContentRepairPolicy,
     storyComparisonOutputRetryPolicy, savedPageRecoveryPolicy, pageRedrawRecoveryPolicy, narrationRetryPolicy,
-    storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy, storyboardAppearanceSource, coverCameraRecoveryPolicy, landmarkReviewCatalogue } = policy.engineProfile;
+    storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy, storyboardAppearanceSource, coverCameraRecoveryPolicy,
+    landmarkReviewCatalogue, frameReviewMateriality } = policy.engineProfile;
   return { currentEngine: policy.engineProfile.version, authorTransport: ENGINE_AUTHOR_BATCH,
     responseSchemaPolicy: ENGINE_RESPONSE_SCHEMA_POLICY, storyboardBindingPolicy: ENGINE_STORYBOARD_BINDING,
     locationSheetPolicy: LOCATION_SHEET_PROJECTION_V2, storyboardConcurrencyPolicy: ENGINE_SOURCE_CONCURRENCY_POLICY,
@@ -84,7 +87,8 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
     ...(storyboardRequirementShapePolicy ? { storyboardRequirementShapePolicy } : {}),
     ...(storyboardRefusalRepairPolicy ? { storyboardRefusalRepairPolicy } : {}),
     ...(storyboardAppearanceSource ? { storyboardAppearanceSource } : {}),
-    ...(landmarkReviewCatalogue ? { landmarkReviewCatalogue } : {}) } as const;
+    ...(landmarkReviewCatalogue ? { landmarkReviewCatalogue } : {}),
+    ...(frameReviewMateriality ? { frameReviewMateriality } : {}) } as const;
 }
 /** `currentEngine`: the bundle's slots (`true` is v1). The typed correction bundles replace the legacy prep_storyboard_0 pair. */
 export function engineRecipeSteps(options?: { initialStoryboardRecovery?: true; currentEngine?: true | EngineCurrentVersion;
@@ -190,6 +194,8 @@ export function configuredEngineSpendPolicy(env: Readonly<Record<string, string 
     engineSiteFail('engine_appearance_source_qa_scope_required');
   if (policy.engineProfile?.landmarkReviewCatalogue && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy))
     engineSiteFail('engine_landmark_review_catalogue_scope_required');
+  if (policy.engineProfile?.frameReviewMateriality && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy))
+    engineSiteFail('engine_frame_review_materiality_scope_required');
   if (policy.engineProfile?.hostedLocationsRepairPolicy && (!policy.qaWorkerDispatch ||
       !usesCorrectedLocationSpatialDirection({ currentEngine: policy.engineProfile.version })))
     engineSiteFail('engine_hosted_locations_repair_scope');
@@ -219,6 +225,7 @@ export function assertEnginePolicyCurrent(authority: EngineOrderAuthority, env: 
     engineSiteFail('engine_runtime_policy_changed');
   const profile = engineProfileAuthority(policy) as Record<string, unknown>;
   if (authority.coverCameraRecoveryPolicy !== profile.coverCameraRecoveryPolicy) engineSiteFail('engine_runtime_policy_changed');
+  if (authority.frameReviewMateriality !== profile.frameReviewMateriality) engineSiteFail('engine_runtime_policy_changed');
   for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy', 'hostedResponsesWaitPolicy', 'hostedLocationsRepairPolicy', 'locationsSheetDirectionPolicy', 'hostedSheetRepairPolicy', 'materialFunctionPolicy', 'storyComparisonPolicy', 'storyContentRepairPolicy', 'storyComparisonOutputRetryPolicy', 'savedPageRecoveryPolicy', 'pageRedrawRecoveryPolicy', 'narrationRetryPolicy', 'storyboardRequirementShapePolicy', 'storyboardRefusalRepairPolicy', 'storyboardAppearanceSource', 'landmarkReviewCatalogue'] as const)
     if (canonicalHash(authority[key] ?? null) !== canonicalHash(profile[key] ?? null)) engineSiteFail('engine_runtime_policy_changed');
   digestSchema.parse(authority.policySha256);

@@ -28,6 +28,8 @@ import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storybo
 import { appearanceContinuationAuthoritySchema, APPEARANCE_CLOSED_SLOTS, APPEARANCE_PARENT_STEPS,
   APPEARANCE_REPLACEMENTS, APPEARANCE_NEW_STEPS } from './appearance-continuation-policy';
 import { LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewContinuationAuthoritySchema, landmarkReviewSuccessorStep } from './landmark-review-continuation-policy';
+import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinuationAuthoritySchema,
+  frameReviewSuccessorStep, isFrameReviewSuccessorStep } from './frame-review-materiality';
 
 export const ENGINE_SITE_PROTOCOL = 'engine-site/v1' as const;
 export const STORYBOARD_APPEARANCE_SOURCE = 'storyboard-appearance-source/v1' as const;
@@ -113,6 +115,8 @@ export const engineOrderAuthoritySchema = z.object({
   appearanceContinuation: appearanceContinuationAuthoritySchema.optional(),
   landmarkReviewContinuation: landmarkReviewContinuationAuthoritySchema.optional(),
   landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
+  frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
+  frameReviewContinuation: frameReviewContinuationAuthoritySchema.optional(),
   storyComparisonOutputRetryPolicy: z.literal(STORY_COMPARISON_OUTPUT_RETRY_POLICY).optional(),
   savedPageRecoveryPolicy: z.literal(SAVED_PAGE_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: such holds park. */
@@ -198,6 +202,24 @@ export const engineOrderAuthoritySchema = z.object({
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['landmarkReviewContinuation'], message: 'landmark_review_continuation_bundle_incomplete' });
   } else if (catalogueSlots.length) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['landmarkReviewContinuation'], message: 'landmark_review_continuation_slots_unbound' });
+  }
+  if (value.frameReviewMateriality && (!current || !value.savedPageRecoveryPolicy))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['frameReviewMateriality'], message: 'frame_review_materiality_bundle_incomplete' });
+  const frameReviewSlots = value.budget.steps.filter(slot => isFrameReviewSuccessorStep(slot.id));
+  if (value.frameReviewContinuation) {
+    const { pageNumber, historicalSteps, originalPaymentSha256 } = value.frameReviewContinuation;
+    const landmark = value.landmarkReviewContinuation;
+    const edit = `page_${pageNumber}_1`, previousReview = value.budget.steps.find(slot => slot.id === edit + '_qa');
+    if (!value.frameReviewMateriality || !landmark || landmark.pageNumber !== pageNumber ||
+        originalPaymentSha256 !== landmark.originalPaymentSha256 || !previousReview || frameReviewSlots.length !== 1 ||
+        frameReviewSlots[0].id !== frameReviewSuccessorStep(pageNumber) || frameReviewSlots[0].maximumMicroUsd !== previousReview.maximumMicroUsd ||
+        value.budget.steps.some(slot => slot.id === FRAME_REVIEW_RETIRED_STEP) ||
+        historicalSteps.some(step => isFrameReviewSuccessorStep(step) || !value.budget.steps.some(slot => slot.id === step)) ||
+        [...landmark.historicalSteps, landmarkReviewSuccessorStep(pageNumber), edit, edit + '_qa', edit + '_identity']
+          .some(step => !historicalSteps.includes(step)))
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['frameReviewContinuation'], message: 'frame_review_continuation_bundle_incomplete' });
+  } else if (frameReviewSlots.length) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['frameReviewContinuation'], message: 'frame_review_continuation_slots_unbound' });
   }
   const narrationRetrySlot = value.budget.steps.find(slot => slot.id === NARRATION_RETRY_SLOT.id);
   if (value.narrationRetryPolicy

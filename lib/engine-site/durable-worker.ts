@@ -39,6 +39,7 @@ const checkpointSchema = z.object({
   coverParentAuthority: engineOrderAuthoritySchema.optional(),
   appearanceParentAuthority: engineOrderAuthoritySchema.optional(),
   landmarkReviewParentAuthority: engineOrderAuthoritySchema.optional(),
+  frameReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   ownerId: z.string().min(1), draftId: z.string().min(1), snapshotSha256: z.string().length(64),
   phase: z.enum(['story', 'native', 'materialize', 'accept', 'held', 'operator', 'done']),
   progressAt: z.number().int().positive().optional(),
@@ -53,7 +54,7 @@ const checkpointSchema = z.object({
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
   outputs: z.record(z.string().uuid()), waiting: z.object({ step: z.string(), requiredMs: z.number() }).strict().nullable(),
-}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, landmarkReviewParentAuthority }, ctx) => {
+}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, landmarkReviewParentAuthority, frameReviewParentAuthority }, ctx) => {
   if (authority.storyContinuation ? !storyParentAuthority || storyParentAuthority.storyContinuation ||
       storyParentAuthority.orderId !== authority.orderId ||
       authorityDigest(storyParentAuthority) !== authority.storyContinuation.parentAuthoritySha256 : storyParentAuthority !== undefined)
@@ -71,6 +72,10 @@ const checkpointSchema = z.object({
       landmarkReviewParentAuthority.orderId !== authority.orderId ||
       authorityDigest(landmarkReviewParentAuthority) !== authority.landmarkReviewContinuation.parentAuthoritySha256 : landmarkReviewParentAuthority !== undefined)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['landmarkReviewParentAuthority'], message: 'landmark_review_continuation_parent_changed' });
+  if (authority.frameReviewContinuation ? !frameReviewParentAuthority || frameReviewParentAuthority.frameReviewContinuation ||
+      frameReviewParentAuthority.orderId !== authority.orderId ||
+      authorityDigest(frameReviewParentAuthority) !== authority.frameReviewContinuation.parentAuthoritySha256 : frameReviewParentAuthority !== undefined)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['frameReviewParentAuthority'], message: 'frame_review_continuation_parent_changed' });
 });
 export type EngineCheckpoint = z.infer<typeof checkpointSchema>;
 export type EngineProviderResult = { output: unknown; raw: unknown; estimatedMicroUsd: number | null;

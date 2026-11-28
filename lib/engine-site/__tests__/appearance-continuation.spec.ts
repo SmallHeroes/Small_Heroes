@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { canonicalHash } from '@/lib/canonical-json';
 import { QUALITY_CATEGORIES, previewQualityContextSha } from '@/lib/local-preview-quality';
 import { LANDMARK_DESIGN_HEAD_VERSION, assessAuditionReview, bindLandmarkReviewCatalogue } from '@/lib/personal-wizard/simple-book-reviewed-audition';
-import { LANDMARK_REVIEW_CATALOGUE, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { LANDMARK_REVIEW_CATALOGUE, LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { STORYBOARD_BOOK_CHECKS, STORYBOARD_FRAME_CHECKS } from '@/lib/personal-wizard/storyboard';
 import type { SimpleStoryboardDiagnosticCall } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { engineTestDb } from './engine-test-db';
@@ -16,7 +16,7 @@ import { readAppearanceContinuationRecord } from '../appearance-continuation-rec
 import { confirmEngineQaFakePayment, matchesEngineQaQueuePayment } from '../qa-fake-payment';
 import { inspectEngineOrderMeter, readEngineCallResult, reserveEngineCall, settleEngineCall } from '../order-meter';
 import { parseEngineCheckpoint } from '../durable-worker';
-import { persistEnginePrivateAsset } from '../private-assets';
+import { assetBytesSha256, persistEnginePrivateAsset } from '../private-assets';
 import type { EnginePrivateStorage } from '../private-storage';
 import { enginePolicyDigest, type EngineSpendPolicy } from '../platform-policy';
 import { storyContinuationLedgerPin } from '../story-continuation-record';
@@ -28,6 +28,9 @@ import { LANDMARK_REVIEW_CONTINUATION, LANDMARK_REVIEW_RETIRED_STEP, landmarkRev
 import { nativePlanningAuthority, readLandmarkReviewContinuationRecord } from '../landmark-review-continuation-record';
 import { createNativeReviewCaller } from '../native-page-review';
 import type { EngineRuntime, PreparedEngineCall } from '../durable-worker';
+import { activateEngineFrameReviewContinuation } from '../frame-review-continuation';
+import { readFrameReviewContinuationRecord } from '../frame-review-continuation-record';
+import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewSuccessorStep } from '../frame-review-materiality';
 
 const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
 afterEach(async () => { for (const s of stores.splice(0)) await s.pg.close(); vi.unstubAllEnvs(); });
@@ -312,4 +315,96 @@ describe('a diagnosed landmark catalogue mismatch on a saved image', () => {
     fresh.landmarkInventory.landmarks[1].candidates[0].featureChecks[1].observed = 'not_visible';
     expect(() => assess(fresh)).toThrow('Unusable typed landmark topology');
   });
+});
+
+it('atomically reopens the corrected frame for one fresh review and preserves every ancestor receipt', async () => {
+  const s = await heldLandmarkPage(), catalogue = await s.activate(), cp = await s.checkpoint();
+  const write = async (value: unknown) => (await persistEnginePrivateAsset(s.db, s.storage, {
+    orderId, ownerId: cp.ownerId, draftId: cp.draftId, kind: 'receipt', contentType: 'application/json',
+  }, Buffer.from(JSON.stringify(value)))).assetId;
+  const pixels = Buffer.from('synthetic corrected image bytes'), candidateSha = assetBytesSha256(pixels), b64 = pixels.toString('base64');
+  const requirement = 'moment_requirement:0';
+  const context = { ...s.context, requirementIds: [...s.context.requirementIds, requirement],
+    packet: { ...s.context.packet, moment: { requirements: [{ kind: 'show' }] } },
+    checks: { ...s.context.checks, uniqueLandmarks: bindLandmarkReviewCatalogue(s.landmarks, s.instances.entities) } };
+  const parentContextSha = previewQualityContextSha(context);
+  const assessment = structuredClone(s.review);
+  assessment.candidateSha = candidateSha;
+  assessment.contextSha = parentContextSha;
+  const props = assessment.checks.find(check => check.category === 'props')!;
+  Object.assign(props, { verdict: 'defect', correction: 'Correct this proportion.',
+    issues: [{ impact: 'story', requirement, note: 'Synthetic proportion in the existing frame.' }] });
+  const offstage = assessment.landmarkInventory.landmarks[1].candidates[0];
+  offstage.featureChecks.push({ featureId: 'f2', observed: 'contradicted' });
+  const raw = { model: 'gpt-6.1-sol', status: 'completed', service_tier: 'default', output_text: JSON.stringify(assessment),
+    usage: { input_tokens: 100, output_tokens: 30 } };
+  const identity = { status: 'passed', sameChild: true, subjectVisible: true, reasonCode: 'same_child', threshold: 0.70, resemblanceScore: 0.93 };
+  for (const [step, output] of [
+    [landmarkReviewSuccessorStep(1), { synthetic: true }], ['page_1_0_identity', identity],
+    ['page_1_1', { b64, imageSha: candidateSha }], ['page_1_1_qa', assessment], ['page_1_1_identity', identity],
+  ] as const) {
+    const wire = { step, body: { model: 'gpt-6.1-sol', reasoning: { effort: 'medium' }, input: [{ content: [
+      { type: 'input_text', text: JSON.stringify({ candidateSha, contextSha: parentContextSha, context }) },
+      { type: 'input_image', image_url: `data:image/png;base64,${b64}` },
+    ] }] } };
+    const wireSha256 = canonicalHash(wire), maximumMicroUsd = cp.authority.budget.steps.find(slot => slot.id === step)!.maximumMicroUsd;
+    const call = { step, wireSha256, maximumMicroUsd };
+    const requestAssetId = await write({ authoritySha256: authorityDigest(cp.authority), wire, call });
+    await reserveEngineCall(s.db, { authority: cp.authority, call });
+    const estimatedMicroUsd = step === 'page_1_1_qa' ? 500 : 13;
+    const receipt = { wireSha256, completed: true, result: { output, raw, estimatedMicroUsd, usable: true } };
+    const resultAssetId = await write(receipt);
+    await settleEngineCall(s.db, { authority: cp.authority, step, wireSha256, completed: true, estimatedMicroUsd,
+      receiptSha256: canonicalHash(receipt), privateResultAssetId: resultAssetId });
+    cp.calls[step] = { requestAssetId, wireSha256, resultAssetId, settled: true, deadlineAt: Date.now() + 1000, polls: 0 };
+  }
+  const hold = { version: SAVED_PAGE_RECOVERY, pageNumber: 1, attempts: 2, reason: 'edit_exhausted', candidateSha,
+    rechecked: false, reviewEndedAtOutputLimit: false, requirements: [requirement] };
+  cp.outputs[LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT] = await write(hold);
+  cp.outputs.page_retry_1 = await write({ contextSha: parentContextSha, parentImageSha: s.grant.candidateSha,
+    decision: { action: 'edit_once', requirements: [requirement] } });
+  cp.phase = 'operator';
+  cp.failure = { version: 'engine-failure-diagnosis/v1', chain: [{ name: 'EngineSiteError', code: ENGINE_SAVED_PAGE_HELD }] };
+  await s.db.order.update({ where: { id: orderId }, data: { status: 'needs_human_qa', manualReviewRequired: true,
+    deliveryHoldReason: 'engine_site_hold:infrastructure', lastError: ENGINE_SAVED_PAGE_HELD } });
+  await s.db.generationJob.update({ where: { orderId }, data: { currentStage: 'engine_site_operator', pipelineCache: { engineSite: cp } } });
+  const parentLedgerSha256 = storyContinuationLedgerPin(await s.ledger());
+  const next: EngineSpendPolicy = { ...policy, sourceRevision: 'd'.repeat(40), engineProfile: { ...policy.engineProfile!,
+    storyboardAppearanceSource: STORYBOARD_APPEARANCE_SOURCE, landmarkReviewCatalogue: LANDMARK_REVIEW_CATALOGUE,
+    frameReviewMateriality: FRAME_REVIEW_MATERIALITY } };
+  vi.stubEnv('ENGINE_SITE_SOURCE_REVISION', next.sourceRevision);
+  vi.stubEnv('VERCEL_GIT_COMMIT_SHA', next.sourceRevision);
+  vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticFrameReview');
+  vi.stubEnv('ENGINE_SITE_SPEND_POLICY', JSON.stringify(next));
+  const grant = { version: FRAME_REVIEW_MATERIALITY, orderId, sourceRevision: next.sourceRevision, pageNumber: 1, candidateSha,
+    expectedDeliveryFence: (await s.db.order.findUniqueOrThrow({ where: { id: orderId } })).deliveryFenceVersion,
+    parentContextSha, requirement, parentAuthoritySha256: authorityDigest(cp.authority), parentCheckpointSha256: canonicalHash(cp),
+    parentLedgerSha256, originalPaymentSha256: canonicalHash(s.payment), savedPageHoldSha256: canonicalHash(hold),
+    approvedReviewSha256: sha, expiresAt: Date.now() + 120_000, historicalSteps: Object.keys(cp.calls).sort() };
+  const configure = (overrides = {}) => vi.stubEnv('ENGINE_SITE_QA_FRAME_REVIEW_CONTINUATION', JSON.stringify({ ...grant, ...overrides }));
+  const activate = (actor = s.parent.id) => activateEngineFrameReviewContinuation(s.db, () => s.storage, orderId, actor, syntheticQaOrigin);
+  configure({ parentLedgerSha256: 'f'.repeat(64) });
+  await expect(activate()).rejects.toThrow('engine_frame_review_continuation_parent_ledger_changed');
+  expect(await readFrameReviewContinuationRecord(s.db, orderId)).toBeNull();
+  expect(await s.checkpoint()).toEqual(cp);
+  configure();
+  await expect(activate('another_operator')).rejects.toThrow('engine_frame_review_continuation_unavailable');
+  const activated = await activate();
+  expect(await activate()).toEqual(activated);
+  expect(await matchesEngineQaQueuePayment(s.db, orderId, catalogue.dispatch)).toBe(false);
+  expect(await matchesEngineQaQueuePayment(s.db, orderId, activated.dispatch)).toBe(true);
+  expect(storyContinuationLedgerPin(await s.ledger())).toBe(parentLedgerSha256);
+  const successor = await s.checkpoint();
+  expect(successor.calls).toEqual(cp.calls);
+  expect(successor.outputs).toEqual(cp.outputs);
+  expect(successor.frameReviewParentAuthority).toEqual(cp.authority);
+  expect(successor.authority.budget.steps).toHaveLength(121);
+  expect(successor.authority.budget.steps.some(slot => slot.id === FRAME_REVIEW_RETIRED_STEP)).toBe(false);
+  const older = cp.authority.budget.steps.find(slot => slot.id === 'page_2_0')!;
+  await expect(reserveEngineCall(s.db, { authority: cp.authority, call: { step: older.id, wireSha256: sha, maximumMicroUsd: older.maximumMicroUsd } }))
+    .rejects.toThrow('engine_frame_review_continuation_parent_closed');
+  const fresh = { step: frameReviewSuccessorStep(1), wireSha256: sha, maximumMicroUsd: 600_000 };
+  expect((await reserveEngineCall(s.db, { authority: successor.authority, call: fresh })).dispatchGranted).toBe(true);
+  expect((await reserveEngineCall(s.db, { authority: successor.authority, call: fresh })).dispatchGranted).toBe(false);
+  expect(await inspectEngineOrderMeter(s.db, successor.authority)).toMatchObject({ logicalCalls: 20, pendingCalls: 1, knownEstimateMicroUsd: 724 });
 });

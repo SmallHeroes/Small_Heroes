@@ -26,8 +26,8 @@ export function auditionUsageCost(raw: unknown, kind: 'image' | 'astra' | 'sol' 
   if (!u.success || u.data.input_tokens + u.data.output_tokens === 0) return null;
   // Image input is conservatively ALL priced at $8/M; no cache or lower text-input discount.
   const longSol = kind === 'sol' && u.data.input_tokens > 272000;
-  // Official gpt-6.1-sol Pricing notes: >272K input =>2x input,1.5x output.
-  // https://developers.openai.com/api/docs/models/gpt-6.1-sol
+  // Standard Sol 6.1 and 6.2 rates coincide: >272K input =>2x input,1.5x output. No cache discount in the order meter.
+  // https://developers.openai.com/api/docs/models/gpt-6.2-sol
   return Math.ceil(u.data.input_tokens * (kind === 'image' ? 8 : kind === 'astra' ? 10 : kind === 'sol' ? longSol ? 4 : 2 : 2.5) +
     u.data.output_tokens * (kind === 'image' ? 30 : kind === 'astra' ? 50 : longSol ? 15 : 10));
 }

@@ -326,7 +326,7 @@ export const auditionReviewSchema = z.object({ candidateSha: sha, contextSha: sh
 export type LandmarkAspect = 'kind' | 'material' | 'colour' | 'shape' | 'size' | 'distinction';
 export type LandmarkFeature = { id: string; aspect: LandmarkAspect; text: string; clause: string; decisive: boolean };
 export type AuditionLandmark = { id: string; features: readonly LandmarkFeature[]; plannedVisible?: boolean };
-export type LandmarkReviewContinuation = { pageNumber: number; candidateSha: string };
+export type SavedFrameReviewTarget = { pageNumber: number; candidateSha: string };
 const words = (...list: string[]): ReadonlySet<string> => new Set(list);
 const LANDMARK_LEXICON: Record<Exclude<LandmarkAspect, 'kind' | 'distinction'>, ReadonlySet<string>> = {
   colour: words('red', 'orange', 'yellow', 'green', 'blue', 'purple', 'violet', 'pink', 'brown', 'black', 'white', 'gray', 'grey', 'beige',
@@ -1662,7 +1662,8 @@ export async function illustrateReviewedAudition(args: {
   pageRetryPolicy?: typeof BOUND_PAGE_RETRY_POLICY;
   savedPageRecovery?: SavedPageRecovery;
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE;
-  landmarkReviewContinuation?: LandmarkReviewContinuation;
+  landmarkReviewContinuation?: SavedFrameReviewTarget;
+  frameReviewContinuation?: SavedFrameReviewTarget;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY;
   coverContinuation?: SavedPageHold;
 }) {
@@ -1832,9 +1833,10 @@ export async function illustrateReviewedAudition(args: {
   /** The judged half of an attempt (its review, then the identity measurement a page's gate needs), on a drawn candidate. */
   const judgeCandidate = async (phase: 'sheet' | 'page', name: string, attempt: number, candidate: AuditionImage, context: unknown, contextSha: string,
     requirementIds: string[], judgeRefs: AuditionImage[], predecessor: AuditionImage | null, landmarks?: readonly AuditionLandmark[]): Promise<AuditionAttempt> => {
-    const saved = args.landmarkReviewContinuation;
-    const recovering = !!saved && phase === 'page' && Number(name) === saved.pageNumber && attempt === 0;
-    if (recovering && candidate.imageSha !== saved.candidateSha) fail('audition_landmark_review_candidate_changed');
+    const saved = phase === 'page' ? attempt === 0 ? args.landmarkReviewContinuation : attempt === 1 ? args.frameReviewContinuation : undefined : undefined;
+    const recovering = !!saved && Number(name) === saved.pageNumber;
+    if (recovering && candidate.imageSha !== saved.candidateSha)
+      fail(attempt === 0 ? 'audition_landmark_review_candidate_changed' : 'audition_frame_review_candidate_changed');
     return judgeReviewedAuditionCandidate({ phase, step: `${prefix}${phase}_${name}_${attempt}`, attempt, candidate, context, contextSha,
       requirementIds, judgeRefs, predecessor, landmarks, child: args.child, judge: args.judge, identity: args.identity, check: args.check,
       pictureBookReview: args.pictureBookReview, ...(phase === 'page' && args.savedPageRecovery ? {

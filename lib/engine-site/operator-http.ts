@@ -27,13 +27,17 @@ import { readAppearanceContinuationRecord } from './appearance-continuation-reco
 import { activateEngineLandmarkReviewContinuation, canRecoverLandmarkReview, configuredLandmarkReviewContinuationGrant,
   landmarkReviewHoldMatches } from './landmark-review-continuation';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
+import { activateEngineFrameReviewContinuation, canRecheckHeldFrame, configuredFrameReviewContinuationGrant,
+  frameReviewHoldMatches } from './frame-review-continuation';
+import { readFrameReviewContinuationRecord } from './frame-review-continuation-record';
 import { parseEngineCheckpoint } from './durable-worker';
 const continuationActions = {
   continue_story: activateEngineStoryContinuation, continue_cover: activateEngineCoverContinuation,
   continue_appearance: activateEngineAppearanceContinuation,
   continue_landmark_review: activateEngineLandmarkReviewContinuation,
+  continue_frame_review: activateEngineFrameReviewContinuation,
 } as const;
-const continuationCommand = z.object({ action: z.enum(['continue_story', 'continue_cover', 'continue_appearance', 'continue_landmark_review']) }).strict();
+const continuationCommand = z.object({ action: z.enum(['continue_story', 'continue_cover', 'continue_appearance', 'continue_landmark_review', 'continue_frame_review']) }).strict();
 const decisionSchema = z.object({ expectedBookSha256: digestSchema, expectedPreviousDecisionSha256: digestSchema.nullable(),
   expectedPolicySha256: digestSchema, idempotencyKey: identifierSchema, decision: z.enum(['approve', 'reject']), reason: z.string().trim().min(1).max(500) }).strict();
 const policyCommand = z.object({ idempotencyKey: identifierSchema, expectedPolicySha256: digestSchema, mode: z.enum(['required', 'off']),
@@ -115,8 +119,15 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
         const job = await ports.db.generationJob.findUnique({ where: { orderId } });
         if (job && landmarkReviewHoldMatches(parseEngineCheckpoint(job.pipelineCache), landmarkGrant)) landmarkReviewContinuationAvailable = true;
       }
+      const frameGrant = pageHold && infrastructure.code === ENGINE_SAVED_PAGE_HELD && actorId === qa?.parentId && req.nextUrl.origin === qa.origin
+        ? configuredFrameReviewContinuationGrant(orderId) : null;
+      let frameReviewContinuationAvailable: true | undefined;
+      if (frameGrant && pageHold && canRecheckHeldFrame(pageHold, frameGrant) && !await readFrameReviewContinuationRecord(ports.db, orderId)) {
+        const job = await ports.db.generationJob.findUnique({ where: { orderId } });
+        if (job && frameReviewHoldMatches(parseEngineCheckpoint(job.pipelineCache), frameGrant)) frameReviewContinuationAvailable = true;
+      }
       return NextResponse.json({ ...infrastructure, paymentCases, storyboardReviews, storyReadings, pageHold, storyContinuationScope,
-        coverContinuationAvailable, appearanceContinuationAvailable, landmarkReviewContinuationAvailable }, { headers });
+        coverContinuationAvailable, appearanceContinuationAvailable, landmarkReviewContinuationAvailable, frameReviewContinuationAvailable }, { headers });
     }
     let context:Awaited<ReturnType<typeof loadEngineReaderBook>>;
     try{context=await loadEngineReaderBook(ports.db,ports.storage(),orderId);}catch(error){if(paymentCases.length)return NextResponse.json({kind:'payment_proof',orderId,cases:paymentCases},{headers});throw error;}

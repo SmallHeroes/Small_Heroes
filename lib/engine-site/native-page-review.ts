@@ -1,10 +1,10 @@
 import 'server-only';
 import { ReviewedAuditionError } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
-import { EngineSiteError } from './contract';
+import { EngineSiteError, engineSiteFail } from './contract';
 import type { EngineRuntime } from './durable-worker';
 import { nativePlanningAuthority } from './landmark-review-continuation-record';
-import { landmarkReviewReceiptStep } from './landmark-review-continuation-policy';
+import { nativeReviewReceiptStep } from './frame-review-materiality';
 import { prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
 import { ENGINE_RESPONSES_OUTPUT_LIMIT } from './story-comparison-retry-policy';
 
@@ -14,11 +14,18 @@ export function createNativeReviewCaller(runtime: EngineRuntime, ports: EnginePr
   const { authority } = runtime.checkpoint;
   const truncatedReviews = new Map<string, string>();
   return async (step: string, body: Parameters<typeof prepareEngineResponse>[2], kind: 'page' | 'sheet') => {
-    const receiptStep = kind === 'page' ? landmarkReviewReceiptStep(step, authority.landmarkReviewContinuation?.pageNumber) : step;
+    const materiality = kind === 'page' ? authority.frameReviewContinuation : undefined;
+    const receiptStep = kind === 'page' ? nativeReviewReceiptStep(step, authority.landmarkReviewContinuation?.pageNumber, materiality?.pageNumber) : step;
     const fresh = receiptStep !== step;
+    if (materiality && step === `page_${materiality.pageNumber}_1_qa`) {
+      const text = body.input?.[0]?.content?.[0]?.text;
+      const bound = typeof text === 'string' ? JSON.parse(text) : null;
+      if (bound?.candidateSha !== materiality.candidateSha || bound?.contextSha !== materiality.parentContextSha)
+        engineSiteFail('engine_frame_review_binding_changed');
+    }
     const originalStep = truncatedReviews.get(step);
     const plannedStep = originalStep ?? step;
-    const plan = prepareEngineResponse(fresh ? authority : nativePlanningAuthority(runtime.checkpoint, plannedStep), plannedStep, body, x => x, ports,
+    const plan = prepareEngineResponse(nativePlanningAuthority(runtime.checkpoint, fresh ? receiptStep : plannedStep), plannedStep, body, x => x, ports,
       originalStep ? { repeatPageReview: true } : undefined);
     try {
       return (await runtime.call(fresh ? { ...plan, call: { ...plan.call, step: receiptStep } } : plan)).output;
