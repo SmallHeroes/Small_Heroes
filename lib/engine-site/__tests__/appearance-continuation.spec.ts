@@ -161,6 +161,8 @@ describe('description-bound storyboard planning and continuation', () => {
   });
 });
 
+const firstFrameBytes = Buffer.from('synthetic original frame');
+
 async function heldLandmarkPage() {
   const s = await setup();
   const previous = await s.activate(), cp = await s.checkpoint();
@@ -182,7 +184,7 @@ async function heldLandmarkPage() {
     anatomy: { version: 'audition-structural-anatomy/v2', castIds: [] },
     requirementIds: ['landmark_unique:stream', 'landmark_unique:ditch', 'safety'],
     checks: { uniqueLandmarks: landmarks, castIdentity: [], instances } };
-  const contextSha = previewQualityContextSha(context), candidateSha = '1'.repeat(64);
+  const contextSha = previewQualityContextSha(context), candidateSha = assetBytesSha256(firstFrameBytes);
   const review = {
     candidateSha, contextSha, checks: QUALITY_CATEGORIES.map(category => ({ category, verdict: 'pass',
       observation: 'Synthetic already-bound test observation.', correction: '', issues: [] })),
@@ -317,7 +319,8 @@ describe('a diagnosed landmark catalogue mismatch on a saved image', () => {
   });
 });
 
-it('atomically reopens the corrected frame for one fresh review and preserves every ancestor receipt', async () => {
+it.each(['same', 'unusable', 'different', 'foreign', 'missing'] as const)(
+  'atomically authenticates both frame reviews before one fresh call (%s earlier evidence)', async earlier => {
   const s = await heldLandmarkPage(), catalogue = await s.activate(), cp = await s.checkpoint();
   const write = async (value: unknown) => (await persistEnginePrivateAsset(s.db, s.storage, {
     orderId, ownerId: cp.ownerId, draftId: cp.draftId, kind: 'receipt', contentType: 'application/json',
@@ -336,22 +339,31 @@ it('atomically reopens the corrected frame for one fresh review and preserves ev
     issues: [{ impact: 'story', requirement, note: 'Synthetic proportion in the existing frame.' }] });
   const offstage = assessment.landmarkInventory.landmarks[1].candidates[0];
   offstage.featureChecks.push({ featureId: 'f2', observed: 'contradicted' });
-  const raw = { model: 'gpt-6.1-sol', status: 'completed', service_tier: 'default', output_text: JSON.stringify(assessment),
-    usage: { input_tokens: 100, output_tokens: 30 } };
+  const firstAssessment = structuredClone(assessment);
+  firstAssessment.candidateSha = earlier === 'foreign' ? '0'.repeat(64) : s.grant.candidateSha;
+  if (earlier === 'different') Object.assign(firstAssessment.checks.find(check => check.category === 'props')!, {
+    issues: [{ impact: 'continuity', requirement, note: 'A different classification of the earlier finding.' }],
+  });
+  const firstStep = landmarkReviewSuccessorStep(1);
   const identity = { status: 'passed', sameChild: true, subjectVisible: true, reasonCode: 'same_child', threshold: 0.70, resemblanceScore: 0.93 };
   for (const [step, output] of [
-    [landmarkReviewSuccessorStep(1), { synthetic: true }], ['page_1_0_identity', identity],
+    [firstStep, earlier === 'unusable' ? { synthetic: true } : firstAssessment], ['page_1_0_identity', identity],
     ['page_1_1', { b64, imageSha: candidateSha }], ['page_1_1_qa', assessment], ['page_1_1_identity', identity],
   ] as const) {
-    const wire = { step, body: { model: 'gpt-6.1-sol', reasoning: { effort: 'medium' }, input: [{ content: [
-      { type: 'input_text', text: JSON.stringify({ candidateSha, contextSha: parentContextSha, context }) },
-      { type: 'input_image', image_url: `data:image/png;base64,${b64}` },
+    if (step === firstStep && earlier === 'missing') continue;
+    const isFirst = step === firstStep, inputSha = isFirst ? s.grant.candidateSha : candidateSha;
+    const wire = { authoritySha256: authorityDigest(cp.authority), step: isFirst ? 'page_1_0_qa' : step,
+      body: { model: 'gpt-6.1-sol', service_tier: 'default', reasoning: { effort: 'medium' }, input: [{ content: [
+      { type: 'input_text', text: JSON.stringify({ candidateSha: inputSha, contextSha: parentContextSha, context }) },
+      { type: 'input_image', image_url: `data:image/png;base64,${isFirst ? firstFrameBytes.toString('base64') : b64}` },
     ] }] } };
     const wireSha256 = canonicalHash(wire), maximumMicroUsd = cp.authority.budget.steps.find(slot => slot.id === step)!.maximumMicroUsd;
     const call = { step, wireSha256, maximumMicroUsd };
     const requestAssetId = await write({ authoritySha256: authorityDigest(cp.authority), wire, call });
     await reserveEngineCall(s.db, { authority: cp.authority, call });
-    const estimatedMicroUsd = step === 'page_1_1_qa' ? 500 : 13;
+    const estimatedMicroUsd = isFirst || step === 'page_1_1_qa' ? 500 : 13;
+    const raw = { model: 'gpt-6.1-sol', status: 'completed', service_tier: 'default', output_text: JSON.stringify(output),
+      usage: { input_tokens: 100, output_tokens: 30 } };
     const receipt = { wireSha256, completed: true, result: { output, raw, estimatedMicroUsd, usable: true } };
     const resultAssetId = await write(receipt);
     await settleEngineCall(s.db, { authority: cp.authority, step, wireSha256, completed: true, estimatedMicroUsd,
@@ -383,6 +395,16 @@ it('atomically reopens the corrected frame for one fresh review and preserves ev
     approvedReviewSha256: sha, expiresAt: Date.now() + 120_000, historicalSteps: Object.keys(cp.calls).sort() };
   const configure = (overrides = {}) => vi.stubEnv('ENGINE_SITE_QA_FRAME_REVIEW_CONTINUATION', JSON.stringify({ ...grant, ...overrides }));
   const activate = (actor = s.parent.id) => activateEngineFrameReviewContinuation(s.db, () => s.storage, orderId, actor, syntheticQaOrigin);
+  if (earlier !== 'same') {
+    configure();
+    await expect(activate()).rejects.toThrow(earlier === 'missing'
+      ? 'engine_frame_review_continuation_hold_changed' : 'engine_frame_review_continuation_evidence_changed');
+    expect(await readFrameReviewContinuationRecord(s.db, orderId)).toBeNull();
+    expect(await s.checkpoint()).toEqual(cp);
+    expect(storyContinuationLedgerPin(await s.ledger())).toBe(parentLedgerSha256);
+    expect(await matchesEngineQaQueuePayment(s.db, orderId, catalogue.dispatch)).toBe(true);
+    return;
+  }
   configure({ parentLedgerSha256: 'f'.repeat(64) });
   await expect(activate()).rejects.toThrow('engine_frame_review_continuation_parent_ledger_changed');
   expect(await readFrameReviewContinuationRecord(s.db, orderId)).toBeNull();
@@ -406,5 +428,5 @@ it('atomically reopens the corrected frame for one fresh review and preserves ev
   const fresh = { step: frameReviewSuccessorStep(1), wireSha256: sha, maximumMicroUsd: 600_000 };
   expect((await reserveEngineCall(s.db, { authority: successor.authority, call: fresh })).dispatchGranted).toBe(true);
   expect((await reserveEngineCall(s.db, { authority: successor.authority, call: fresh })).dispatchGranted).toBe(false);
-  expect(await inspectEngineOrderMeter(s.db, successor.authority)).toMatchObject({ logicalCalls: 20, pendingCalls: 1, knownEstimateMicroUsd: 724 });
+  expect(await inspectEngineOrderMeter(s.db, successor.authority)).toMatchObject({ logicalCalls: 20, pendingCalls: 1, knownEstimateMicroUsd: 1211 });
 });

@@ -17,7 +17,7 @@ import { enginePictureBookReview } from './current-engine-policy';
 import { parseEngineCheckpoint, type EngineCheckpoint, type EngineProviderResult } from './durable-worker';
 import { engineAbsoluteDeadlineExpired } from './execution-deadlines';
 import { ENGINE_INFRA_SCOPE } from './failure-policy';
-import { inspectEngineOrderMeter, lockEngineOrder, requireRegisteredEngineAuthority } from './order-meter';
+import { engineCallAuthorityDigest, inspectEngineOrderMeter, lockEngineOrder, requireRegisteredEngineAuthority } from './order-meter';
 import { loadEngineOrderSnapshot } from './personal-jobs';
 import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineQaQueueBinding, type EngineQaQueueBinding } from './platform-policy';
 import { assetBytesSha256, loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
@@ -92,6 +92,20 @@ const reviewInputSchema = z.object({
   }).passthrough(),
 }).passthrough();
 
+/** Authenticate the private request for either settled review, with both the public step and its ledger alias. */
+export function heldFrameReviewInput(cp: EngineCheckpoint, step: string, plannedStep: string, request: any, candidateSha: string): unknown {
+  const call = cp.calls[step], wire = request?.wire, body = wire?.body, content = body?.input?.[0]?.content;
+  const imageUrl = content?.[1]?.image_url, dataPrefix = 'data:image/png;base64,';
+  const historicAuthority = engineCallAuthorityDigest(cp.authority, step);
+  if (!call?.settled || request?.call?.step !== step || request.call.wireSha256 !== call.wireSha256 ||
+      request.authoritySha256 !== historicAuthority || wire?.authoritySha256 !== historicAuthority || wire.step !== plannedStep ||
+      canonicalHash(wire) !== call.wireSha256 || body.model !== 'gpt-6.1-sol' || body.reasoning?.effort !== 'medium' ||
+      body.service_tier !== 'default' || content?.[0]?.type !== 'input_text' || typeof content[0].text !== 'string' ||
+      content?.[1]?.type !== 'input_image' || typeof imageUrl !== 'string' || !imageUrl.startsWith(dataPrefix) ||
+      assetBytesSha256(Buffer.from(imageUrl.slice(dataPrefix.length), 'base64')) !== candidateSha) engineSiteFail(evidenceChanged);
+  return JSON.parse(content[0].text);
+}
+
 /** Prove eligibility from the old verdict. The old result can never qualify the pixels under the new rule. */
 export function verifyHeldFrameReview(input: unknown, answer: EngineProviderResult, authority: EngineOrderAuthority,
   pin: Pick<FrameReviewContinuationGrant, 'candidateSha' | 'parentContextSha' | 'pageNumber' | 'requirement'>) {
@@ -102,8 +116,12 @@ export function verifyHeldFrameReview(input: unknown, answer: EngineProviderResu
       context.packet.pageNumber !== pin.pageNumber || requirement?.kind !== 'show' || !context.requirementIds.includes(pin.requirement) ||
       !answer.usable || raw?.model !== 'gpt-6.1-sol' || raw.status !== 'completed' || raw.service_tier !== 'default' ||
       answer.estimatedMicroUsd === null || auditionUsageCost(raw.usage, 'sol') !== answer.estimatedMicroUsd) engineSiteFail(evidenceChanged);
-  const review = auditionPageReviewSchemaForContext(context).parse(JSON.parse(engineResponseText(raw)));
-  if (canonicalHash(review) !== canonicalHash(answer.output)) engineSiteFail(evidenceChanged);
+  let decoded: unknown;
+  try { decoded = JSON.parse(engineResponseText(raw)); } catch { engineSiteFail(evidenceChanged); }
+  const parsed = auditionPageReviewSchemaForContext(context).safeParse(decoded);
+  if (!parsed.success || parsed.data.candidateSha !== candidateSha || parsed.data.contextSha !== contextSha ||
+      canonicalHash(parsed.data) !== canonicalHash(answer.output)) engineSiteFail(evidenceChanged);
+  const review = parsed.data;
   const { assessment } = assessAuditionReview(review, candidateSha, contextSha, context.requirementIds, context.checks.uniqueLandmarks,
     auditionLandmarkTopology(context), auditionAnatomyCast(context), auditionInstanceDistinction(context), companionScaleFromContext(context),
     enginePictureBookReview(authority), sceneRelationsFromContext(context), authority.savedPageRecoveryPolicy);
@@ -148,22 +166,26 @@ export async function activateEngineFrameReviewContinuation(db: PrismaClient, st
   const hold = savedPageHoldSchema.parse(await read(held.outputs[LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT]));
   if (!canRecheckHeldFrame(hold, grant)) engineSiteFail(evidenceChanged);
   const stem = `page_${grant.pageNumber}_1`, step = stem + '_qa', call = held.calls[step];
+  const firstCandidateSha = held.authority.landmarkReviewContinuation!.candidateSha;
+  const firstStep = landmarkReviewSuccessorStep(grant.pageNumber), firstPlannedStep = `page_${grant.pageNumber}_0_qa`;
+  const [firstRequest, firstReview] = await Promise.all([
+    read(held.calls[firstStep].requestAssetId), readQaSettledResult(db, storage, orderId, held, firstStep),
+  ]);
+  if (!firstReview) engineSiteFail(evidenceChanged);
+  verifyHeldFrameReview(heldFrameReviewInput(held, firstStep, firstPlannedStep, firstRequest, firstCandidateSha),
+    firstReview, held.authority, { ...grant, candidateSha: firstCandidateSha });
   const [request, review, draw, identity, retry] = await Promise.all([
     read(call.requestAssetId), readQaSettledResult(db, storage, orderId, held, step),
     readQaSettledOutput(db, storage, orderId, held, stem), readQaSettledOutput(db, storage, orderId, held, stem + '_identity'),
     read(held.outputs[`page_retry_${grant.pageNumber}`]),
   ]);
-  const content = request.wire?.body?.input?.[0]?.content;
   const image = z.object({ imageSha: z.literal(grant.candidateSha), b64: z.string().min(1) }).passthrough().parse(draw);
-  if (!review || request.call?.step !== step || request.call?.wireSha256 !== call.wireSha256 ||
-      request.authoritySha256 !== grant.parentAuthoritySha256 || request.wire.body?.model !== 'gpt-6.1-sol' ||
-      request.wire.body?.reasoning?.effort !== 'medium' || canonicalHash(request.wire) !== call.wireSha256 ||
-      content?.[0]?.type !== 'input_text' || content?.[1]?.image_url !== `data:image/png;base64,${image.b64}` ||
-      assetBytesSha256(Buffer.from(image.b64, 'base64')) !== grant.candidateSha || !identityPassed(identity as Parameters<typeof identityPassed>[0]) ||
-      retry?.contextSha !== grant.parentContextSha || retry.parentImageSha !== held.authority.landmarkReviewContinuation?.candidateSha ||
+  if (!review || firstCandidateSha === grant.candidateSha || assetBytesSha256(Buffer.from(image.b64, 'base64')) !== grant.candidateSha ||
+      !identityPassed(identity as Parameters<typeof identityPassed>[0]) ||
+      retry?.contextSha !== grant.parentContextSha || retry.parentImageSha !== firstCandidateSha ||
       retry.decision?.action !== 'edit_once' || canonicalHash(retry.decision.requirements ?? null) !== canonicalHash([grant.requirement]))
     engineSiteFail(evidenceChanged);
-  verifyHeldFrameReview(JSON.parse(content[0].text), review, held.authority, grant);
+  verifyHeldFrameReview(heldFrameReviewInput(held, step, step, request, grant.candidateSha), review, held.authority, grant);
 
   const planned = buildFrameReviewContinuationAuthority(held.authority, grant, dispatch, Date.now());
   assertEnginePolicyCurrent(planned);
