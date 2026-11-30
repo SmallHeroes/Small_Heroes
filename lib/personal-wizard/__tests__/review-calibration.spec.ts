@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assessCompanionScale, COMPANION_SCALE_MEASUREMENT_TOLERANCE, COMPANION_SCALE_VERSION, companionScaleFromContext } from '../companion-scale';
+import { assessCompanionScale, COMPANION_SCALE_MEASUREMENT_TOLERANCE, COMPANION_SCALE_VERSION, companionScaleFromContext, scaleRenderAppendix } from '../companion-scale';
 import { COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from '../review-calibration-policy';
 import { pageReviewRules } from '../page-review-rules';
 import { FRAME_SWEEP_REVIEW_RULES } from '../frame-review-sweep';
@@ -47,6 +47,14 @@ describe('companion scale measurement tolerance', () => {
   it('accepts only the declared tolerance in an authority', () => {
     expect(companionScaleFromContext({ companionScale: calibrated })).toEqual(calibrated);
     expect(() => companionScaleFromContext({ companionScale: { ...authority, measurementTolerance: 0.5 } })).toThrow();
+  });
+
+  it('never shows the review margin to the painter: the render appendix is the historical one', () => {
+    const calibratedAppendix = scaleRenderAppendix({ companionScale: calibrated });
+    expect(calibratedAppendix).toBe(scaleRenderAppendix({ companionScale: authority }));
+    expect(calibratedAppendix).not.toContain('measurementTolerance');
+    expect(calibratedAppendix).toContain('"min":0.6');
+    expect(scaleRenderAppendix({})).toBe('');
   });
 });
 

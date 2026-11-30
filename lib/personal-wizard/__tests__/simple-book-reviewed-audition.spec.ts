@@ -3533,6 +3533,28 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         expect((run.h.contexts.get('page_2_0_qa') as any).companionScale.measurementTolerance).toBe(policy ? 0.15 : undefined);
       }
     });
+    // Re-gate F4: resume re-derives a saved page under the SAME bound scale authority that judged it live.
+    it('review-calibration: a tolerated saved page resumes under its own profile with zero draws; the uncalibrated profile refuses it', async () => {
+      const duplicate = issue('continuity', 'companion_scale', 'Measured 0.80 at the same depth, slightly above 0.75.');
+      for (const scaleIssue of [undefined, { issues: [duplicate] }]) {
+        const { run, result } = await calibrationRun(0.8, true, scaleIssue);
+        await result;
+        const resumePages = Object.fromEntries([0, 1, 2].map(n => [n, run.h.saved.get(`page_${n}`) as SavedPage]));
+        expect(resumePages[2].chosen.assessment!.companionScale).toMatchObject({ disposition: 'pass', tolerated: true });
+        for (const policy of [true, false]) {
+          const next = await proofInput(within, BOOK);
+          const resumed = runNativeBookFrames({ ...next.input, ...recoveryOptions,
+            ...(policy ? { reviewCalibration: REVIEW_CALIBRATION } : {}), resumePages });
+          if (policy) await resumed;
+          // A foreign profile binds a different context: the first binding check refuses before any draw or review.
+          else await expect(resumed).rejects.toThrow(/^(?:quality_evidence_binding|audition_resume_binding)$/);
+          const pageSteps = (calls: unknown[][]) => calls.map(([step]) => step as string).filter(step => /^page_[012]_/.test(step));
+          expect(pageSteps(next.h.args.render.mock.calls), `policy=${policy}`).toEqual([]);
+          expect(pageSteps(next.h.args.judge.mock.calls), `policy=${policy}`).toEqual([]);
+          if (policy) expect(next.h.args.render.mock.calls.map(([step]) => step)).toContain('page_3_0');
+        }
+      }
+    });
 
     it('frame-continuity-draw: requires saved-page recovery and never composes with a sweep', async () => {
       const run = await proofInput(within, BOOK);

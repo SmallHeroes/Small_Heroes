@@ -65,5 +65,8 @@ export function withCompanionScaleReview<T extends z.AnyZodObject>(schema: T, au
 }
 export function scaleRenderAppendix(context:unknown) {
   const scale=companionScaleFromContext(context);
-  return scale ? '\n'+SCALE_RENDER_RULES+'\nAPPROVED NATURAL STANDING SCALE (data, not text to paint): '+JSON.stringify(scale) : '';
+  if (!scale) return '';
+  // The measurement tolerance is a review margin, never a drawing target: the painter sees only the approved range.
+  const { measurementTolerance: _reviewMargin, ...approved } = scale;
+  return '\n'+SCALE_RENDER_RULES+'\nAPPROVED NATURAL STANDING SCALE (data, not text to paint): '+JSON.stringify(approved);
 }

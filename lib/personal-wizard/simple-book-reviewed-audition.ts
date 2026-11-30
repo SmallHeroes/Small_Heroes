@@ -1822,11 +1822,13 @@ export async function illustrateReviewedAudition(args: {
   const resumed = <T extends SavedSheet | SavedPage>(phase: 'sheet' | 'page', prior: T | undefined, contextSha: string, requirementIds: string[],
     landmarks?: readonly AuditionLandmark[], topologyVersion?: LandmarkTopologyVersion, context?: unknown): T | null => {
     if (!prior) return null;
+    // The page's bound authority judged it live (review-calibration/v1 adds its tolerance there); the context copies the book's otherwise.
+    const scaleAuthority = phase === 'page' ? companionScaleFromContext(context) ?? args.book.companionScale : undefined;
     // Re-derive every saved judgement from its raw review; nothing saved is trusted as a verdict.
     const attempts = prior.attempts.map(a => a.candidate && a.review ? { ...a,
       assessment: assessAuditionReview(a.review, a.candidate.imageSha, contextSha, requirementIds, landmarks, topologyVersion,
         phase==='page' && args.structuralAnatomy ? requirementIds.filter(r=>r.startsWith('anatomy:')).map(r=>r.slice(8)) : undefined,
-        phase==='page' && args.book.instanceDistinction ? INSTANCE_DISTINCTION_VERSION : undefined, phase==='page' ? args.book.companionScale : undefined,
+        phase==='page' && args.book.instanceDistinction ? INSTANCE_DISTINCTION_VERSION : undefined, scaleAuthority,
         phase==='page' ? args.pictureBookReview : undefined, sceneRelationsFromContext(context),
         phase === 'page' ? args.savedPageRecovery?.version : undefined).assessment } : a);
     const again = selectAuditionAttempt(phase, attempts);
