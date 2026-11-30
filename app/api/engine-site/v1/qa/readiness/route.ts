@@ -75,6 +75,7 @@ export async function GET() {
       ...(policy.engineProfile?.frameContinuityDrawPolicy ? { frameContinuityDrawPolicy: policy.engineProfile.frameContinuityDrawPolicy } : {}),
       ...(policy.engineProfile?.reviewCalibrationPolicy ? { reviewCalibrationPolicy: policy.engineProfile.reviewCalibrationPolicy } : {}),
       ...(policy.engineProfile?.reviewErrorRecoveryPolicy ? { reviewErrorRecoveryPolicy: policy.engineProfile.reviewErrorRecoveryPolicy } : {}),
+      ...(policy.engineProfile?.pageDeliveryPolicy ? { pageDeliveryPolicy: policy.engineProfile.pageDeliveryPolicy } : {}),
       ...(policy.engineProfile?.hostedLocationsRepairPolicy ? {
         hostedLocationsRepairPolicy: policy.engineProfile.hostedLocationsRepairPolicy,
       } : {}),

@@ -1,5 +1,5 @@
 import 'server-only';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT, SAVED_PAGE_HOLD_OUTPUT, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT, NATIVE_RESIDUAL_REPORT, PAGE_DELIVERY_LADDER, pageLadderHoldSchema, SAVED_PAGE_HOLD_OUTPUT, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { nativePlanningAuthority } from './landmark-review-continuation-record';
 import { APPEARANCE_REPLACEMENTS } from './appearance-continuation-policy';
 import { readFileSync } from 'fs';
@@ -32,7 +32,7 @@ import { companionIdentityReference } from '@/lib/personal-wizard/companion-iden
 import { auditionSheetDesigns, auditionSheetContext, auditionSheetPrompt, auditionEntitySheetPrompt, assessAuditionReview, attemptStatus,
   selectAuditionAttempt, localEvaluationEligible, attemptStatus as assessedAttemptStatus, sameSheetContext, sheetRepairPrompt, TYPED_PAGE_CORRECTION_VERSION, BOUND_PAGE_RETRY_POLICY, ReviewedAuditionError, type AuditionAttempt, type SavedSheet, type SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { AUDITION_REVIEW_CAPACITY_VERSION } from '@/lib/personal-wizard/audition-review-capacity';
-import { auditionPageContext, LANDMARK_DESIGN_HEAD_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION, referenceStatus } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import { auditionPageContext, LANDMARK_DESIGN_HEAD_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION, pageDeliverable, referenceStatus } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { auditionJudgePayload } from '@/lib/personal-wizard/audition-provider-payload';
 import { runNativeBookFrames } from '@/lib/personal-wizard/native-page-proof-frames';
 import { NATIVE_BOOK_FRAMES } from '@/lib/personal-wizard/native-page-proof';
@@ -119,10 +119,12 @@ export const engineChildAnchorPose = (authority: { purpose: string; currentEngin
   isCurrentCustomerEngine(authority) ? CHILD_ANCHOR_POSE_V3 : CHILD_ANCHOR_POSE_VERSION;
 
 /** Only the reviewed frame records feed materialization. Diagnostic rows also carry page numbers. */
-export function selectSupportedNativePages(saved: Readonly<Record<string, unknown>>) {
+export function selectSupportedNativePages(saved: Readonly<Record<string, unknown>>, delivery?: typeof PAGE_DELIVERY_LADDER) {
   return NATIVE_BOOK_FRAMES.map(pageNumber => {
     const page = saved[`page_${pageNumber}`] as SavedPage | undefined;
-    if (page?.pageNumber !== pageNumber || page.status !== 'qa_supported' || !page.chosen?.candidate)
+    // page-delivery-ladder/v1: a delivered page's chosen attempt is deliverable (re-checked here, never trusted from the label).
+    const delivered = !!delivery && !!page?.delivery && pageDeliverable(page.chosen);
+    if (page?.pageNumber !== pageNumber || page.status !== 'qa_supported' && !delivered || !page.chosen?.candidate)
       engineSiteFail('engine_native_book_held');
     return page;
   });
@@ -584,7 +586,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
       for (const n of spentReviewReasks ? [] : NATIVE_BOOK_FRAMES) {
         const prior = await runtime.load(`native_page_${n}`) as SavedPage | null;
         if (!prior) break;
-        if (prior.pageNumber !== n || prior.status !== 'qa_supported') engineSiteFail('engine_native_checkpoint_invalid');
+        // A delivered page resumes only under its own policy; the engine then re-derives its whole delivery decision.
+        if (prior.pageNumber !== n || prior.status !== 'qa_supported' && !(authority.pageDeliveryPolicy && prior.delivery))
+          engineSiteFail('engine_native_checkpoint_invalid');
         if (cover && n === 0 && (prior.chosen.attempt !== 2 || prior.attempts.length !== 3 ||
             prior.chosen.candidate.imageName !== 'page_0_2.png')) engineSiteFail('engine_native_checkpoint_invalid');
         resumePages[n] = prior; saved[`page_${n}`] = prior;
@@ -607,6 +611,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(authority.frameContinuityDrawPolicy ? { frameContinuityDraw: authority.frameContinuityDrawPolicy } : {}),
         ...(authority.reviewCalibrationPolicy ? { reviewCalibration: authority.reviewCalibrationPolicy } : {}),
         ...(authority.reviewErrorRecoveryPolicy ? { reviewErrorRecovery: authority.reviewErrorRecoveryPolicy } : {}),
+        ...(authority.pageDeliveryPolicy ? { pageDelivery: authority.pageDeliveryPolicy } : {}),
         ...(landmarkReview ? { landmarkReviewContinuation: { pageNumber: landmarkReview.pageNumber, candidateSha: landmarkReview.candidateSha } } : {}),
         ...(frameReview ? { frameReviewContinuation: { pageNumber: frameReview.pageNumber, candidateSha: frameReview.candidateSha } } : {}),
         ...(sweepHold ? { frameSweep: { held: sweepHold, load: runtime.load, async restore(candidate) {
@@ -639,14 +644,16 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
           const drawn = render(step,recovery?.localReaderCompletion&&recovery.prospective(step)?sparse+'\n'+PICTURE_BOOK_READABLE_INSTANT:sparse,refs,mode,roles);
           // Saved-page recovery: the meter's refusal of a frame's correction drawing (edit or redraw) precedes dispatch. The frame keeps
           // its first saved image and reason; any other error, and every first drawing, keeps its existing path.
-          return !authority.savedPageRecoveryPolicy || !/^page_[0-8]_1$/.test(step) ? drawn : drawn.catch(error => {
+          const correction = authority.pageDeliveryPolicy ? /^page_[0-8]_[12]$/ : /^page_[0-8]_1$/;
+          return !authority.savedPageRecoveryPolicy || !correction.test(step) ? drawn : drawn.catch(error => {
             if (!runtime.signal.aborted && error instanceof EngineSiteError && error.code === 'engine_budget_exhausted')
               throw new ReviewedAuditionError(AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED);
             throw error;
           });
         }, judge: judged, identity, save: (name, value) => {
           if (name === SAVED_PAGE_HOLD_OUTPUT && authority.savedPageRecoveryPolicy)
-            return runtime.save(frameReview ? FRAME_REVIEW_HOLD_OUTPUT : landmarkReview ? LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT : name, savedPageHoldSchema.parse(value))
+            return runtime.save(frameReview ? FRAME_REVIEW_HOLD_OUTPUT : landmarkReview ? LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT : name,
+              (authority.pageDeliveryPolicy ? z.union([savedPageHoldSchema, pageLadderHoldSchema]) : savedPageHoldSchema).parse(value))
               .then(() => engineSiteFail(ENGINE_SAVED_PAGE_HELD));
           if (name === COVER_CONTINUATION_HOLD_OUTPUT && cover)
             return runtime.save(name, z.union([savedPageHoldSchema, coverContinuationHoldSchema]).parse(value))
@@ -656,7 +663,8 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
           if (boundPageRetry && /^page_retry_[0-8]$/.test(name)) return runtime.save(name, value);
           if (/^page_[0-8]$/.test(name)) {
             args.observeNativePage?.(structuredClone(value as SavedPage));
-            if ((value as SavedPage).status === 'qa_supported') return runtime.save(`native_${name}`, value);
+            if ((value as SavedPage).status === 'qa_supported' || authority.pageDeliveryPolicy && (value as SavedPage).delivery)
+              return runtime.save(`native_${name}`, value);
           }
         } });
       if (sweep) {
@@ -667,9 +675,12 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
       }
       if(recovery?.localReaderCompletion)await runtime.save('native_evaluation_diagnostics',
         NATIVE_BOOK_FRAMES.map(n=>saved[`page_${n}`]??null));
-      const pages = recovery?.localReaderCompletion ? selectLocalEvaluationPages(saved) : selectSupportedNativePages(saved);
-      if (!recovery?.localReaderCompletion && pictureBook === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW && audition.status !== 'qa_supported_audition')
+      const pages = recovery?.localReaderCompletion ? selectLocalEvaluationPages(saved) : selectSupportedNativePages(saved, authority.pageDeliveryPolicy);
+      if (!recovery?.localReaderCompletion && pictureBook === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW && audition.status !== 'qa_supported_audition' &&
+          !(authority.pageDeliveryPolicy && audition.status === 'delivered_with_residuals'))
         engineSiteFail('engine_native_book_held');
+      // page-delivery-ladder/v1: the book's private residual report (operator-only order output; never shown to the customer).
+      if (authority.pageDeliveryPolicy) await runtime.save(NATIVE_RESIDUAL_REPORT, (audition as { pageDelivery?: unknown }).pageDelivery ?? null);
       await runtime.save('native_book', { pages, saved });
       await runtime.advance('materialize');
     }

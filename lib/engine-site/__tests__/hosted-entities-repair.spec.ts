@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { canonicalHash } from '@/lib/canonical-json';
 import { QUALITY_CATEGORIES } from '@/lib/local-preview-quality';
 import { assessAuditionReview, attemptStatus, type AuditionAttempt, type SavedSheet } from '@/lib/personal-wizard/simple-book-reviewed-audition';
-import { createEngineNativeRecipe } from '../native-recipe';
+import { createEngineNativeRecipe, selectSupportedNativePages } from '../native-recipe';
 import type { EngineCheckpoint, EngineProviderResult, EngineRuntime, PreparedEngineCall } from '../durable-worker';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
 import { configuredEngineSpendPolicy, ENGINE_QA_QUEUE_DISPATCH, engineOrderSteps, engineSpendPolicySchema } from '../platform-policy';
@@ -19,7 +19,7 @@ import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_EDIT, HOSTED_ENTITIES_HELD,
   HOSTED_ENTITIES_REVIEW, HOSTED_ENTITIES_REPAIR_STEPS } from '../hosted-entities-policy';
 import { hostedEntitiesCorrection } from '../hosted-entities-repair';
 import { hostedSheetHoldReason } from '../hosted-sheet-repair';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { ReviewedAuditionError } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { EngineSiteError } from '../contract';
 import { NARRATION_RETRY_POLICY } from '../narration-retry-policy';
@@ -362,6 +362,68 @@ describe('review calibration opt-in reaches the native page runner', () => {
       await expect(f.run()).rejects.toBe(handoffBoundary);
       expect(stages.pages.mock.calls.slice(-1)[0][0].reviewCalibration).toBe(expected);
     }
+  });
+});
+
+describe('page delivery ladder opt-in reaches the native page runner', () => {
+  const ladderSteps = [0, 1, 2, 3, 4, 5, 6, 7, 8].flatMap(page => ['', '_qa', '_qa2', '_identity'].map(suffix => `page_${page}_2${suffix}`));
+  const withLadder = (maximumCalls?: number) => {
+    const recovery = { ...newPolicy.engineProfile, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY };
+    const draft = engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...recovery, pageDeliveryPolicy: PAGE_DELIVERY_LADDER } });
+    return engineSpendPolicySchema.parse({ ...draft, maximumCalls: maximumCalls ?? engineOrderSteps(draft).length });
+  };
+  const env = { ...activate, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake', GENERATION_SECRET: 'synthetic-only', VERCEL_DEPLOYMENT_ID: 'dpl_synthetic' };
+  it('carries page-delivery-ladder/v1 with its third-drawing slots, only on page redraw, under the QA queue scope', async () => {
+    const policy = withLadder(), redraw = engineSpendPolicySchema.parse({ ...policy, engineProfile: { ...policy.engineProfile, pageDeliveryPolicy: undefined } });
+    const steps = engineOrderSteps(policy).map(s => s.id);
+    expect(steps.filter(id => !engineOrderSteps(redraw).some(s => s.id === id))).toEqual(ladderSteps);
+    expect(engineOrderSteps(redraw)).toEqual(engineOrderSteps(newPolicy));
+    const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
+    expect(a).toMatchObject({ pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY, pageDeliveryPolicy: PAGE_DELIVERY_LADDER });
+    expect(engineOrderAuthoritySchema.safeParse(a).success).toBe(true);
+    for (const broken of [{ ...a, pageRedrawRecoveryPolicy: undefined },
+      { ...a, budget: { ...a.budget, steps: a.budget.steps.filter(step => step.id !== 'page_5_2_identity') } }])
+      expect(engineOrderAuthoritySchema.safeParse(broken).success).toBe(false);
+    expect(configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(policy) })).toEqual(policy);
+    for (const bad of [{ ...policy, engineProfile: { ...policy.engineProfile, pageRedrawRecoveryPolicy: undefined } }, withLadder(steps.length - 1)])
+      expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(bad) })).toThrow('engine_page_delivery_scope_required');
+    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...policy, qaWorkerDispatch: undefined }) })).toThrow();
+    for (const [chosen, expected] of [[policy, PAGE_DELIVERY_LADDER], [redraw, undefined]] as const) {
+      const f = await fixture('pass', 'pass', { policy: chosen });
+      await expect(f.run()).rejects.toBe(handoffBoundary);
+      expect(stages.pages.mock.calls.slice(-1)[0][0].pageDelivery).toBe(expected);
+    }
+  });
+  it('a third drawing the meter refuses before dispatch is the named budget outcome under the policy only', async () => {
+    const redrawOnly = engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
+      savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY } });
+    for (const [chosen, expected] of [[withLadder(), AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED], [redrawOnly, 'engine_step_not_authorized']] as const) {
+      const f = await fixture('pass', 'pass', { policy: chosen, refuse: ['page_2_2'] });
+      await expect(f.run()).rejects.toBe(handoffBoundary);
+      const render = stages.pages.mock.calls.slice(-1)[0][0].render as (step: string, prompt: string, refs: unknown[], mode: string) => Promise<unknown>;
+      const refs = [f.image(f.child, 'reference_child'), f.image(f.companion, 'reference_companion')];
+      const code = await Promise.resolve().then(() => render('page_2_2', 'Synthetic ladder prompt.', refs, 'book_identity'))
+        .then(() => null, (e: Error & { code?: string }) => e.code ?? e.message);
+      expect(code).toBe(expected);
+    }
+  });
+});
+
+describe('a delivered page reaches the book only under its policy and only when deliverable', () => {
+  const passed = { status: 'passed', resemblanceScore: .82, threshold: .7, subjectVisible: true, sameChild: true, reasonCode: 'same_child', attempts: 1, model: 'gpt-4o' };
+  const page = (n: number, extra: Record<string, unknown> = {}) => ({ pageNumber: n, status: 'qa_supported', contextSha: hash('c'), requirementIds: [], attempts: [],
+    chosen: { attempt: 0, candidate: { imageName: `page_${n}_0.png`, imageSha: hash(String(n)) }, review: {}, status: 'qa_supported', identity: passed,
+      assessment: { findings: [], counts: { story: 0, identity: 0, continuity: 0, detail: 0, safety: 0 }, safetyBlocked: false, invalidCitations: 0 } }, ...extra });
+  const delivered = (chosen: Record<string, unknown> = {}): Record<string, any> => page(2, { status: 'held', delivery: { version: PAGE_DELIVERY_LADDER, reason: 'edit_exhausted', ladderAttempt: null },
+    chosen: { ...page(2).chosen, status: 'held', ...chosen } });
+  const book = (two: unknown) => Object.fromEntries([0, 1, 2, 3, 4, 5, 6, 7, 8].map(n => [`page_${n}`, n === 2 ? two : page(n)]));
+  const codeOf = (work: () => unknown) => { try { work(); return null; } catch (e) { return (e as { code?: string }).code ?? String(e); } };
+  it('selects the delivered page under the policy; refuses it without, or when its chosen attempt is not deliverable', () => {
+    expect(selectSupportedNativePages(book(delivered()) as any, PAGE_DELIVERY_LADDER)[2].delivery).toEqual(delivered().delivery);
+    expect(codeOf(() => selectSupportedNativePages(book(delivered()) as any))).toBe('engine_native_book_held');
+    expect(codeOf(() => selectSupportedNativePages(book(delivered({ identity: { ...passed, status: 'failed', resemblanceScore: .69, sameChild: false } })) as any,
+      PAGE_DELIVERY_LADDER))).toBe('engine_native_book_held');
+    expect(codeOf(() => selectSupportedNativePages(book(page(2, { status: 'held' })) as any, PAGE_DELIVERY_LADDER))).toBe('engine_native_book_held');
   });
 });
 

@@ -1,5 +1,5 @@
 import 'server-only';
-import { COVER_CAMERA_RECOVERY, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { COVER_CAMERA_RECOVERY, LANDMARK_REVIEW_CATALOGUE, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
@@ -129,6 +129,8 @@ export const engineOrderAuthoritySchema = z.object({
   reviewCalibrationPolicy: z.literal(REVIEW_CALIBRATION).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: the historical re-ask. */
   reviewErrorRecoveryPolicy: z.literal(REVIEW_ERROR_RECOVERY).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation, on page redraw only. Absent: a held page parks the order. */
+  pageDeliveryPolicy: z.literal(PAGE_DELIVERY_LADDER).optional(),
   frameReviewContinuation: frameReviewContinuationAuthoritySchema.optional(),
   qaFrameSweep: qaFrameSweepAuthoritySchema.optional(),
   qaFrameRepair: qaFrameRepairAuthoritySchema.optional(),
@@ -226,6 +228,12 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['reviewCalibrationPolicy'], message: 'review_calibration_bundle_incomplete' });
   if (value.reviewErrorRecoveryPolicy && (!current || !value.savedPageRecoveryPolicy))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['reviewErrorRecoveryPolicy'], message: 'review_error_recovery_bundle_incomplete' });
+  // The ladder's third drawing has its own reserved slots; the QA operator continuations keep their park-and-resume contract.
+  if (value.pageDeliveryPolicy && (!current || value.savedPageRecoveryPolicy !== SAVED_PAGE_RECOVERY || !value.pageRedrawRecoveryPolicy ||
+      value.coverContinuation || value.landmarkReviewContinuation || value.frameReviewContinuation || value.qaFrameSweep || value.qaFrameRepair ||
+      [0, 1, 2, 3, 4, 5, 6, 7, 8].some(page => ['', '_qa', '_qa2', '_identity'].some(suffix => !value.budget.steps.some(slot => slot.id === `page_${page}_2${suffix}`))) ||
+      value.budget.maximumCalls < value.budget.steps.length))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['pageDeliveryPolicy'], message: 'page_delivery_bundle_incomplete' });
   const frameReviewSlots = value.budget.steps.filter(slot => isFrameReviewSuccessorStep(slot.id));
   if (value.frameReviewContinuation) {
     const { pageNumber, historicalSteps, originalPaymentSha256 } = value.frameReviewContinuation;

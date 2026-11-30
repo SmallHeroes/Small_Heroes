@@ -20,6 +20,8 @@ export const AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED = 'audition_page_correcti
  * none, the page parks as before (the scene-only floor is a later rung). An unsafe, unverified or wrong-child image is never deliverable.
  */
 export const PAGE_DELIVERY_LADDER = 'page-delivery-ladder/v1' as const;
+/** The private operator output holding a delivered book's residual report (never part of the customer's reader). */
+export const NATIVE_RESIDUAL_REPORT = 'native_residual_report' as const;
 /** The ladder's safe redraw returned bytes already drawn for this page (or a reference's): it earns no review. */
 export const AUDITION_PAGE_LADDER_UNCHANGED = 'audition_page_ladder_unchanged' as const;
 /** A page-redraw-recovery drawing returned the held parent's exact bytes: no second review, the parent's own hold reason stands. */

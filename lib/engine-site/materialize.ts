@@ -6,7 +6,7 @@ import { narrationVoice, planBookNarration } from '@/scripts/personal-book-narra
 import type { ReviewedPersonalBookRequest } from '@/lib/personal-wizard/contract';
 import type { PersonalWizardOptions } from '@/lib/personal-wizard/options';
 import type { SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audition';
-import { attemptStatus, localEvaluationEligible } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import { attemptStatus, localEvaluationEligible, pageDeliverable } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { authorityDigest, boundBookManifest, engineBookManifestSchema, engineSiteFail } from './contract';
 import { assetBytesSha256, loadEnginePrivateAsset, persistEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
@@ -163,7 +163,8 @@ export function createEngineMaterializer(args: { db: PrismaClient; storage: Engi
     const diagnostics = survey ? frameSweepRowsSchema.parse(await runtime.load(QA_FRAME_SWEEP_NATIVE)) : undefined;
     const native = survey ? null : await runtime.load('native_book') as { pages: SavedPage[] } | null;
     if (!prepared || !survey && (!native || native.pages.length !== 9 ||
-        native.pages.some((p, i) => p.pageNumber !== i || !p.chosen || (evaluation?.localReaderCompletion ? !localEvaluationEligible(p.chosen) : p.status !== 'qa_supported'))))
+        native.pages.some((p, i) => p.pageNumber !== i || !p.chosen || (evaluation?.localReaderCompletion ? !localEvaluationEligible(p.chosen)
+          : p.status !== 'qa_supported' && !(authority.pageDeliveryPolicy && p.delivery && pageDeliverable(p.chosen))))))
       engineSiteFail('engine_materialization_incomplete');
     if (authority.coverContinuation && (!native || native.pages[0].attempts.length !== 3 || native.pages[0].chosen.attempt !== 2 ||
         native.pages[0].chosen.candidate.imageName !== 'page_0_2.png')) engineSiteFail('engine_materialization_frame_changed');
@@ -190,7 +191,9 @@ export function createEngineMaterializer(args: { db: PrismaClient; storage: Engi
     const pages: EngineMaterializedBook['pages'] = [], pdfPages: Parameters<typeof buildEngineBookPdf>[1] = [];
     for (let n = 0; n < texts.length; n++) {
       const row = diagnostics?.[n], chosen = native?.pages[n].chosen;
-      if (!row && (!chosen || (evaluation?.localReaderCompletion ? !localEvaluationEligible(chosen) : attemptStatus('page', chosen) !== 'qa_supported')))
+      // page-delivery-ladder/v1: a delivered page ships its deliverable chosen attempt (never unsafe, unverified or wrong-child).
+      const delivered = !!authority.pageDeliveryPolicy && !!native?.pages[n].delivery && !!chosen && pageDeliverable(chosen);
+      if (!row && (!chosen || (evaluation?.localReaderCompletion ? !localEvaluationEligible(chosen) : attemptStatus('page', chosen) !== 'qa_supported' && !delivered)))
         engineSiteFail('engine_materialization_page_held');
       const candidate = row ? row.withheld ? null : row.image : chosen!.candidate;
       let image: Buffer;
