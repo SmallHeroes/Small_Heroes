@@ -30,8 +30,10 @@ export function assessCompanionScale(raw: unknown, authority: CompanionScaleAuth
   if (!evidence.comparable) return { evidence, disposition: 'abstain' as const };
   const ratio = evidence.estimatedRatio!, inRange = ratio >= range.min && ratio <= range.max;
   if (inRange || tolerance === undefined) return { evidence, disposition: inRange ? 'pass' as const : 'defect' as const };
-  // Calibrated: inside the measurement margin the size reads as approved; the result records that it was tolerated.
-  return ratio >= range.min * (1 - tolerance) && ratio <= range.max * (1 + tolerance)
+  // Normalize arithmetic noise at the inclusive decimal limits. Compare the reported ratio at its original precision.
+  const lower = Number((range.min * (1 - tolerance)).toPrecision(15));
+  const upper = Number((range.max * (1 + tolerance)).toPrecision(15));
+  return ratio >= lower && ratio <= upper
     ? { evidence, disposition: 'pass' as const, tolerated: true as const } : { evidence, disposition: 'defect' as const };
 }
 export function scaleCoverage(evidence: readonly ReturnType<typeof assessCompanionScale>[]) {

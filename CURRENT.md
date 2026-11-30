@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-11-30 — U1/U3 frame continuity and scale corrections
+
+- Guy authorized the three corrections from the independent review of `6f3b1ae6`. The work is on `codex/book-defects-u1-u3-fixes-20261130`, based on that exact head.
+- The opt-in continuity path uses the same supported earlier image and digest for the render reference and the review context, including same-image rechecks and fresh redraws. If no earlier frame qualifies, the page uses the canonical references. Approved saved pages reconstruct the comparison when the run resumes.
+- In calibrated review, the standing-height ratio is assessed once. A duplicate finding citing that same tolerated measurement contributes one detail, while the original review stays available. The distinct visual-scale citation retains independent relative-size problems and material uncertainty. The measurement margin includes both decimal endpoints.
+- Local checks passed 692 tests across 11 files, with one existing skip, and both TypeScript configs exited 0. The seven original QA probes also passed on the corrected code. A no-policy replay matched all nine draw argument sets and nine review payloads byte for byte. The legacy `scale-probe` suite reproduced the same seven baseline failures. Independent re-gate is pending. [Decision Gate and evidence](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/book-defects-resilience-20261130/codex-f1-f3>)
+
 ## 2026-11-28 — Targeted illustration repair from a completed QA survey
 
 - A protected same-order successor can review one structurally unusable saved frame again and correct a small declared set of earlier illustrations. The continuation binds the original diagnostic book, complete ledger, deadline, payment, selected image and context for each frame. New claims use the original $12 and 121-call meter. A third drawing, when explicitly scoped, exchanges a still-unused correction slot. The original attempts and diagnostic book remain readable evidence.

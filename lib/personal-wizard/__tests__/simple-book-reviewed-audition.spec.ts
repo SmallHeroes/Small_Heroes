@@ -1,6 +1,6 @@
 import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
 import { FRAME_CONTINUITY_DRAW } from '../frame-continuity-draw-policy';
-import { REVIEW_CALIBRATION } from '../review-calibration-policy';
+import { COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION } from '../review-calibration-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
 import type { SavedSheet } from '../simple-book-reviewed-audition';
 import { companionScaleAuthority } from '../companion-scale-authority';
@@ -3442,25 +3442,82 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(run.h.contexts.get('page_2_0_qa')).not.toHaveProperty('frameContinuity');
     });
 
+    it('frame-continuity-draw: one older donor binds drawing, recheck and redraw when the landmark leaves the intervening view', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      for (const page of input.book.sequence.pages.slice(0, 3)) page.sceneId = 'beach_day';
+      scenePackets.frame = (...args: unknown[]) => {
+        const page = args[2] as number, context = continuityPacket(page);
+        if (page === 3) context.sequence!.sceneId = 'beach_day';
+        if (page === 2) context.visual.continuity.entities = context.visual.continuity.entities.filter(entity => entity.kind !== 'landmark');
+        return { context, render: { prompt: `PAGE ${page}` } };
+      };
+      try {
+        await runNativeBookFrames({ ...input, ...recoveryOptions, frameContinuityDraw: FRAME_CONTINUITY_DRAW,
+          reviewCalibration: REVIEW_CALIBRATION, pageRedraw: PAGE_REDRAW_RECOVERY,
+          judge: async (...a) => {
+            const reply = await input.judge(...a);
+            return ['page_3_0_qa', 'page_3_0_qa2'].includes(a[0]) ? findingReply(reply, 'uncertain') : reply;
+          } });
+      } finally {
+        scenePackets.frame = null;
+      }
+      const donor = image('page_1_0');
+      const reviews = h.args.judge.mock.calls.filter(([step]) => step.startsWith('page_3_'));
+      expect(reviews.map(([step]) => step)).toEqual(['page_3_0_qa', 'page_3_0_qa2', 'page_3_1_qa']);
+      for (const [, , context, digest, , comparison] of reviews) {
+        expect(comparison).toEqual(donor);
+        expect(context).toMatchObject({
+          predecessor: { pageNumber: 1, ...donor, authority: 'comparison_only_not_canonical' },
+          frameContinuity: { comparison: { pageNumber: 1, image: donor, sameInstances: ['sand_tower'] } },
+          companionScale: { measurementTolerance: 0.15 },
+        });
+        expect(digest).toBe(previewQualityContextSha(context));
+      }
+      for (const step of ['page_3_0', 'page_3_1']) {
+        const render = h.args.render.mock.calls.find(([id]) => id === step)!;
+        expect(render[3]).toBe('book_identity_continuity');
+        expect((render[2] as unknown[])[4]).toEqual(donor);
+      }
+      const page2Review = h.args.judge.mock.calls.find(([step]) => step === 'page_2_0_qa')!;
+      expect(page2Review[5]).toBeNull();
+      expect(page2Review[2]).toMatchObject({ predecessor: null, frameContinuity: { comparison: null } });
+    });
+
     // review-calibration/v1: page 2's reviewer measures the elephant (approved 0.60-0.75) at the given ratio; every other frame is in range.
-    const calibrationRun = async (ratio: number, policy: boolean) => {
+    const calibrationRun = async (ratio: number, policy: boolean, scaleIssue?: Spec['relative_scale']) => {
       const run = await proofInput(within, BOOK), judge = run.input.judge;
       const result = runNativeBookFrames({ ...run.input, ...recoveryOptions, ...(policy ? { reviewCalibration: REVIEW_CALIBRATION } : {}),
         judge: async (...a: Parameters<typeof judge>) => {
           const reply = await judge(...a), context = a[2] as any;
-          return a[0] === 'page_2_0_qa' && context.companionScale ? { ...reply, scaleEvidence: { ...within, estimatedRatio: ratio } } : reply;
+          if (!['page_2_0_qa', 'page_2_0_qa2'].includes(a[0]) || !context.companionScale) return reply;
+          const checks = scaleIssue ? review(a[1].imageSha, a[3], { relative_scale: scaleIssue }).checks : reply.checks;
+          return { ...reply, checks, scaleEvidence: { ...within, estimatedRatio: ratio } };
         } });
       return { run, result };
     };
-    it('review-calibration: a slightly-off measured size is a recorded detail and the page passes on its first drawing', async () => {
-      const { run, result } = await calibrationRun(0.8, true);
+    it('review-calibration: a duplicated slightly-off measurement is one detail and passes on the first drawing', async () => {
+      const duplicate = issue('continuity', 'companion_scale', 'Measured 0.80 at the same depth, slightly above 0.75.');
+      const { run, result } = await calibrationRun(0.8, true, { issues: [duplicate] });
       await result;
       const page2 = run.h.saved.get('page_2') as SavedPage;
       expect(page2.status).toBe('qa_supported');
       expect(page2.attempts).toHaveLength(1);
       expect(page2.chosen.assessment!.companionScale).toMatchObject({ disposition: 'pass', tolerated: true });
       expect(page2.chosen.assessment!.findings.filter(f => f.requirement === 'companion_scale')).toEqual([expect.objectContaining({ impact: 'detail' })]);
-      expect((run.h.contexts.get('page_2_0_qa') as any).companionScale.measurementTolerance).toBe(0.15);
+      expect(page2.chosen.review.checks.find(c => c.category === 'relative_scale')!.issues).toEqual([duplicate]);
+      const context = run.h.contexts.get('page_2_0_qa');
+      expect(context.companionScale.measurementTolerance).toBe(0.15);
+      expect(context.requirementIds).toContain(COMPANION_VISUAL_SCALE_REQUIREMENT);
+      expect(auditionJudgeInstruction('page', context)).toContain(COMPANION_VISUAL_SCALE_REQUIREMENT);
+    });
+    it.each([
+      ['defect', COMPANION_VISUAL_SCALE_REQUIREMENT, 'A separate depth and scale conflict.'],
+      ['uncertain', 'companion_scale', 'The required scale evidence remains uncertain.'],
+    ] as const)('review-calibration: a tolerated ratio cannot suppress a %s cited at %s', async (verdict, requirement, note) => {
+      const { run, result } = await calibrationRun(0.8, true, { verdict, issues: [issue('continuity', requirement, note)] });
+      await expect(result).rejects.toThrow('audition_saved_page_held');
+      expect(run.h.saved.get(SAVED_PAGE_HOLD_OUTPUT)).toMatchObject({ pageNumber: 2, reason: 'protected_finding' });
+      expect(run.h.args.render.mock.calls.some(([step]) => step === 'page_2_1')).toBe(false);
     });
     it('review-calibration: a clearly wrong size stays a blocking defect; without the policy the slight one blocks too', async () => {
       for (const [ratio, policy] of [[0.9, true], [0.8, false]] as const) {

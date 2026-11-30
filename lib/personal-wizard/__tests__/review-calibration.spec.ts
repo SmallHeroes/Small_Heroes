@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { assessCompanionScale, COMPANION_SCALE_MEASUREMENT_TOLERANCE, COMPANION_SCALE_VERSION, companionScaleFromContext } from '../companion-scale';
-import { REVIEW_CALIBRATION, withReviewCalibration } from '../review-calibration-policy';
+import { COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from '../review-calibration-policy';
 import { pageReviewRules } from '../page-review-rules';
 import { FRAME_SWEEP_REVIEW_RULES } from '../frame-review-sweep';
 import { FRAME_CONTINUITY_REVIEW_RULES } from '../frame-continuity';
@@ -37,6 +37,13 @@ describe('companion scale measurement tolerance', () => {
     expect(assessCompanionScale({ comparable: false, reason: 'airborne', estimatedRatio: null }, calibrated)).toMatchObject({ disposition: 'abstain' });
   });
 
+  it('admits both decimal endpoints and rejects the nearest supplied ratios outside them', () => {
+    for (const ratio of [0.51, 0.8625])
+      expect(assessCompanionScale(measured(ratio), calibrated)).toMatchObject({ disposition: 'pass', tolerated: true });
+    for (const ratio of [0.5099999999999999, 0.8625000000000002])
+      expect(assessCompanionScale(measured(ratio), calibrated)).toMatchObject({ disposition: 'defect' });
+  });
+
   it('accepts only the declared tolerance in an authority', () => {
     expect(companionScaleFromContext({ companionScale: calibrated })).toEqual(calibrated);
     expect(() => companionScaleFromContext({ companionScale: { ...authority, measurementTolerance: 0.5 } })).toThrow();
@@ -44,13 +51,15 @@ describe('companion scale measurement tolerance', () => {
 });
 
 describe('withReviewCalibration', () => {
-  it('adds the tolerance to the page context authority and nothing else', () => {
-    const context = { packet: { pageNumber: 2 }, companionScale: authority };
-    expect(withReviewCalibration(context)).toEqual({ packet: { pageNumber: 2 }, companionScale: calibrated });
-    expect(context.companionScale).toBe(authority);
+  it('binds the tolerance and the distinct visual-scale citation without changing the input', () => {
+    const checks = { requirementIds: ['companion_scale'], companionScale: authority };
+    expect(withReviewCalibration(checks)).toEqual({
+      requirementIds: ['companion_scale', COMPANION_VISUAL_SCALE_REQUIREMENT], companionScale: calibrated,
+    });
+    expect(checks).toEqual({ requirementIds: ['companion_scale'], companionScale: authority });
   });
-  it('returns a context without a companion-scale authority unchanged', () => {
-    const context = { packet: { pageNumber: 0 } };
-    expect(withReviewCalibration(context)).toBe(context);
+  it('returns checks without a companion-scale authority unchanged', () => {
+    const checks = { requirementIds: ['scene_plan'] };
+    expect(withReviewCalibration(checks)).toBe(checks);
   });
 });

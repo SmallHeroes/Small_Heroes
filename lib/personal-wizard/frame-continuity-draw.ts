@@ -29,8 +29,10 @@ export function frameContinuityDraw(context: unknown, earlier: readonly Continui
           identityScore: null, findings: [] }] } });
     if (comparison) break;
   }
-  const bound = { ...(context as Record<string, unknown>), frameContinuity: { ...physical, comparison } };
-  const reference = comparison ? earlier.find(page => page.pageNumber === comparison!.pageNumber)!.image : null;
-  if (reference && reference.imageSha !== comparison!.image.imageSha) throw new Error('frame_continuity_reference_binding');
+  const reference = comparison?.image ?? null;
+  const predecessor = comparison
+    ? { pageNumber: comparison.pageNumber, ...comparison.image, authority: 'comparison_only_not_canonical' as const }
+    : null;
+  const bound = { ...(context as Record<string, unknown>), predecessor, frameContinuity: { ...physical, comparison } };
   return { context: bound, contextSha: previewQualityContextSha(bound), prompt: frameContinuityCorrections(context, [], comparison), reference };
 }

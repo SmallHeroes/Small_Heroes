@@ -30,7 +30,7 @@ import type { AuditionImage } from './simple-book-illustrations';
 import { AUDITION_FRAME_SWEEP_REVIEW_FILTERED, FRAME_ART_LETTERING, frameDrawingBrief, frameSweepDrawKey, frameSweepImageSchema, frameSweepRowKey, frameSweepRowSchema,
   frameSweepRowsSchema, type FrameSweepRow } from './frame-review-sweep';
 import { FRAME_CONTINUITY_DRAW, frameContinuityDraw, type ContinuityCandidate } from './frame-continuity-draw';
-import { REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
+import { CALIBRATED_SCALE_REVIEW_RULES, COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
 import type { BookDesignReferenceRole } from '../generate-image';
 import type { PersonalWizardOptions } from './options';
@@ -676,14 +676,20 @@ export function assessAuditionReview(raw: unknown, candidateSha: string, context
   if (sceneIds.length !== boundSceneIds.length || new Set(boundSceneIds).size !== boundSceneIds.length ||
       sceneIds.some(id => !known.has(id)))
     fail('audition_scene_relation_binding');
-  const findings: AuditionFinding[] = review.checks.flatMap(c => c.issues.map(i => {
+  const toleratedStandingScale = !!scaleAssessment && 'tolerated' in scaleAssessment;
+  const findings: AuditionFinding[] = review.checks.flatMap(c => c.issues.flatMap(i => {
     const bound = known.has(i.requirement);
+    // Under calibration, this citation identifies the same comparable measurement as scaleEvidence.
+    // The original issue stays in the raw review and the measured detail is counted once below.
+    if (toleratedStandingScale && known.has(COMPANION_VISUAL_SCALE_REQUIREMENT) && bound && c.category === 'relative_scale' &&
+        c.verdict === 'defect' && i.requirement === 'companion_scale' && (i.impact === 'continuity' || i.impact === 'detail'))
+      return [];
     // Only the presentation requirement itself is advisory. Explicit story, identity and safety findings still gate.
     const advisoryFraming = (pictureBookReview === PICTURE_BOOK_REVIEW || pictureBookReview === PICTURE_BOOK_SCALE_REVIEW ||
       pictureBookReview === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW) && bound && c.category === 'framing' &&
       c.verdict === 'uncertain' && i.requirement === 'framing' && i.impact === 'continuity';
-    return { category: c.category, verdict: c.verdict as 'defect' | 'uncertain',
-      impact: advisoryFraming ? 'detail' : i.impact, requirement: i.requirement, note: i.note, bound };
+    return [{ category: c.category, verdict: c.verdict as 'defect' | 'uncertain',
+      impact: advisoryFraming ? 'detail' : i.impact, requirement: i.requirement, note: i.note, bound }];
   }));
   if (anatomyCast) findings.push(...anatomyFindings(review.anatomy, anatomyCast));
   if (sceneRelations) for (const f of sceneRelationFindings(sceneRelations, review.sceneRelationEvidence)) findings.push({
@@ -694,7 +700,7 @@ export function assessAuditionReview(raw: unknown, candidateSha: string, context
     impact:'continuity', requirement:'companion_scale', bound:true, derived:true,
     note:'Measured natural standing height is outside the approved companion range.' });
   // review-calibration/v1: a ratio inside the measurement margin is recorded as a non-material detail, never a hold.
-  if (scaleAssessment && 'tolerated' in scaleAssessment) findings.push({ category:'relative_scale', verdict:'defect',
+  if (toleratedStandingScale) findings.push({ category:'relative_scale', verdict:'defect',
     impact:'detail', requirement:'companion_scale', bound:true, derived:true,
     note:'Measured natural standing height is slightly outside the approved range, within the measurement tolerance.' });
   const landmarkAssessment = landmarks ? assessLandmarkInventory(inventory!, landmarks, topology ? inventory!.topology : undefined, instance,
@@ -1082,6 +1088,7 @@ export function auditionJudgeInstruction(kind: 'sheet' | 'page', context: unknow
     const base = topology ? source.replace('each is ONE physical object,', 'each is ONE canonical landmark identity (possibly an aggregate),')
       : AUDITION_JUDGE_INSTRUCTIONS.page;
     const relations = sceneRelationsFromContext(context);
+    const scale = companionScaleFromContext(context);
     const catalogue = (context as { landmarkReviewCatalogue?: unknown } | null)?.landmarkReviewCatalogue;
     if (catalogue !== undefined && (catalogue !== LANDMARK_REVIEW_CATALOGUE || !auditionInstanceDistinction(context)))
       fail('audition_landmark_catalogue_binding');
@@ -1089,7 +1096,8 @@ export function auditionJudgeInstruction(kind: 'sheet' | 'page', context: unknow
       (topology ? `\n${topology === LANDMARK_COVERAGE_TOPOLOGY_VERSION ? COVERAGE_JUDGE_RULES : TOPOLOGY_JUDGE_RULES}` : '') +
       (auditionAnatomyCast(context) ? `\n${ANATOMY_JUDGE_RULES}` : '') + (auditionInstanceDistinction(context) ? `\n${INSTANCE_JUDGE_RULES}` : '') +
       (catalogue ? '\nCATALOGUE BINDING: Only feature IDs from this landmark’s uniqueLandmarks.features are valid, exactly once per candidate. For a same-kind set_dressing candidate, record the listed distinction feature as contradicted with readable pixels, and set extent to not_instance. If that difference is unreadable, use possible_copy with uncertain extent. Offstage catalogue entries help distinguish look-alikes already visible. They do not require an offstage element in the frame.' : '') +
-      readerFramingJudgeInstruction(context) + materialImageInstruction(context) + (companionScaleFromContext(context) ? '\n'+SCALE_IMAGE_RULES : '')
+      readerFramingJudgeInstruction(context) + materialImageInstruction(context) + (scale ? '\n'+SCALE_IMAGE_RULES : '')
+      + (scale?.measurementTolerance !== undefined ? '\n' + CALIBRATED_SCALE_REVIEW_RULES : '')
       + (sourceConcurrencyFromContext(context)?'\n'+SOURCE_CONCURRENCY_IMAGE_RULES:'')
       + (relations ? '\n' + sceneRelationPixelInstructions(relations) : '');
   }
@@ -1405,7 +1413,7 @@ const stoppedBeforeReviewRecheck = (attempt: AuditionAttempt) =>
   attempt.error === AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED || attempt.reviewReask?.recoveryError === AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED;
 const retryHardFinding = (f: AuditionFinding) => f.impact === 'safety' || f.impact === 'identity' ||
   f.impact !== 'detail' && (['anatomy', 'identity', 'relative_scale'].includes(f.category) ||
-    /^(?:cast:|anatomy(?::|$)|companion_scale$|safety$)/.test(f.requirement));
+    f.requirement === COMPANION_VISUAL_SCALE_REQUIREMENT || /^(?:cast:|anatomy(?::|$)|companion_scale$|safety$)/.test(f.requirement));
 
 /** The renderer may fix a demonstrated frame defect. Review uncertainty changes neither the art nor the verdict. */
 export function pageRetryDecision(prior: AuditionAttempt, context: unknown, contextSha: string,
@@ -1487,7 +1495,7 @@ export function auditionPageContext(book: PersonalStoryboard, packetContext: unk
   references: AuditionImage[], refs: ReferenceStatus, predecessor: AuditionImage | null, designHead?: typeof LANDMARK_DESIGN_HEAD_VERSION,
   topology?: LandmarkTopologyVersion, structuralAnatomy?: true,
   scene?: { record: ScenePreservationRecord; referenceRoles: { role: string; imageSha: string }[] }, opening?: LocationsOpeningState,
-  reviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE) {
+  reviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE, reviewCalibration?: typeof REVIEW_CALIBRATION) {
   if ((packetContext as { locationsOpeningState?: unknown } | null)?.locationsOpeningState !== opening?.sha256)
     fail('locations_opening_state_binding');
   const concurrency=sourceConcurrencyFromContext({packet:packetContext});
@@ -1498,7 +1506,8 @@ export function auditionPageContext(book: PersonalStoryboard, packetContext: unk
   if (canonicalJson(relations ?? null) !== canonicalJson(expectedRelations ?? null)) fail('audition_scene_relation_binding');
   if (topology !== undefined && (![LANDMARK_TOPOLOGY_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION].includes(topology) || designHead !== LANDMARK_DESIGN_HEAD_VERSION)) fail('audition_landmark_contract');
   if (scene && (!structuralAnatomy || topology !== LANDMARK_COVERAGE_TOPOLOGY_VERSION)) fail('scene_preservation_scope');
-  const checks = auditionPageChecks(book, pageNumber, companionDescription, designHead, opening);
+  const pageChecks = auditionPageChecks(book, pageNumber, companionDescription, designHead, opening);
+  const checks = reviewCalibration ? withReviewCalibration(pageChecks) : pageChecks;
   if (reviewCatalogue && (!checks.instances || reviewCatalogue !== LANDMARK_REVIEW_CATALOGUE)) fail('audition_landmark_catalogue_binding');
   const uniqueLandmarks = reviewCatalogue ? bindLandmarkReviewCatalogue(checks.uniqueLandmarks, checks.instances!.entities) : checks.uniqueLandmarks;
   if (structuralAnatomy && topology !== LANDMARK_COVERAGE_TOPOLOGY_VERSION) fail('audition_anatomy_contract');
@@ -2178,28 +2187,26 @@ export async function illustrateReviewedAudition(args: {
     // Same-scene rule as sequencePredecessor; only a frame rendered in THIS run can be compared, never as authority.
     const seq = args.book.sequence.pages, previous = pages.find(p => p.pageNumber === pageNumber - 1);
     const surveyNew = !!sweep && pageNumber > sweep.held.pageNumber;
-    const predecessor = !surveyNew && pageNumber >= 2 && previous && seq[pageNumber - 1].sceneId === seq[pageNumber - 2].sceneId ? previous.chosen.candidate : null;
+    const adjacentPredecessor = !surveyNew && pageNumber >= 2 && previous && seq[pageNumber - 1].sceneId === seq[pageNumber - 2].sceneId ? previous.chosen.candidate : null;
     // v2: the frame's admitted scoped references and shared record come first; the context then binds both (same digest for renderer and judge).
     const scene = sp ? await scenePreservedFrame({ sp, book: args.book, packetContext: packet.context, pageNumber,
       checks: auditionPageChecks(args.book, pageNumber, args.companionDescription, LANDMARK_DESIGN_HEAD_VERSION, args.current.locationsOpeningState), child: args.child, companion: args.companion,
-      predecessor, previous: predecessor && previous && sceneFrames.has(pageNumber - 1) ? { ...sceneFrames.get(pageNumber - 1)!, page: previous } : null,
+      predecessor: adjacentPredecessor, previous: adjacentPredecessor && previous && sceneFrames.has(pageNumber - 1) ? { ...sceneFrames.get(pageNumber - 1)!, page: previous } : null,
       topology: topology! }) : null;
     const framed = auditionPageContext(args.book, packet.context, pageNumber, args.companionDescription,
-      scene ? scene.judgeRefs : canonical, refs, predecessor, calibration || topology ? LANDMARK_DESIGN_HEAD_VERSION : undefined, topology, args.structuralAnatomy,
+      scene ? scene.judgeRefs : canonical, refs, adjacentPredecessor, calibration || topology ? LANDMARK_DESIGN_HEAD_VERSION : undefined, topology, args.structuralAnatomy,
       scene ? { record: scene.record, referenceRoles: scene.judgeRoles } : undefined, args.current.locationsOpeningState,
-      pageNumber >= (args.landmarkReviewContinuation?.pageNumber ?? 0) ? args.landmarkReviewCatalogue : undefined);
+      pageNumber >= (args.landmarkReviewContinuation?.pageNumber ?? 0) ? args.landmarkReviewCatalogue : undefined, args.reviewCalibration);
     // frame-continuity-draw/v1 (story pages): drawing and review share one context that binds the frame's physical state and, when an
     // earlier supported page of the same scene shows the same landmark instances, that page. The cover keeps its historical context.
-    // review-calibration/v1 (every frame): the companion-scale authority carries the measurement tolerance, before continuity binds it.
-    const calibratedContext = args.reviewCalibration ? withReviewCalibration(framed.context) : framed.context;
-    const calibratedSha = calibratedContext === framed.context ? framed.contextSha : previewQualityContextSha(calibratedContext);
-    const continuity = args.frameContinuityDraw && pageNumber >= 1 ? frameContinuityDraw(calibratedContext, pages.flatMap(page => {
+    const continuity = args.frameContinuityDraw && pageNumber >= 1 ? frameContinuityDraw(framed.context, pages.flatMap(page => {
       const judged = judgedContexts.get(page.pageNumber);
       return judged && page.pageNumber < pageNumber && page.chosen.candidate ? [{ pageNumber: page.pageNumber, status: page.status,
         image: page.chosen.candidate, context: judged, contextSha: page.contextSha } satisfies ContinuityCandidate] : [];
     })) : null;
     const { checks, renderChecks = checks } = framed;
-    const context = continuity?.context ?? calibratedContext, contextSha = continuity?.contextSha ?? calibratedSha;
+    const context = continuity?.context ?? framed.context, contextSha = continuity?.contextSha ?? framed.contextSha;
+    const predecessor = continuity ? continuity.reference : adjacentPredecessor;
     judgedContexts.set(pageNumber, context);
     const pageRefs = continuity?.reference ? [...canonical, continuity.reference] : canonical;
     const pageMode = continuity?.reference ? 'book_identity_continuity' as const : 'book_identity' as const;
