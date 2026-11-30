@@ -57,6 +57,8 @@ import { LANDMARK_KIND_CONTRACT_VERSION } from '../storyboard-landmark-kind';
 import { canonicalJson } from '../request-acceptance';
 import { AUDITION_ANATOMY_VERSION, AUDITION_LOCAL_ANATOMY_REPAIR_VERSION } from '../audition-anatomy';
 import { auditionLocalAnatomyRepairPlan, repairReviewedAuditionPage } from '../simple-book-reviewed-audition';
+import { pageDeliverable, pageResidualReport, PAGE_LADDER_SAFE_REDRAW_RULES } from '../simple-book-reviewed-audition';
+import { PAGE_DELIVERY_LADDER } from '../saved-page-recovery-policy';
 import { planGPTImageRequest } from '../../generate-image';
 import { sceneRepairStops } from '../../../scripts/personal-fresh-book-scene-repair';
 import { assertAnatomyClarityRawPrior } from '../../../scripts/personal-fresh-book-anatomy-clarity';
@@ -3957,6 +3959,155 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         expect(judged(h)).not.toContain(reask);
       },
     );
+  });
+
+  describe('page delivery ladder (U5)', () => {
+    const ladderOptions = { ...retryOptions, savedPageRecovery: SAVED_PAGE_RECOVERY, pageRedraw: PAGE_REDRAW_RECOVERY, pageDelivery: PAGE_DELIVERY_LADDER };
+    type Input = Awaited<ReturnType<typeof proofInput>>['input'];
+    const rest = ['page_3_0', 'page_4_0', 'page_5_0', 'page_6_0', 'page_7_0', 'page_8_0'];
+    const run = async (extra: (input: Input) => Record<string, unknown>, options: Record<string, unknown> = ladderOptions) => {
+      const { h, input } = await proofInput(within, BOOK);
+      const outcome = await runNativeBookFrames({ ...input, ...options, ...extra(input) } as any)
+        .then(model => ({ model: model as any, error: null as string | null }), (e: Error & { code?: string }) => ({ model: null, error: e.code ?? e.message }));
+      return { h, input, ...outcome, page2: h.saved.get('page_2') as SavedPage | undefined, hold: h.saved.get(SAVED_PAGE_HOLD_OUTPUT) as any,
+        drawn: h.args.render.mock.calls.map(([step]) => step as string), judged: h.args.judge.mock.calls.map(([step]) => step as string) };
+    };
+    const story = (input: Input) => ({ judge: async (...a: Parameters<Input['judge']>) => {
+      const reply = await input.judge(...a);
+      return a[0] === 'page_2_0_qa' || a[0] === 'page_2_1_qa' ? findingReply(reply, 'defect') : reply;
+    } });
+    const lowIdentity = (steps: RegExp) => (input: Input) => ({ identity: async (...a: Parameters<Input['identity']>) =>
+      steps.test(a[0]) ? identity(.69) : input.identity(...a) });
+    const anatomy = (steps: RegExp) => (input: Input) => ({ judge: async (...a: Parameters<Input['judge']>) => {
+      const reply = await input.judge(...a);
+      if (!steps.test(a[0])) return reply;
+      const requirement = (a[2] as { requirementIds: string[] }).requirementIds.find(id => id.startsWith('anatomy:'))!;
+      return { ...reply, checks: reply.checks.map((c: any) => c.category === 'anatomy' ? { ...c, verdict: 'defect',
+        observation: 'Synthetic extra limb', correction: 'Restore the canonical anatomy.', issues: [issue('continuity', requirement)] } : c) };
+    } });
+    const unsafe = (input: Input) => ({ judge: async (...a: Parameters<Input['judge']>) => {
+      const reply = await input.judge(...a);
+      return a[0] !== 'page_2_0_qa' ? reply : { ...reply, checks: reply.checks.map((c: any) => c.category === 'safety' ? { ...c, verdict: 'defect',
+        observation: 'Synthetic unsafe detail.', correction: 'Remove it.', issues: [issue('safety', 'safety', 'Synthetic unsafe detail.')] } : c) };
+    } });
+
+    it('a story residual left after its correction ships as the best attempt; the book completes with a private residual report', async () => {
+      const y = await run(story);
+      expect(y.error).toBeNull();
+      expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', ...rest]);
+      expect(y.page2!.delivery).toEqual({ version: PAGE_DELIVERY_LADDER, reason: 'edit_exhausted', ladderAttempt: null });
+      expect(y.page2!.status).toBe('held');
+      expect(pageDeliverable(y.page2!.chosen)).toBe(true);
+      expect(y.hold).toBeUndefined();
+      expect(y.model.status).toBe('delivered_with_residuals');
+      const entry = y.model.pageDelivery.residualReport.find((r: any) => r.pageNumber === 2);
+      expect(entry).toMatchObject({ status: 'held', delivery: y.page2!.delivery, imageSha: y.page2!.chosen.candidate.imageSha });
+      expect(entry.residuals).toContainEqual(expect.objectContaining({ requirement: 'scene_plan', impact: 'story', verdict: 'defect' }));
+      expect(y.model.pages[2].delivery).toEqual(y.page2!.delivery);
+      // Disabled policy: the same answers park the order exactly as before.
+      const old = await run(story, { ...ladderOptions, pageDelivery: undefined });
+      expect(old.error).toBe('audition_saved_page_held');
+      expect(old.hold).toMatchObject({ pageNumber: 2, attempts: 2, reason: 'edit_exhausted' });
+      expect(old.drawn).not.toContain('page_3_0');
+    });
+
+    it('a wrong child twice gets one safe redraw from the canonical references only; a passing one ships and the book continues', async () => {
+      const y = await run(lowIdentity(/^page_2_[01]_identity$/));
+      expect(y.error).toBeNull();
+      expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', 'page_2_2', ...rest]);
+      const calls = y.h.args.render.mock.calls, ladder = calls.find(([step]) => step === 'page_2_2')!, first = calls.find(([step]) => step === 'page_2_0')!;
+      expect(ladder[2]).toEqual(first[2]);
+      expect(ladder[3]).toBe('book_identity');
+      expect(ladder[1]).toContain(PAGE_LADDER_SAFE_REDRAW_RULES);
+      expect(ladder[1]).toContain('[identity] cast:child');
+      expect(y.page2!.delivery).toEqual({ version: PAGE_DELIVERY_LADDER, reason: 'identity', ladderAttempt: 2 });
+      expect(y.page2!.chosen.attempt).toBe(2);
+      expect(y.page2!.status).toBe('qa_supported');
+      expect(y.model.status).toBe('qa_supported_audition');
+      expect(y.model.pageDelivery.residualReport.find((r: any) => r.pageNumber === 2)).toMatchObject({ delivery: y.page2!.delivery, residuals: [] });
+    });
+
+    it('a wrong child on all three drawings never ships: the floor parks with the ladder drawing and three attempts', async () => {
+      const y = await run(lowIdentity(/^page_2_[012]_identity$/));
+      expect(y.error).toBe('audition_saved_page_held');
+      expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', 'page_2_2']);
+      expect(y.hold).toMatchObject({ pageNumber: 2, attempts: 3, reason: 'identity', candidateSha: image('page_2_2').imageSha });
+      expect(y.page2).toBeUndefined();
+    });
+
+    it('an unsafe first drawing is never shipped: one safe redraw in the next slot, which ships only on its own clean review', async () => {
+      const y = await run(unsafe);
+      expect(y.error).toBeNull();
+      expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', ...rest]);
+      expect(y.page2!.delivery).toEqual({ version: PAGE_DELIVERY_LADDER, reason: 'unsafe_or_invalid', ladderAttempt: 1 });
+      expect(y.page2!.chosen.attempt).toBe(1);
+      expect(y.page2!.attempts[0].status).toBe('ineligible_safety');
+      expect(y.h.prompts.get('page_2_1')).toContain(PAGE_LADDER_SAFE_REDRAW_RULES);
+      expect(y.h.prompts.get('page_2_1')).toContain('- [safety] safety:');
+    });
+
+    it('an anatomy defect left after the redraw never ships; the safe redraw does, and identical bytes earn no review', async () => {
+      const y = await run(anatomy(/^page_2_[01]_qa$/));
+      expect(y.error).toBeNull();
+      expect(y.page2!.delivery).toEqual({ version: PAGE_DELIVERY_LADDER, reason: 'edit_exhausted', ladderAttempt: 2 });
+      expect(y.page2!.attempts.slice(0, 2).every(a => !pageDeliverable(a))).toBe(true);
+      const same = await run(input => ({ ...anatomy(/^page_2_[01]_qa$/)(input), render: async (...a: Parameters<Input['render']>) => {
+        const out = await input.render(...a);
+        return a[0] === 'page_2_2' ? { ...out, imageSha: image('page_2_0').imageSha } : out;
+      } }));
+      expect(same.error).toBe('audition_saved_page_held');
+      expect(same.judged).not.toContain('page_2_2_qa');
+      expect(same.hold).toMatchObject({ attempts: 3, reason: 'edit_exhausted' });
+    });
+
+    it('a delivered page resumes with zero calls; a changed delivery record or a disabled policy refuses it', async () => {
+      const first = await run(story);
+      const saved = Object.fromEntries([0, 1, 2].map(n => [n, first.h.saved.get(`page_${n}`) as SavedPage]));
+      const resume = async (pages: Record<number, SavedPage>, options: Record<string, unknown> = ladderOptions) => run(() => ({ resumePages: pages }), options);
+      const again = await resume(saved);
+      expect(again.error).toBeNull();
+      expect(again.drawn).toEqual(rest);
+      expect(again.model.status).toBe('delivered_with_residuals');
+      for (const delivery of [{ ...saved[2].delivery!, ladderAttempt: 1 }, { ...saved[2].delivery!, reason: 'shipped' }, { ...saved[2].delivery!, extra: true }])
+        expect((await resume({ ...saved, 2: { ...saved[2], delivery: delivery as any } })).error).toBe('audition_resume_binding');
+      // A non-deliverable attempt claimed as chosen is refused (the chosen attempt is re-derived, never trusted).
+      const swapped = { ...saved[2], chosen: { ...saved[2].chosen, identity: identity(.69) } };
+      expect((await resume({ ...saved, 2: swapped })).error).toBe('audition_resume_binding');
+      expect((await resume(saved, { ...ladderOptions, pageDelivery: undefined })).error).toBe('page_proof_scope');
+    });
+
+    it('requires page redraw and never composes with a QA continuation', async () => {
+      for (const options of [{ ...ladderOptions, pageRedraw: undefined }, { ...ladderOptions, pageDelivery: 'page-delivery-ladder/v0' }]) {
+        const y = await run(() => ({}), options);
+        expect(y.error).toBe('page_proof_scope');
+        expect(y.drawn).toEqual([]);
+      }
+    });
+
+    it('the deliverable rule and the residual report read typed evidence only', () => {
+      const base = { attempt: 0, candidate: image('x'), review: {} as any, status: 'held' as const, identity: identity(.8),
+        assessment: { findings: [] as any[], counts: { story: 0, identity: 0, continuity: 0, detail: 0, safety: 0 } as any, safetyBlocked: false, invalidCitations: 0 } };
+      const withFinding = (f: any) => ({ ...base, assessment: { ...base.assessment, findings: [f] } });
+      const finding = (category: string, impact: string, requirement: string) => ({ category, impact, requirement, verdict: 'defect', note: 'n', bound: true });
+      expect(pageDeliverable(base as any)).toBe(true);
+      expect(pageDeliverable({ ...base, identity: identity(.69) } as any)).toBe(false);
+      expect(pageDeliverable({ ...base, assessment: { ...base.assessment, safetyBlocked: true } } as any)).toBe(false);
+      expect(pageDeliverable({ ...base, assessment: { ...base.assessment, invalidCitations: 1 } } as any)).toBe(false);
+      expect(pageDeliverable(withFinding(finding('anatomy', 'continuity', 'anatomy:child')) as any)).toBe(false);
+      expect(pageDeliverable(withFinding(finding('cast', 'story', 'cast:child')) as any)).toBe(false);
+      expect(pageDeliverable(withFinding(finding('safety', 'safety', 'safety')) as any)).toBe(false);
+      expect(pageDeliverable(withFinding(finding('anatomy', 'detail', 'anatomy:child')) as any)).toBe(true);
+      expect(pageDeliverable(withFinding(finding('cast', 'story', 'cast:companion')) as any)).toBe(true);
+      expect(pageDeliverable(withFinding(finding('environment', 'continuity', 'landmark_unique:tree')) as any)).toBe(true);
+      const page = (n: number, assessment: any, extra: any = {}) => ({ pageNumber: n, status: 'qa_supported', chosen: { ...base, assessment }, ...extra });
+      const report = pageResidualReport([
+        page(0, base.assessment),
+        page(1, { ...base.assessment, landmarkReview: { unverified: 'audition_review_landmark_inventory' } }),
+        page(2, { ...base.assessment, companionScale: { evidence: {}, disposition: 'pass', tolerated: true } }),
+      ] as any);
+      expect(report.map(r => [r.pageNumber, r.landmarkUnverified, r.scaleTolerated])).toEqual([
+        [1, 'audition_review_landmark_inventory', false], [2, null, true]]);
+    });
   });
 
   describe('page redraw recovery', () => {

@@ -1,6 +1,6 @@
 import { companionScaleFromContext, withCompanionScaleReview, assessCompanionScale, scaleRenderAppendix, scaleCoverage, SCALE_IMAGE_RULES, COMPANION_SCALE_SAMPLE_GATE, type CompanionScaleAuthority, type ScaleEvidence } from './companion-scale';
 import type { SparseLandmarkEvidence } from './landmark-topology';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PAGE_REDRAW_UNCHANGED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_LADDER_UNCHANGED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PAGE_REDRAW_UNCHANGED, PAGE_DELIVERY_LADDER, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, pageLadderHoldSchema, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
 import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
   sceneRelationRenderInstructions, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
@@ -812,6 +812,51 @@ export function localEvaluationEligible(attempt: AuditionAttempt): attempt is Ch
         !(f.impact==='detail'&&'tolerated' in assessment.companionScale!));
 }
 
+/**
+ * page-delivery-ladder/v1: an attempt that may ship as its page's best attempt. Drawn and reviewed, safety clean, citations valid, the child
+ * measured and passed, and no material safety, identity, cast:child or anatomy finding: an unsafe, unverified, wrong-child or deformed image
+ * never ships. Story, continuity, landmark, companion-scale, cast:companion and detail residuals ship and are reported.
+ */
+export function pageDeliverable(attempt: AuditionAttempt): attempt is Chosen {
+  const a = attempt.assessment;
+  return !!attempt.candidate && !!attempt.review && !!a && !a.safetyBlocked && !a.invalidCitations &&
+    (attempt.status === 'held' || attempt.status === 'qa_supported') && identityPassed(attempt.identity) &&
+    !a.findings.some(f => f.impact === 'safety' || f.impact === 'identity' || f.impact !== 'detail' &&
+      (f.category === 'anatomy' || f.category === 'identity' || f.category === 'safety' || /^(?:cast:child|anatomy:)/.test(f.requirement)));
+}
+/** The ladder's selection: the existing order (story, identity, continuity, detail, earliest) among deliverable attempts only. */
+export const selectDeliverableAttempt = (attempts: readonly AuditionAttempt[]) => selectAuditionAttempt('page', attempts.filter(pageDeliverable));
+/** An ordinary page park under page-delivery-ladder/v1: control passes to the ladder with the hold it would have saved. */
+class PageLadderStop {
+  constructor(readonly outcome: AuditionAttempt, readonly reason: SavedPageHold['reason'], readonly correctionBudgetExhausted: boolean) {}
+}
+/** The floor's reason for a ladder drawing that is not deliverable, from its own evidence (the stopped reason when it has none). */
+function ladderHoldReason(a: AuditionAttempt, fallback: SavedPageHold['reason']): SavedPageHold['reason'] {
+  if (a.status === 'ineligible_safety' || a.status === 'review_invalid' || a.assessment?.findings.some(f => f.impact === 'safety')) return 'unsafe_or_invalid';
+  if (a.status === 'identity_unusable' || a.assessment && !identityPassed(a.identity)) return 'identity';
+  return a.assessment && a.review ? 'protected_finding' : fallback;
+}
+/** The safe redraw's fixed composition rule (canonical references only; the typed corrections precede it). */
+export const PAGE_LADDER_SAFE_REDRAW_RULES = `
+SAFE REDRAW: draw this page again as a calm, simple, clearly readable composition of the same moment. Show the reference child and the companion exactly as their references and written designs, every person fully dressed exactly as written, in natural relaxed poses with every limb clearly separated and visible. Nothing unsafe, harmful or frightening; no risky action. No painted words or labels.`;
+export type PageDelivery = { version: typeof PAGE_DELIVERY_LADDER; reason: SavedPageHold['reason'];
+  /** The attempt index of the ladder's safe redraw, or null when an earlier attempt was already deliverable. */
+  ladderAttempt: number | null };
+export const PAGE_DELIVERY_REASONS = ['unusable_evidence', 'unsafe_or_invalid', 'identity', 'protected_finding', 'no_confirmed_defect', 'edit_exhausted'] as const;
+/** The book's private residual report: every page that ships with something the operator should know. Notes are reviewer text (private). */
+export function pageResidualReport(pages: readonly SavedPage[]) {
+  return pages.flatMap(p => {
+    const a = p.chosen.assessment, scale = a.companionScale;
+    const residuals = a.findings.filter(f => f.impact !== 'detail').map(f => ({ requirement: f.requirement.slice(0, 160), category: f.category,
+      impact: f.impact, verdict: f.verdict, note: f.note.slice(0, 600) }));
+    const landmarkUnverified = a.landmarkReview?.unverified ?? null;
+    const scaleTolerated = !!scale && 'tolerated' in scale;
+    if (!p.delivery && !residuals.length && !landmarkUnverified && !scaleTolerated) return [];
+    return [{ pageNumber: p.pageNumber, status: p.status, imageSha: p.chosen.candidate.imageSha, attempt: p.chosen.attempt,
+      delivery: p.delivery ?? null, identityScore: p.chosen.identity?.resemblanceScore ?? null, landmarkUnverified, scaleTolerated, residuals }];
+  });
+}
+
 const critical = (a: AuditionAssessment) => a.counts.story + a.counts.identity + a.counts.continuity;
 export function attemptStatus(phase: 'sheet' | 'page', a: Pick<AuditionAttempt, 'candidate' | 'assessment' | 'identity'>): AttemptStatus {
   if (!a.candidate || !a.assessment) return 'unavailable';
@@ -1168,6 +1213,8 @@ export type SavedPage = { pageNumber: number; contextSha: string; requirementIds
   anatomyRecovery?: { version: typeof AUDITION_ANATOMY_VERSION; consumedAttemptsBefore: number; priorSha256: string; prior: SavedPage };
   /** Opt-in stage-recovery/v1 only: every diagnosis an attempt of this page carried (the attempt it preceded and the diagnosis). */
   recovery?: { version: typeof STAGE_RECOVERY_VERSION; diagnoses: { beforeAttempt: number; diagnosis: NonNullable<ReturnType<typeof auditionRecoveryDiagnosis>> }[] };
+  /** page-delivery-ladder/v1 only: the page would have parked; it ships its best deliverable attempt (status as judged). */
+  delivery?: PageDelivery;
   /** Present only on the effective page a re-review produced (never on a saved page record): the attempt that was re-reviewed. */
   rereview?: { version: typeof AUDITION_REREVIEW_VERSION; attempt: number };
   calibration?: { version: typeof AUDITION_CALIBRATION_VERSION; priorContextSha: string; consumedAttemptsBefore: number;
@@ -1750,6 +1797,8 @@ export async function illustrateReviewedAudition(args: {
   reviewCalibration?: typeof REVIEW_CALIBRATION;
   /** Opt-in (hosted QA spend policy): the re-ask names the validation error; an unusable landmark inventory reads as unverified. */
   reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
+  /** Opt-in (hosted QA spend policy): a page that would park ships its best deliverable attempt, after one safe redraw when it has none. */
+  pageDelivery?: typeof PAGE_DELIVERY_LADDER;
   landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
@@ -1817,6 +1866,12 @@ export async function illustrateReviewedAudition(args: {
       !args.savedPageRecovery || args.reviewReask !== true || !args.landmarkTopology ||
       sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
     fail('audition_review_error_recovery_scope');
+  // The ladder replaces only the ordinary page park; every QA operator continuation keeps its own park-and-resume contract.
+  const ladder = args.pageDelivery;
+  if (ladder !== undefined && (ladder !== PAGE_DELIVERY_LADDER || !args.pageRetryPolicy || args.savedPageRecovery?.redraw !== PAGE_REDRAW_RECOVERY ||
+      args.coverContinuation || args.landmarkReviewContinuation || args.frameReviewContinuation || args.resume?.rereview || args.resume?.interrupted ||
+      sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
+    fail('audition_page_delivery_scope');
   if (freshCohort && (freshCohort !== AUDITION_FRESH_COHORT_VERSION || args.resume || args.sample || diagnostic || calibration ||
       args.anatomyRecovery || args.pageAttempts !== 1 || !args.structuralAnatomy || args.localAnatomyRepair)) fail('audition_fresh_cohort_scope');
   if (args.referenceQualification !== undefined && args.referenceQualification !== REFERENCE_QUALIFICATION_VERSION) fail('audition_reference_contract');
@@ -1883,6 +1938,21 @@ export async function illustrateReviewedAudition(args: {
         phase==='page' ? args.pictureBookReview : undefined, sceneRelationsFromContext(context),
         phase === 'page' ? args.savedPageRecovery?.version : undefined,
         phase === 'page' ? reviewErrorRecoveryFromContext(context) : undefined).assessment } : a);
+    // page-delivery-ladder/v1: a delivered page is re-derived by the ladder's own rule. Its chosen attempt is the deliverable selection of
+    // the re-derived attempts; a ladder drawing is the page's last attempt, drawn only when nothing before it was deliverable.
+    const delivery = phase === 'page' ? (prior as SavedPage).delivery : undefined;
+    if (delivery) {
+      const rederivedStatus = attempts.map(a => a.candidate && a.assessment && a.status !== 'identity_unusable' ? { ...a, status: attemptStatus('page', a) } : a);
+      const chosen = selectDeliverableAttempt(rederivedStatus), last = attempts.length - 1;
+      if (!ladder || (prior as SavedPage).recovery || canonicalJson(Object.keys(delivery).sort()) !== canonicalJson(['ladderAttempt', 'reason', 'version']) ||
+          delivery.version !== PAGE_DELIVERY_LADDER || !(PAGE_DELIVERY_REASONS as readonly string[]).includes(delivery.reason) ||
+          attempts.some((a, i) => a.attempt !== i) || attempts.length > pageAttempts + 1 ||
+          (delivery.ladderAttempt === null ? attempts.length > pageAttempts
+            : delivery.ladderAttempt !== last || last < 1 || !!selectDeliverableAttempt(rederivedStatus.slice(0, last))) ||
+          prior.contextSha !== contextSha || canonicalJson(prior.requirementIds) !== canonicalJson(requirementIds) || !chosen ||
+          canonicalJson(chosen) !== canonicalJson(prior.chosen) || attemptStatus('page', chosen) !== prior.status) fail('audition_resume_binding');
+      return prior;
+    }
     const again = selectAuditionAttempt(phase, attempts);
     // A measured page attempt without usable identity evidence would have halted the run; it is never trusted from a save.
     const unknownIdentity = phase === 'page' && attempts.some(a => a.status === 'identity_unusable' ||
@@ -2371,7 +2441,8 @@ export async function illustrateReviewedAudition(args: {
         const requirements = (outcome.assessment ?? attempts[0]?.assessment)?.findings.filter(f => f.bound && f.impact !== 'detail' &&
           f.requirement.length <= 160 && FRAME_REQUIREMENT_ID.test(f.requirement)).map(f => f.requirement) ?? [];
         const reviewBudgetExhausted = stoppedBeforeReviewRecheck(outcome);
-        const schema = attempts.length === 3 && args.coverContinuation && pageNumber === 0 ? coverContinuationHoldSchema : savedPageHoldSchema;
+        const schema = attempts.length === 3 && args.coverContinuation && pageNumber === 0 ? coverContinuationHoldSchema
+          : attempts.length === 3 && ladder ? pageLadderHoldSchema : savedPageHoldSchema;
         return schema.parse({ version: SAVED_PAGE_RECOVERY, pageNumber, attempts: attempts.length,
           reason, candidateSha: outcome.candidate?.imageSha ?? null,
           rechecked: attempts.some(a => !!a.reviewReask && !stoppedBeforeReviewRecheck(a)),
@@ -2380,11 +2451,18 @@ export async function illustrateReviewedAudition(args: {
           reviewEndedAtOutputLimit: [outcome.error, outcome.reviewReask?.firstError, outcome.reviewReask?.recoveryError].includes(AUDITION_PIXEL_OUTPUT_LIMIT),
           requirements: [...new Set(requirements)].sort().slice(0, 32) });
       };
-      const park = async (outcome: AuditionAttempt, reason: SavedPageHold['reason'], correctionBudgetExhausted = false) => {
+      const parkHold = async (outcome: AuditionAttempt, reason: SavedPageHold['reason'], correctionBudgetExhausted = false) => {
         const name = args.coverContinuation ? COVER_CONTINUATION_HOLD_OUTPUT : SAVED_PAGE_HOLD_OUTPUT;
         await args.save(name, holdEvidence(outcome, reason, correctionBudgetExhausted));
         fail('audition_saved_page_held');
       };
+      // page-delivery-ladder/v1: every ordinary park climbs the ladder below instead (nothing is saved here).
+      const park = async (outcome: AuditionAttempt, reason: SavedPageHold['reason'], correctionBudgetExhausted = false) => {
+        if (ladder) throw new PageLadderStop(outcome, reason, correctionBudgetExhausted);
+        await parkHold(outcome, reason, correctionBudgetExhausted);
+      };
+      let stopped: PageLadderStop | undefined;
+      try {
       const first = await attemptOnce('page', String(pageNumber), 0, base, pageRefs, pageMode, undefined,
         context, contextSha, checks.requirementIds, canonical, predecessor, checks.uniqueLandmarks);
       attempts.push(first); report('page', String(pageNumber), first);
@@ -2466,6 +2544,38 @@ export async function illustrateReviewedAudition(args: {
         }
         finish('page', String(pageNumber), attempts);
         if (corrected.status === 'unavailable') fail(corrected.error ?? 'audition_page_unavailable');
+      }
+      } catch (error) {
+        if (!(error instanceof PageLadderStop)) throw error;
+        stopped = error;
+      }
+      if (stopped) {
+        // Rung 3: no deliverable attempt yet, so one safe redraw from the canonical references only (never bytes already drawn here),
+        // judged by the complete review and identity measurement. A refused correction drawing buys nothing more.
+        let ladderAttempt: number | null = null, refused = stopped.correctionBudgetExhausted;
+        if (!selectDeliverableAttempt(attempts) && !refused && attempts.length <= pageAttempts) {
+          const index = attempts.length;
+          const parent = [...attempts].reverse().find(a => a.assessment);
+          const drawn = [...attempts.flatMap(a => a.candidate ? [a.candidate.imageSha] : []), ...canonical.map(ref => ref.imageSha)];
+          const safe = await attemptOnce('page', String(pageNumber), index,
+            base + auditionCorrections(parent, 'page', TYPED_PAGE_CORRECTION_VERSION) + PAGE_LADDER_SAFE_REDRAW_RULES, canonical, 'book_identity',
+            undefined, context, contextSha, checks.requirementIds, canonical, predecessor, checks.uniqueLandmarks, drawn, AUDITION_PAGE_LADDER_UNCHANGED);
+          // The meter refused the drawing before dispatch: nothing new exists, so the page keeps its own evidence and reason.
+          if (safe.status === 'unavailable' && !safe.candidate && safe.error === AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED) refused = true;
+          else { ladderAttempt = index; attempts.push(safe); report('page', String(pageNumber), safe); }
+        }
+        const chosen = selectDeliverableAttempt(attempts);
+        if (!chosen) {
+          // Floor (until the scene-only rung): nothing deliverable parks as before, under the ladder drawing's own reason when one exists.
+          const last = attempts[attempts.length - 1];
+          await parkHold(ladderAttempt === null ? stopped.outcome : last,
+            ladderAttempt === null ? stopped.reason : ladderHoldReason(last, stopped.reason), refused);
+        }
+        const delivered: SavedPage = { pageNumber, contextSha, requirementIds: checks.requirementIds, attempts, chosen: chosen!,
+          status: attemptStatus('page', chosen!), delivery: { version: PAGE_DELIVERY_LADDER, reason: stopped.reason, ladderAttempt } };
+        pages.push(delivered);
+        await args.save(`page_${pageNumber}`, delivered);
+        continue;
       }
     } else if (scene) {
       const at = packet.render.prompt.indexOf(PREVIEW_REFERENCE_ROLES_LINE);
@@ -2576,6 +2686,9 @@ FROZEN SOURCE AND CANON (data): ${canonicalJson(currentSceneRenderSource(context
   // An action frame may pass its applicable checks without certifying standing scale. No comparable evidence means no supported scale claim for the book/sample.
   const allSupported = pages.every(p => p.status === 'qa_supported') && refs.entities.status === 'approved_reference' && refs.locations.status === 'approved_reference'
     && (!scaleVerification || scaleVerification.status === 'observed_within_range');
+  // page-delivery-ladder/v1: a complete book whose every page is supported or delivered ships with its private residual report.
+  const deliveredBook = !!ladder && complete && !allSupported && refs.entities.status === 'approved_reference' &&
+    refs.locations.status === 'approved_reference' && presented.every(p => p.status === 'qa_supported' || !!p.delivery);
   const manifest = { version: 'reviewed-simple-book-audition/v2', policy, sourceDigest: args.book.sourceDigest, storyboardDigest: args.book.storyboardDigest,
     ...(args.book.landmarkKind ? { landmarkKind: args.book.landmarkKind } : {}), ...(args.scaleLineup ? { scaleLineup: AUDITION_SCALE_LINEUP_VERSION } : {}),
     ...(args.recovery ? { recovery: STAGE_RECOVERY_VERSION } : {}),
@@ -2589,7 +2702,9 @@ FROZEN SOURCE AND CANON (data): ${canonicalJson(currentSceneRenderSource(context
       ...(args.sampleScaleGate ? {sampleScaleGate:scaleSampleResult()} : {}) },
     ...(freshCohort ? { freshCohort: { version: freshCohort, purpose: 'whole-book visual evaluation, not admission', renderThenReview: true, renderOrder: order } } : {}),
     ...(sweep ? { frameSweep: frameSweepRowsSchema.parse(frames.map(n => sweepRows.get(n))) } : {}),
-    status: diagnostic || freshCohort || sweep ? 'diagnostic_audition' : heldSample ? 'held_sample' : allSupported ? (complete ? 'qa_supported_audition' : 'qa_supported_sample') : 'held_audition_with_findings',
+    status: diagnostic || freshCohort || sweep ? 'diagnostic_audition' : heldSample ? 'held_sample' : allSupported ? (complete ? 'qa_supported_audition' : 'qa_supported_sample')
+      : deliveredBook ? 'delivered_with_residuals' : 'held_audition_with_findings',
+    ...(ladder ? { pageDelivery: { version: ladder, residualReport: pageResidualReport(presented) } } : {}),
     references: { child: args.child, companion: args.companion, entities: refs.entities.image, locations: refs.locations.image },
     sheets: { entities: summary('sheet', sheets.entities, refs.entities.status), locations: summary('sheet', sheets.locations, refs.locations.status) },
     pageDeferred: designs.pageDeferred,
@@ -2600,7 +2715,7 @@ FROZEN SOURCE AND CANON (data): ${canonicalJson(currentSceneRenderSource(context
       ...(p.rereview ? { rereview: p.rereview } : {}), ...(p.calibration ? { calibration: p.calibration } : {}),
       ...(p.topologyContinuation ? { topologyContinuation: p.topologyContinuation } : {}),
       ...(p.coverageContinuation ? { coverageContinuation: p.coverageContinuation } : {}),
-      ...(p.anatomyRecovery ? { anatomyRecovery: p.anatomyRecovery } : {}) })),
+      ...(p.anatomyRecovery ? { anatomyRecovery: p.anatomyRecovery } : {}), ...(p.delivery ? { delivery: p.delivery } : {}) })),
     approval: 'none: qa_supported is an automated audition label, not product acceptance or production qualification' as const,
     runtimeEligible: false as const, productionQualified: false as const, ownerReviewRequired: true as const };
   args.save('reviewed_audition_manifest', manifest);
@@ -2664,7 +2779,8 @@ export function reviewedAuditionHTML(manifest: Awaited<ReturnType<typeof illustr
   const BOOK_STATUS_HE: Record<string, string> = { qa_supported_audition: 'נתמך בבדיקה האוטומטית בלבד',
     diagnostic_audition: 'עותק אבחון מלא — הממצאים נשמרים, לא אישור מוצר או ייצור',
     qa_supported_sample: 'דגימה חלקית — נתמכת בבדיקה האוטומטית בלבד', held_audition_with_findings: 'מוחזק — יש ממצאים שגיא צריך לראות',
-    held_sample: 'מוחזק — הדגימה המוקדמת לא עברה, ושאר הספר לא צויר' };
+    held_sample: 'מוחזק — הדגימה המוקדמת לא עברה, ושאר הספר לא צויר',
+    delivered_with_residuals: 'הושלם — עמודים מסוימים נמסרו עם ממצאים שנותרו (דוח פנימי)' };
   const bookStatus = BOOK_STATUS_HE[manifest.status] ?? 'מוחזק — מצב לא מוכר';
   const partial = manifest.scope.complete ? '' : ` ספר חלקי: צוירו ${manifest.pages.map(p => p.pageNumber ? `עמוד ${p.pageNumber}` : 'כריכה').join(', ')}.`;
   return `<!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(story.title)}</title>

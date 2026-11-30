@@ -14,6 +14,14 @@ export const AUDITION_PIXEL_OUTPUT_LIMIT = 'audition_pixel_output_limit' as cons
 export const AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED = 'audition_page_recheck_budget_exhausted' as const;
 /** The meter refused the frame's correction drawing (edit or redraw) before dispatch: the first saved frame is held, nothing more is bought. */
 export const AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED = 'audition_page_correction_budget_exhausted' as const;
+/**
+ * Prospective opt-in on top of page redraw (U5): a page that would park climbs a bounded ladder instead and the book continues. The best
+ * DELIVERABLE attempt ships with its residual findings recorded; with none, one safe redraw from the canonical references only; with still
+ * none, the page parks as before (the scene-only floor is a later rung). An unsafe, unverified or wrong-child image is never deliverable.
+ */
+export const PAGE_DELIVERY_LADDER = 'page-delivery-ladder/v1' as const;
+/** The ladder's safe redraw returned bytes already drawn for this page (or a reference's): it earns no review. */
+export const AUDITION_PAGE_LADDER_UNCHANGED = 'audition_page_ladder_unchanged' as const;
 /** A page-redraw-recovery drawing returned the held parent's exact bytes: no second review, the parent's own hold reason stands. */
 export const AUDITION_PAGE_REDRAW_UNCHANGED = 'audition_page_redraw_unchanged' as const;
 export const pageReviewRetrySlot = (step: string) => /^page_[0-8]_[01]_qa$/.test(step) ? step + '2' : undefined;
@@ -33,4 +41,6 @@ export const savedPageHoldSchema = z.object({
   requirements: z.array(z.string().regex(/^[a-z][a-z0-9_]*(?::[A-Za-z0-9_.-]+)*$/).max(160)).max(32),
 }).strict();
 export type SavedPageHold = z.infer<typeof savedPageHoldSchema>;
-export const coverContinuationHoldSchema = savedPageHoldSchema.extend({ pageNumber: z.literal(0), attempts: z.literal(3) });
+/** page-delivery-ladder/v1 floor: a page that used its safe redraw (third drawing) and still has nothing deliverable. */
+export const pageLadderHoldSchema = savedPageHoldSchema.extend({ attempts: z.literal(3) });
+export const coverContinuationHoldSchema =savedPageHoldSchema.extend({ pageNumber: z.literal(0), attempts: z.literal(3) });

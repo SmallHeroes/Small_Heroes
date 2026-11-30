@@ -1,5 +1,5 @@
 import 'server-only';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, COVER_CAMERA_RECOVERY, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY, type SavedPageHold } from './saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, COVER_CAMERA_RECOVERY, LANDMARK_REVIEW_CATALOGUE, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY, type SavedPageHold } from './saved-page-recovery-policy';
 import { illustrateReviewedAudition, auditionSheetDesigns, reviewedAuditionPolicy, LANDMARK_COVERAGE_TOPOLOGY_VERSION, REFERENCE_QUALIFICATION_VERSION, BOUND_PAGE_RETRY_POLICY, UNUSABLE_REVIEW_CODES, type ScenePreservationRun, type SavedPage, type ExhaustedFrameEdit, type SavedFrameReviewTarget, type FrameSweepControl } from './simple-book-reviewed-audition';
 import { SCENE_PRESERVATION_VERSION, SCENE_PRESERVATION_MODE } from './scene-preservation';
 import { COMPANION_SCALE_SAMPLE_GATE, COMPANION_SCALE_VERSION } from './companion-scale';
@@ -30,11 +30,14 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
   frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
+  pageDelivery?: typeof PAGE_DELIVERY_LADDER;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold},
   terminalRender=false,resumePages?:Partial<Record<number,SavedPage>>,spentReviewReasks=0){
   const pages=[...args.pages],allowed=new Set(nativePageProofSteps(pages,attempts,options.reviewReask===true)),used=new Set<string>();
   if(options.exhaustedFrameEdit)for(const suffix of ['','_qa','_identity'])allowed.add('page_'+options.exhaustedFrameEdit.page+'_'+(attempts+(options.exhaustedFrameEdit.redraw?1:0))+suffix);
   if (options.coverContinuation) for (const suffix of ['', '_qa', '_identity']) allowed.add('page_0_2' + suffix);
+  // page-delivery-ladder/v1: one safe redraw per page, in the third slot at most (its review keeps the one book-wide re-ask allowance).
+  if (options.pageDelivery) for (const page of pages) for (const suffix of ['', '_qa', '_qa2', '_identity']) allowed.add(`page_${page}_${attempts}${suffix}`);
   let failed=false,failure:unknown,reasks=Object.values(resumePages??{}).reduce(
     (n,p)=>n+(p?.attempts.filter(a=>a.reviewReask!==undefined).length??0),
     spentReviewReasks + Number(!!options.landmarkReviewContinuation) + Number(!!options.frameReviewContinuation));
@@ -68,7 +71,7 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
     structuralAnatomy:true,landmarkTopology:LANDMARK_COVERAGE_TOPOLOGY_VERSION,referenceQualification:REFERENCE_QUALIFICATION_VERSION,
     // Saved-page recovery: a correction drawing the meter refused before dispatch is a named saved-frame hold, never a run stop.
     render:async(...a)=>{begin(a[0],'render');let v;try{v=await observed(...a);}catch(error){
-      const refusedCorrection=!!savedPageRecovery&&/^page_[0-8]_1$/.test(a[0])&&error instanceof Error&&'code' in error&&
+      const refusedCorrection=!!savedPageRecovery&&(options.pageDelivery?/^page_[0-8]_[12]$/:/^page_[0-8]_1$/).test(a[0])&&error instanceof Error&&'code' in error&&
         error.code===AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED;
       if(terminalRender&&!refusedCorrection)stop(error);throw error;}check();return v;},
     judge:async(...a)=>{if(a[6]!=='page')fail('page_proof_step');begin(a[0],'review');return checkedReview(()=>args.judge(...a),true);},
@@ -91,10 +94,14 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
   frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
+  pageDelivery?: typeof PAGE_DELIVERY_LADDER;
   replayLandmarkFrames?: true;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold }){
   if(!args)fail('page_proof_scope');
-  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,replayLandmarkFrames,...base}=args;
+  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,pageDelivery,replayLandmarkFrames,...base}=args;
+  if (pageDelivery !== undefined && (pageDelivery !== PAGE_DELIVERY_LADDER || pageRedraw !== PAGE_REDRAW_RECOVERY || frameSweep || coverContinuation ||
+      landmarkReviewContinuation || frameReviewContinuation || replayLandmarkFrames))
+    fail('page_proof_scope');
   if (frameContinuityDraw !== undefined && (frameContinuityDraw !== FRAME_CONTINUITY_DRAW || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
     fail('page_proof_scope');
   if (reviewCalibration !== undefined && (reviewCalibration !== REVIEW_CALIBRATION || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
@@ -136,10 +143,11 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
     Object.entries(replayAttempts).some(([n,count])=>!/^[0-8]$/.test(n)||!Number.isInteger(count)||count!<1||count!>NATIVE_BOOK_PAGE_ATTEMPTS)))
     fail('page_proof_scope');
   if(!args||Object.keys(base).some(k=>!keys.has(k))||!Array.isArray(args.pages)||JSON.stringify(args.pages)!==JSON.stringify(NATIVE_BOOK_FRAMES)||!nativeSource(args,materialFunctionPolicy))fail('page_proof_scope');
-  if(resumePages&&(Object.keys(resumePages).map(Number).sort((a,b)=>a-b).some((n,i)=>n!==i)||Object.values(resumePages).some(p=>!p||p.status!=='qa_supported')))fail('page_proof_scope');
+  if(resumePages&&(Object.keys(resumePages).map(Number).sort((a,b)=>a-b).some((n,i)=>n!==i)||Object.values(resumePages).some(p=>!p||p.status!=='qa_supported'&&!(pageDelivery&&p.delivery))))fail('page_proof_scope');
   return fencedFrames(base,pageRetryPolicy ? 2 : NATIVE_BOOK_PAGE_ATTEMPTS,{reviewReask:true,pictureBookReview,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,
     ...(pageRedraw?{pageRedraw}:{}), coverCameraRecovery, coverContinuation, landmarkReviewCatalogue, landmarkReviewContinuation, frameReviewContinuation, frameSweep,
-    ...(frameContinuityDraw?{frameContinuityDraw}:{}), ...(reviewCalibration?{reviewCalibration}:{}), ...(reviewErrorRecovery?{reviewErrorRecovery}:{})},true,
+    ...(frameContinuityDraw?{frameContinuityDraw}:{}), ...(reviewCalibration?{reviewCalibration}:{}), ...(reviewErrorRecovery?{reviewErrorRecovery}:{}),
+    ...(pageDelivery?{pageDelivery}:{})},true,
     resumePages,spentReviewReasks);
 }
 /**
