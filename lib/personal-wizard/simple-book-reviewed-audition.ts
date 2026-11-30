@@ -31,6 +31,7 @@ import { AUDITION_FRAME_SWEEP_REVIEW_FILTERED, FRAME_ART_LETTERING, frameDrawing
   frameSweepRowsSchema, type FrameSweepRow } from './frame-review-sweep';
 import { FRAME_CONTINUITY_DRAW, frameContinuityDraw, type ContinuityCandidate } from './frame-continuity-draw';
 import { CALIBRATED_SCALE_REVIEW_RULES, COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
+import { LANDMARK_CONSISTENCY_ERRORS, REVIEW_ERROR_RECOVERY, reviewErrorRecoveryFromContext, unverifiedLandmarkNote } from './review-error-recovery-policy';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
 import type { BookDesignReferenceRole } from '../generate-image';
 import type { PersonalWizardOptions } from './options';
@@ -560,7 +561,9 @@ export type LandmarkAssessment = { landmarkId: string; instances: number; strong
   candidates: { objectId: string; region: string; object: number; association: string; counted: boolean; strong: boolean; reclassified: boolean;
     identifiedAs: string | null; identityConfirmed: boolean; excluded: boolean; conflict: boolean; contradictedCore: string[]; matchedCore: string[];
     matchedCoreAspects: string[]; evidence: string; topology?: { extent: string; excludedAsNonWhole: boolean } }[] };
-export type AuditionAssessment = { companionScale?: ReturnType<typeof assessCompanionScale>; findings: AuditionFinding[]; counts: Record<Impact, number>; safetyBlocked: boolean; invalidCitations: number; landmarks?: LandmarkAssessment[] };
+export type AuditionAssessment = { companionScale?: ReturnType<typeof assessCompanionScale>; findings: AuditionFinding[]; counts: Record<Impact, number>; safetyBlocked: boolean; invalidCitations: number; landmarks?: LandmarkAssessment[];
+  /** review-error-recovery/v1 only: the answer's landmark inventory could not be used (its validation code); every landmark is unverified. */
+  landmarkReview?: { unverified: string } };
 
 /**
  * Deterministic instance count. An object is dismissed only with a visibly contradicted material/colour/shape/size feature; a missing
@@ -652,7 +655,8 @@ export function assessLandmarkInventory(inventory: z.infer<typeof landmarkInvent
 export function assessAuditionReview(raw: unknown, candidateSha: string, contextSha: string, requirementIds: readonly string[],
   landmarks?: readonly AuditionLandmark[], topology?: LandmarkTopologyVersion, anatomyCast?: readonly string[],
   instance?: typeof INSTANCE_DISTINCTION_VERSION, companionScale?: CompanionScaleAuthority, pictureBookReview?: PictureBookReview,
-  sceneRelations?: SceneRelationPacket, savedPageRecovery?: typeof SAVED_PAGE_RECOVERY) {
+  sceneRelations?: SceneRelationPacket, savedPageRecovery?: typeof SAVED_PAGE_RECOVERY, reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY) {
+  if (reviewErrorRecovery !== undefined && (reviewErrorRecovery !== REVIEW_ERROR_RECOVERY || !landmarks)) fail('audition_review_error_recovery_binding');
   if (topology !== undefined && (![LANDMARK_TOPOLOGY_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION].includes(topology) || !landmarks)) fail('audition_landmark_contract');
   if (anatomyCast && (topology !== LANDMARK_COVERAGE_TOPOLOGY_VERSION || !landmarks || anatomyCast.some(id => !requirementIds.includes(`anatomy:${id}`)))) fail('audition_anatomy_contract');
   if (instance !== undefined && (instance !== INSTANCE_DISTINCTION_VERSION || !anatomyCast)) fail('audition_instance_contract');
@@ -703,8 +707,21 @@ export function assessAuditionReview(raw: unknown, candidateSha: string, context
   if (toleratedStandingScale) findings.push({ category:'relative_scale', verdict:'defect',
     impact:'detail', requirement:'companion_scale', bound:true, derived:true,
     note:'Measured natural standing height is slightly outside the approved range, within the measurement tolerance.' });
-  const landmarkAssessment = landmarks ? assessLandmarkInventory(inventory!, landmarks, topology ? inventory!.topology : undefined, instance,
+  const inventoryAssessment = () => landmarks ? assessLandmarkInventory(inventory!, landmarks, topology ? inventory!.topology : undefined, instance,
     pictureBookReview === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW ? (savedPageRecovery === SAVED_PAGE_RECOVERY ? 'visible_whole' : true) : undefined) : undefined;
+  let landmarkAssessment: LandmarkAssessment[] | undefined, landmarkUnverified: string | undefined;
+  if (!reviewErrorRecovery) landmarkAssessment = inventoryAssessment();
+  else try { landmarkAssessment = inventoryAssessment(); } catch (error) {
+    // review-error-recovery/v1: an inventory that is only internally inconsistent is read as unverified, never as a count or a pass.
+    const code = errorCode(error);
+    if (!LANDMARK_CONSISTENCY_ERRORS.includes(code)) throw error;
+    landmarkUnverified = code;
+    for (const l of landmarks!) {
+      const requirement = `landmark_unique:${l.id}`;
+      findings.push({ category: 'environment', verdict: 'uncertain', impact: 'continuity', requirement, bound: known.has(requirement), derived: true,
+        note: unverifiedLandmarkNote(l.id, code).slice(0, 600) });
+    }
+  }
   for (const l of landmarkAssessment ?? []) {
     const requirement = `landmark_unique:${l.landmarkId}`;
     // The inventory's fact is always kept: a model issue that merely shares this requirement can neither erase nor downgrade it.
@@ -726,7 +743,8 @@ export function assessAuditionReview(raw: unknown, candidateSha: string, context
   for (const impact of severest.values()) counts[impact]++;
   const invalidCitations = findings.filter(f => !f.bound && f.impact !== 'detail' && f.impact !== 'safety').length;
   const safetyBlocked = counts.safety > 0 || review.checks.some(c => c.category === 'safety' && c.verdict !== 'pass');
-  return { review, assessment: { findings, counts, safetyBlocked, invalidCitations, ...(scaleAssessment ? { companionScale: scaleAssessment } : {}), ...(landmarkAssessment ? { landmarks: landmarkAssessment } : {}) } satisfies AuditionAssessment };
+  return { review, assessment: { findings, counts, safetyBlocked, invalidCitations, ...(scaleAssessment ? { companionScale: scaleAssessment } : {}), ...(landmarkAssessment ? { landmarks: landmarkAssessment } : {}),
+    ...(landmarkUnverified ? { landmarkReview: { unverified: landmarkUnverified } } : {}) } satisfies AuditionAssessment };
 }
 
 export const identityPassed = (identity: PageChildResemblanceVisionResult | null | undefined) => !!identity && identity.status === 'passed' &&
@@ -1227,7 +1245,9 @@ function closedAttempts(list: readonly AuditionAttempt[] | undefined, limit: num
   return attempts;
 }
 type Judge = (step: string, candidate: AuditionImage, context: unknown, contextSha: string, refs: AuditionImage[],
-  predecessor: AuditionImage | null, kind: 'sheet' | 'page', focus?: readonly string[]) => Promise<unknown>;
+  predecessor: AuditionImage | null, kind: 'sheet' | 'page', focus?: readonly string[],
+  /** review-error-recovery/v1 only: the validation code the previous answer for this same image failed. */
+  reviewError?: string) => Promise<unknown>;
 type SavedPageRecovery = { version: typeof SAVED_PAGE_RECOVERY; canReask: () => boolean; redraw?: typeof PAGE_REDRAW_RECOVERY };
 type Render = (step: string, prompt: string, refs: AuditionImage[], mode: 'book_identity' | 'book_identity_continuity' | 'book_design' | 'book_scene_edit' | 'book_scene_render' | 'book_scene_edit_v2', roles?: readonly BookDesignReferenceRole[]) => Promise<AuditionImage>;
 /** native-cde-book/v2 opt-in input. Only the offline proof mode exists: real atlas mappings and content evidence need their own qualified source. */
@@ -1250,24 +1270,35 @@ export async function judgeReviewedAuditionCandidate(a: { phase: 'sheet' | 'page
     if (sceneRelations && previewQualityContextSha(a.context) !== a.contextSha) fail('audition_scene_relation_binding');
   };
   type Outcome = { judged: ReturnType<typeof assessAuditionReview> } | { error: string; unusable: boolean };
-  const ask = async (step: string, focus?: readonly string[]): Promise<Outcome> => {
+  // review-error-recovery/v1 is bound in the page context: the live review and every later re-derivation read it identically.
+  const errorRecovery = a.phase === 'page' ? reviewErrorRecoveryFromContext(a.context) : undefined;
+  const ask = async (step: string, focus?: readonly string[], reviewError?: string): Promise<Outcome> => {
     assertSceneBinding();
     const judgeArgs = [step, candidate, a.context, a.contextSha, a.judgeRefs, a.predecessor, a.phase] as const;
-    const raw = await attemptStep(a.check, () => focus ? a.judge(...judgeArgs, focus) : a.judge(...judgeArgs));
+    const raw = await attemptStep(a.check, () => reviewError ? a.judge(...judgeArgs, focus, reviewError)
+      : focus ? a.judge(...judgeArgs, focus) : a.judge(...judgeArgs));
     assertSceneBinding();
     if ('error' in raw) return { error: raw.error, unusable: UNUSABLE_REVIEW_CODES.has(raw.error) };
     try { return { judged: assessAuditionReview(raw.value, candidate.imageSha, a.contextSha, a.requirementIds, a.landmarks,
       a.phase === 'page' ? auditionLandmarkTopology(a.context) : undefined, a.phase === 'page' ? auditionAnatomyCast(a.context) : undefined,
       a.phase === 'page' ? auditionInstanceDistinction(a.context) : undefined, a.phase === 'page' ? companionScaleFromContext(a.context) : undefined,
-      a.phase === 'page' ? a.pictureBookReview : undefined, sceneRelations, a.savedPageRecovery?.version) }; }
+      a.phase === 'page' ? a.pictureBookReview : undefined, sceneRelations, a.savedPageRecovery?.version, errorRecovery) }; }
     catch (error) { return { error: errorCode(error), unusable: true }; }
   };
   if (a.savedReviewRecheck && (a.phase !== 'page' || a.reaskUnusable || !/^page_[1-8]_[01]$/.test(a.step))) fail('audition_saved_recheck_scope');
   let outcome = await ask(`${a.step}${a.savedReviewRecheck ? '_qa2' : '_qa'}`), reask: AuditionAttempt['reviewReask'];
   // Opt-in: an answer that arrived but cannot be used gets ONE fresh, identical request for the SAME image (never a redraw, never a changed
   // prompt). A second unusable answer ends the run exactly as before.
-  if (a.reaskUnusable && 'unusable' in outcome && outcome.unusable && (!a.savedPageRecovery || a.savedPageRecovery.canReask())) {
-    reask = { firstError: outcome.error }; outcome = await ask(`${a.step}_qa2`);
+  // review-error-recovery/v1: the re-ask names the validation error, a reading with an unverified landmark inventory also earns it, and a
+  // usable first reading is kept when the re-ask brings nothing usable.
+  const firstProblem = 'error' in outcome ? (outcome.unusable ? outcome.error : undefined)
+    : errorRecovery ? outcome.judged.assessment.landmarkReview?.unverified : undefined;
+  if (a.reaskUnusable && firstProblem && (!a.savedPageRecovery || a.savedPageRecovery.canReask())) {
+    const first = outcome;
+    reask = { firstError: firstProblem };
+    const second = await ask(`${a.step}_qa2`, undefined, errorRecovery ? firstProblem : undefined);
+    if ('error' in second && 'judged' in first) reask = { ...reask, recoveryError: second.error };
+    else outcome = second;
   }
   if ('error' in outcome) return { attempt, candidate, review: null, assessment: null,
     status: outcome.unusable ? 'review_unusable' : 'unavailable', error: outcome.error, ...(reask ? { reviewReask: reask } : {}) };
@@ -1331,7 +1362,8 @@ export function auditionLocalAnatomyRepairPlan(prior: AuditionAttempt | undefine
   if (previewQualityContextSha(context) !== contextSha || canonicalJson(c.references) !== canonicalJson(canonical) || canonical.length !== 4 ||
       new Set(canonical.map(r => r.imageSha)).size !== 4 || canonical.some(r => r.imageSha === prior.candidate!.imageSha)) fail('audition_scene_repair_binding');
   const actual = assessAuditionReview(prior.review, prior.candidate.imageSha, contextSha, c.requirementIds ?? [],
-    c.checks?.uniqueLandmarks, auditionLandmarkTopology(context), cast, auditionInstanceDistinction(context), companionScaleFromContext(context)).assessment;
+    c.checks?.uniqueLandmarks, auditionLandmarkTopology(context), cast, auditionInstanceDistinction(context), companionScaleFromContext(context),
+    undefined, undefined, undefined, reviewErrorRecoveryFromContext(context)).assessment;
   if (canonicalJson(actual) !== canonicalJson(prior.assessment) || attemptStatus('page', prior) !== prior.status) fail('audition_scene_repair_binding');
   if (actual.safetyBlocked || actual.invalidCitations) return null;
   const targets = anatomyRepairTargets(prior.review.anatomy, cast);
@@ -1426,7 +1458,8 @@ export function pageRetryDecision(prior: AuditionAttempt, context: unknown, cont
       !auditionAnatomyCast(context) || !companionScaleFromContext(context)) fail('audition_page_retry_binding');
   const actual = assessAuditionReview(prior.review, prior.candidate.imageSha, contextSha, c.requirementIds,
     c.checks.uniqueLandmarks, auditionLandmarkTopology(context), auditionAnatomyCast(context), auditionInstanceDistinction(context),
-    companionScaleFromContext(context), PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, sceneRelationsFromContext(context), savedPageRecovery).assessment;
+    companionScaleFromContext(context), PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, sceneRelationsFromContext(context), savedPageRecovery,
+    reviewErrorRecoveryFromContext(context)).assessment;
   if (canonicalJson(actual) !== canonicalJson(prior.assessment) || attemptStatus('page', prior) !== prior.status)
     fail('audition_page_retry_binding');
   if (actual.safetyBlocked || actual.invalidCitations) return stop('unsafe_or_invalid');
@@ -1495,7 +1528,9 @@ export function auditionPageContext(book: PersonalStoryboard, packetContext: unk
   references: AuditionImage[], refs: ReferenceStatus, predecessor: AuditionImage | null, designHead?: typeof LANDMARK_DESIGN_HEAD_VERSION,
   topology?: LandmarkTopologyVersion, structuralAnatomy?: true,
   scene?: { record: ScenePreservationRecord; referenceRoles: { role: string; imageSha: string }[] }, opening?: LocationsOpeningState,
-  reviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE, reviewCalibration?: typeof REVIEW_CALIBRATION) {
+  reviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE, reviewCalibration?: typeof REVIEW_CALIBRATION,
+  reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY) {
+  if (reviewErrorRecovery !== undefined && reviewErrorRecovery !== REVIEW_ERROR_RECOVERY) fail('audition_review_error_recovery_binding');
   if ((packetContext as { locationsOpeningState?: unknown } | null)?.locationsOpeningState !== opening?.sha256)
     fail('locations_opening_state_binding');
   const concurrency=sourceConcurrencyFromContext({packet:packetContext});
@@ -1532,7 +1567,9 @@ export function auditionPageContext(book: PersonalStoryboard, packetContext: unk
     requirementIds: checks.requirementIds,
     // v2 only: the SAME record the renderer receives, its digest, and each judge reference bound to its exact image hash.
     ...(scene ? { scenePreservation: { version: SCENE_PRESERVATION_VERSION, record: scene.record, recordDigest: recordDigest(scene.record),
-      referenceRoles: scene.referenceRoles } } : {}) };
+      referenceRoles: scene.referenceRoles } } : {}),
+    // review-error-recovery/v1: bound here, so the live review and every re-derivation of this page read its answers the same way.
+    ...(reviewErrorRecovery ? { reviewErrorRecovery } : {}) };
   return { context, contextSha: previewQualityContextSha(context), checks: { ...checks, uniqueLandmarks },
     ...(reviewCatalogue ? { renderChecks: checks } : {}) };
 }
@@ -1703,6 +1740,8 @@ export async function illustrateReviewedAudition(args: {
   frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW;
   /** Opt-in (hosted QA spend policy): page reviews tolerate measurement noise in companion scale and keep reader prose separate. */
   reviewCalibration?: typeof REVIEW_CALIBRATION;
+  /** Opt-in (hosted QA spend policy): the re-ask names the validation error; an unusable landmark inventory reads as unverified. */
+  reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
   landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
@@ -1766,6 +1805,10 @@ export async function illustrateReviewedAudition(args: {
   if (args.reviewCalibration !== undefined && (args.reviewCalibration !== REVIEW_CALIBRATION || !args.pageRetryPolicy ||
       !args.savedPageRecovery || sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
     fail('audition_review_calibration_scope');
+  if (args.reviewErrorRecovery !== undefined && (args.reviewErrorRecovery !== REVIEW_ERROR_RECOVERY || !args.pageRetryPolicy ||
+      !args.savedPageRecovery || args.reviewReask !== true || !args.landmarkTopology ||
+      sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
+    fail('audition_review_error_recovery_scope');
   if (freshCohort && (freshCohort !== AUDITION_FRESH_COHORT_VERSION || args.resume || args.sample || diagnostic || calibration ||
       args.anatomyRecovery || args.pageAttempts !== 1 || !args.structuralAnatomy || args.localAnatomyRepair)) fail('audition_fresh_cohort_scope');
   if (args.referenceQualification !== undefined && args.referenceQualification !== REFERENCE_QUALIFICATION_VERSION) fail('audition_reference_contract');
@@ -1830,7 +1873,8 @@ export async function illustrateReviewedAudition(args: {
         phase==='page' && args.structuralAnatomy ? requirementIds.filter(r=>r.startsWith('anatomy:')).map(r=>r.slice(8)) : undefined,
         phase==='page' && args.book.instanceDistinction ? INSTANCE_DISTINCTION_VERSION : undefined, scaleAuthority,
         phase==='page' ? args.pictureBookReview : undefined, sceneRelationsFromContext(context),
-        phase === 'page' ? args.savedPageRecovery?.version : undefined).assessment } : a);
+        phase === 'page' ? args.savedPageRecovery?.version : undefined,
+        phase === 'page' ? reviewErrorRecoveryFromContext(context) : undefined).assessment } : a);
     const again = selectAuditionAttempt(phase, attempts);
     // A measured page attempt without usable identity evidence would have halted the run; it is never trusted from a save.
     const unknownIdentity = phase === 'page' && attempts.some(a => a.status === 'identity_unusable' ||
@@ -2018,7 +2062,8 @@ export async function illustrateReviewedAudition(args: {
       // Nothing saved is trusted as a verdict: the judgment is re-derived from its raw review; an unusable identity would have halted.
       const assessment = s.reviewed.review ? assessAuditionReview(s.reviewed.review, candidate.imageSha, contextSha, checks.requirementIds, checks.uniqueLandmarks,
         auditionLandmarkTopology(context), auditionAnatomyCast(context), auditionInstanceDistinction(context), companionScaleFromContext(context),
-        args.book.sceneRelations ? args.pictureBookReview : undefined, sceneRelationsFromContext(context)).assessment : null;
+        args.book.sceneRelations ? args.pictureBookReview : undefined, sceneRelationsFromContext(context), undefined,
+        reviewErrorRecoveryFromContext(context)).assessment : null;
       reviewed = { ...s.reviewed, assessment };
       const measured = !!assessment && !assessment.safetyBlocked && !assessment.invalidCitations;
       if (canonicalJson(assessment) !== canonicalJson(s.reviewed.assessment) || (measured && !identityUsable(reviewed.identity)) ||
@@ -2198,7 +2243,8 @@ export async function illustrateReviewedAudition(args: {
     const framed = auditionPageContext(args.book, packet.context, pageNumber, args.companionDescription,
       scene ? scene.judgeRefs : canonical, refs, adjacentPredecessor, calibration || topology ? LANDMARK_DESIGN_HEAD_VERSION : undefined, topology, args.structuralAnatomy,
       scene ? { record: scene.record, referenceRoles: scene.judgeRoles } : undefined, args.current.locationsOpeningState,
-      pageNumber >= (args.landmarkReviewContinuation?.pageNumber ?? 0) ? args.landmarkReviewCatalogue : undefined, args.reviewCalibration);
+      pageNumber >= (args.landmarkReviewContinuation?.pageNumber ?? 0) ? args.landmarkReviewCatalogue : undefined, args.reviewCalibration,
+      args.reviewErrorRecovery);
     // frame-continuity-draw/v1 (story pages): drawing and review share one context that binds the frame's physical state and, when an
     // earlier supported page of the same scene shows the same landmark instances, that page. The cover keeps its historical context.
     const continuity = args.frameContinuityDraw && pageNumber >= 1 ? frameContinuityDraw(framed.context, pages.flatMap(page => {

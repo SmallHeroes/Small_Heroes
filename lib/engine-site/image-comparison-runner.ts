@@ -1,4 +1,5 @@
 import 'server-only';
+import { reviewErrorRecoveryFromContext } from '@/lib/personal-wizard/review-error-recovery-policy';
 import { readFileSync,lstatSync,realpathSync } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -47,7 +48,7 @@ function nativeFrame(bundle:ComparisonBundle,cell:string,images:Map<string,any>,
  const raw=results.get(cell+'_pixel')!.output;
  const review=assessAuditionReview(raw,candidate.imageSha,f.contextSha,context.requirementIds,context.checks.uniqueLandmarks,
   auditionLandmarkTopology(context),auditionAnatomyCast(context),auditionInstanceDistinction(context),companionScaleFromContext(context),
-  undefined,sceneRelationsFromContext(context));
+  undefined,sceneRelationsFromContext(context),undefined,reviewErrorRecoveryFromContext(context));
  const identity=results.get(cell+'_identity')!.output as PageChildResemblanceVisionResult;
  const status=attemptStatus('page',{candidate,assessment:review.assessment,identity});
  return{pageNumber,candidateSha:candidate.imageSha,contextSha:f.contextSha,supported:status==='qa_supported',scaleEvidence:review.review.scaleEvidence,applicableChecks:f.applicableChecks};
@@ -97,7 +98,7 @@ export async function runImageComparison(runtime:EngineRuntime,bundle:Comparison
    const out=images.get(step.cell),f=bundle.frames.find(f=>f.pageNumber===step.pageNumber)!,ctx=f.context;
    assessAuditionReview(answer.output,out.imageSha,f.contextSha,ctx.requirementIds,ctx.checks.uniqueLandmarks,
     auditionLandmarkTopology(ctx),auditionAnatomyCast(ctx),auditionInstanceDistinction(ctx),companionScaleFromContext(ctx),
-    undefined,sceneRelationsFromContext(ctx));
+    undefined,sceneRelationsFromContext(ctx),undefined,reviewErrorRecoveryFromContext(ctx));
   }
  }
  await check();const scores=Array.from(new Set(steps.map(s=>s.model))).map(model=>{

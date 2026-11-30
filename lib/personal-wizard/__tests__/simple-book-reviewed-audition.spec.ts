@@ -1,6 +1,7 @@
 import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
 import { FRAME_CONTINUITY_DRAW } from '../frame-continuity-draw-policy';
 import { COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION } from '../review-calibration-policy';
+import { REVIEW_ERROR_RECOVERY } from '../review-error-recovery-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
 import type { SavedSheet } from '../simple-book-reviewed-audition';
 import { companionScaleAuthority } from '../companion-scale-authority';
@@ -121,7 +122,7 @@ function harness(opts: { judge?: (step: string) => Spec; score?: (step: string) 
       prompts.set(step, prompt); return image(step);
     })),
     judge: vi.fn((step: string, candidate: { imageSha: string }, context: unknown, contextSha: string, _refs?: unknown, _predecessor?: { imageName: string } | null,
-      kind?: 'sheet' | 'page', _focus?: readonly string[]) => wrap(step, async () => {
+      kind?: 'sheet' | 'page', _focus?: readonly string[], _reviewError?: string) => wrap(step, async () => {
       contexts.set(step, context);
       const inventory = kind === 'page' ? opts.inventory?.(step, context) ?? singleInventory(context) : null;
       if ((opts.topology || opts.coverage) && inventory) for (const l of (inventory as any).landmarks) {
@@ -3533,6 +3534,124 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         expect((run.h.contexts.get('page_2_0_qa') as any).companionScale.measurementTolerance).toBe(policy ? 0.15 : undefined);
       }
     });
+    // review-error-recovery/v1: page 2's reviewer returns an internally inconsistent landmark inventory (a landmark listed twice) or
+    // inconsistent typed topology (an object's quadrants no longer match the scan rows); every other answer is the harness's own.
+    const answerBreaks = {
+      audition_review_landmark_inventory: (reply: any) => ({ ...reply, landmarkInventory: { ...reply.landmarkInventory,
+        landmarks: [...reply.landmarkInventory.landmarks, reply.landmarkInventory.landmarks[0]] } }),
+      audition_review_landmark_topology: (reply: any) => ({ ...reply, landmarkInventory: { ...reply.landmarkInventory,
+        objects: reply.landmarkInventory.objects.map((o: any, i: number) => i === 0 ? { ...o, quadrants: ['bottom_right'] } : o) } }),
+      // Not an inventory failure: re-asked with its code, never read as unverified.
+      audition_review_issue_coverage: (reply: any) => ({ ...reply, checks: reply.checks.map((c: any, i: number) => i === 0
+        ? { ...c, verdict: 'pass', issues: [issue('detail', 'scene_plan', 'A pass that still lists an issue.')] } : c) }),
+    } as const;
+    const errorRecoveryRun = async (policy: boolean, broken: Partial<Record<string, (reply: any) => unknown>>, extra: Record<string, unknown> = {}) => {
+      const run = await proofInput(within, BOOK), judge = run.input.judge;
+      const error = await runNativeBookFrames({ ...run.input, ...recoveryOptions, ...(policy ? { reviewErrorRecovery: REVIEW_ERROR_RECOVERY } : {}),
+        judge: async (...a: Parameters<typeof judge>) => {
+          const reply = await judge(...a);
+          return broken[a[0]] ? broken[a[0]]!(reply) : reply;
+        }, ...extra } as any).then(() => null, (e: Error & { code?: string }) => e.code ?? e.message);
+      const calls = run.h.args.judge.mock.calls.filter(([step]) => (step as string).startsWith('page_2_'));
+      return { run, error, calls, page2: run.h.saved.get('page_2') as SavedPage | undefined,
+        hold: run.h.saved.get(SAVED_PAGE_HOLD_OUTPUT) as any, draws: run.h.args.render.mock.calls.map(([step]) => step as string) };
+    };
+
+    it.each(Object.keys(answerBreaks))('review-error-recovery: the one re-ask names %s and its consistent answer is used', async code => {
+      const breakIt = answerBreaks[code as keyof typeof answerBreaks];
+      for (const policy of [true, false]) {
+        const y = await errorRecoveryRun(policy, { page_2_0_qa: breakIt });
+        expect(y.error, `policy=${policy}`).toBeNull();
+        expect(y.calls.map(([step]) => step)).toEqual(['page_2_0_qa', 'page_2_0_qa2']);
+        // Under the policy the re-ask carries the exact validation code; without it, the historical identical request.
+        const reask = y.calls[1];
+        if (policy) expect(reask.slice(7)).toEqual([undefined, code]);
+        else expect(reask).toHaveLength(7);
+        expect(y.page2!.status).toBe('qa_supported');
+        expect(y.page2!.attempts).toHaveLength(1);
+        expect(y.page2!.attempts[0].reviewReask).toEqual({ firstError: code });
+        expect('reviewErrorRecovery' in (y.run.h.contexts.get('page_2_0_qa') as object)).toBe(policy);
+      }
+    });
+
+    it('review-error-recovery: a second inconsistent inventory reads as unverified landmarks; the page is redrawn instead of losing its verdict', async () => {
+      const breakIt = answerBreaks.audition_review_landmark_inventory;
+      const broken = { page_2_0_qa: breakIt, page_2_0_qa2: breakIt };
+      const y = await errorRecoveryRun(true, broken, { pageRedraw: PAGE_REDRAW_RECOVERY });
+      expect(y.error).toBeNull();
+      expect(y.draws).toContain('page_2_1');
+      const [first, second] = y.page2!.attempts;
+      expect(y.page2!.status).toBe('qa_supported');
+      expect(y.page2!.chosen.attempt).toBe(1);
+      expect(first.status).toBe('held');
+      expect(first.reviewReask).toEqual({ firstError: 'audition_review_landmark_inventory' });
+      expect(first.assessment!.landmarkReview).toEqual({ unverified: 'audition_review_landmark_inventory' });
+      expect(first.assessment!.landmarks).toBeUndefined();
+      expect(first.assessment!.findings.filter(f => f.requirement.startsWith('landmark_unique:'))).toEqual([
+        expect.objectContaining({ requirement: 'landmark_unique:old_tree', verdict: 'uncertain', impact: 'continuity', bound: true, derived: true }),
+        expect.objectContaining({ requirement: 'landmark_unique:stone', verdict: 'uncertain', impact: 'continuity', bound: true, derived: true })]);
+      expect(second.assessment!.landmarkReview).toBeUndefined();
+      // Historical: the same two answers end in an unusable-evidence hold with no verdict and no redraw.
+      const old = await errorRecoveryRun(false, broken, { pageRedraw: PAGE_REDRAW_RECOVERY });
+      expect(old.error).toBe('audition_saved_page_held');
+      expect(old.hold).toMatchObject({ pageNumber: 2, reason: 'unusable_evidence' });
+      expect(old.draws).not.toContain('page_2_1');
+    });
+
+    it('review-error-recovery: a non-inventory validation error is never read as unverified; two of them still end unusable', async () => {
+      const breakIt = answerBreaks.audition_review_issue_coverage;
+      const y = await errorRecoveryRun(true, { page_2_0_qa: breakIt, page_2_0_qa2: breakIt }, { pageRedraw: PAGE_REDRAW_RECOVERY });
+      expect(y.error).toBe('audition_saved_page_held');
+      expect(y.hold).toMatchObject({ pageNumber: 2, reason: 'unusable_evidence' });
+      expect(y.calls[1].slice(7)).toEqual([undefined, 'audition_review_issue_coverage']);
+    });
+
+    it('review-error-recovery: a usable unverified first reading is kept when the re-ask brings nothing usable', async () => {
+      const y = await errorRecoveryRun(true, { page_2_0_qa: answerBreaks.audition_review_landmark_topology, page_2_0_qa2: () => ({}) },
+        { pageRedraw: PAGE_REDRAW_RECOVERY });
+      expect(y.error).toBeNull();
+      const first = y.page2!.attempts[0];
+      expect(first.reviewReask).toMatchObject({ firstError: 'audition_review_landmark_topology', recoveryError: expect.any(String) });
+      expect(first.assessment!.landmarkReview).toEqual({ unverified: 'audition_review_landmark_topology' });
+      expect(y.page2!.chosen.attempt).toBe(1);
+    });
+
+    it('review-error-recovery: an unverified inventory never hides safety, and never passes without a redraw', async () => {
+      const unsafe = (reply: any) => answerBreaks.audition_review_landmark_inventory({ ...reply,
+        checks: reply.checks.map((c: any) => c.category === 'safety' ? { ...c, verdict: 'defect', observation: 'Synthetic unsafe detail.',
+          correction: 'Remove it.', issues: [issue('safety', 'safety', 'Synthetic unsafe detail.')] } : c) });
+      const y = await errorRecoveryRun(true, { page_2_0_qa: unsafe, page_2_0_qa2: unsafe }, { pageRedraw: PAGE_REDRAW_RECOVERY });
+      expect(y.error).toBe('audition_saved_page_held');
+      expect(y.hold).toMatchObject({ pageNumber: 2, reason: 'unsafe_or_invalid' });
+      expect(y.draws).not.toContain('page_2_1');
+      const held = await errorRecoveryRun(true, { page_2_0_qa: answerBreaks.audition_review_landmark_inventory,
+        page_2_0_qa2: answerBreaks.audition_review_landmark_inventory });
+      expect(held.error).toBe('audition_saved_page_held');
+      expect(held.hold).toMatchObject({ pageNumber: 2, reason: 'no_confirmed_defect' });
+    });
+
+    it('review-error-recovery: the saved unverified attempt re-derives identically on resume; the historical profile refuses it', async () => {
+      const breakIt = answerBreaks.audition_review_landmark_inventory;
+      const first = await errorRecoveryRun(true, { page_2_0_qa: breakIt, page_2_0_qa2: breakIt }, { pageRedraw: PAGE_REDRAW_RECOVERY });
+      expect(first.error).toBeNull();
+      const resumePages = Object.fromEntries([0, 1, 2].map(n => [n, first.run.h.saved.get(`page_${n}`) as SavedPage]));
+      for (const policy of [true, false]) {
+        const again = await errorRecoveryRun(policy, {}, { pageRedraw: PAGE_REDRAW_RECOVERY, resumePages });
+        if (policy) expect(again.error).toBeNull();
+        else expect(again.error).toMatch(/^(?:quality_evidence_binding|audition_resume_binding)$/);
+        expect(again.draws.filter(step => /^page_[012]_/.test(step)), `policy=${policy}`).toEqual([]);
+        expect(again.calls, `policy=${policy}`).toEqual([]);
+      }
+    });
+
+    it('review-error-recovery: scope refuses without saved-page recovery and with a frame sweep, before any callback', async () => {
+      const run = await proofInput(within, BOOK);
+      await expect(runNativeBookFrames({ ...run.input, ...retryOptions, reviewErrorRecovery: REVIEW_ERROR_RECOVERY } as any)).rejects.toThrow('page_proof_scope');
+      await expect(runNativeBookFrames({ ...run.input, ...recoveryOptions, reviewErrorRecovery: 'review-error-recovery/v0' } as any)).rejects.toThrow('page_proof_scope');
+      expect(run.h.args.render).not.toHaveBeenCalled();
+      expect(run.h.args.judge).not.toHaveBeenCalled();
+    });
+
     // Re-gate F4: resume re-derives a saved page under the SAME bound scale authority that judged it live.
     it('review-calibration: a tolerated saved page resumes under its own profile with zero draws; the uncalibrated profile refuses it', async () => {
       const duplicate = issue('continuity', 'companion_scale', 'Measured 0.80 at the same depth, slightly above 0.75.');

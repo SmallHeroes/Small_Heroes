@@ -30,6 +30,7 @@ import { SOURCE_CONCURRENCY_VERSION as ENGINE_SOURCE_CONCURRENCY_POLICY } from '
 import { FRAME_REVIEW_MATERIALITY } from './frame-review-materiality';
 import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-draw-policy';
 import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-policy';
+import { REVIEW_ERROR_RECOVERY } from '@/lib/personal-wizard/review-error-recovery-policy';
 
 export const ENGINE_RECIPE_VERSION = 'engine-site-native-production/v1';
 export const ENGINE_QA_QUEUE_DISPATCH = 'vercel-qa-queue/v1' as const;
@@ -62,6 +63,7 @@ export const engineSpendPolicySchema = z.object({
     frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
     frameContinuityDrawPolicy: z.literal(FRAME_CONTINUITY_DRAW).optional(),
     reviewCalibrationPolicy: z.literal(REVIEW_CALIBRATION).optional(),
+    reviewErrorRecoveryPolicy: z.literal(REVIEW_ERROR_RECOVERY).optional(),
   }).strict().optional(),
 }).strict();
 export type EngineSpendPolicy = z.infer<typeof engineSpendPolicySchema>;
@@ -71,7 +73,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
   const { hostedResponsesWaitPolicy, hostedLocationsRepairPolicy, locationsSheetDirectionPolicy, hostedSheetRepairPolicy, materialFunctionPolicy, storyComparisonPolicy, storyContentRepairPolicy,
     storyComparisonOutputRetryPolicy, savedPageRecoveryPolicy, pageRedrawRecoveryPolicy, narrationRetryPolicy,
     storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy, storyboardAppearanceSource, coverCameraRecoveryPolicy,
-    landmarkReviewCatalogue, frameReviewMateriality, frameContinuityDrawPolicy, reviewCalibrationPolicy } = policy.engineProfile;
+    landmarkReviewCatalogue, frameReviewMateriality, frameContinuityDrawPolicy, reviewCalibrationPolicy, reviewErrorRecoveryPolicy } = policy.engineProfile;
   return { currentEngine: policy.engineProfile.version, authorTransport: ENGINE_AUTHOR_BATCH,
     responseSchemaPolicy: ENGINE_RESPONSE_SCHEMA_POLICY, storyboardBindingPolicy: ENGINE_STORYBOARD_BINDING,
     locationSheetPolicy: LOCATION_SHEET_PROJECTION_V2, storyboardConcurrencyPolicy: ENGINE_SOURCE_CONCURRENCY_POLICY,
@@ -94,7 +96,8 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
     ...(landmarkReviewCatalogue ? { landmarkReviewCatalogue } : {}),
     ...(frameReviewMateriality ? { frameReviewMateriality } : {}),
     ...(frameContinuityDrawPolicy ? { frameContinuityDrawPolicy } : {}),
-    ...(reviewCalibrationPolicy ? { reviewCalibrationPolicy } : {}) } as const;
+    ...(reviewCalibrationPolicy ? { reviewCalibrationPolicy } : {}),
+    ...(reviewErrorRecoveryPolicy ? { reviewErrorRecoveryPolicy } : {}) } as const;
 }
 /** `currentEngine`: the bundle's slots (`true` is v1). The typed correction bundles replace the legacy prep_storyboard_0 pair. */
 export function engineRecipeSteps(options?: { initialStoryboardRecovery?: true; currentEngine?: true | EngineCurrentVersion;
@@ -206,6 +209,8 @@ export function configuredEngineSpendPolicy(env: Readonly<Record<string, string 
     engineSiteFail('engine_frame_continuity_draw_scope_required');
   if (policy.engineProfile?.reviewCalibrationPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy))
     engineSiteFail('engine_review_calibration_scope_required');
+  if (policy.engineProfile?.reviewErrorRecoveryPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy))
+    engineSiteFail('engine_review_error_recovery_scope_required');
   if (policy.engineProfile?.hostedLocationsRepairPolicy && (!policy.qaWorkerDispatch ||
       !usesCorrectedLocationSpatialDirection({ currentEngine: policy.engineProfile.version })))
     engineSiteFail('engine_hosted_locations_repair_scope');
@@ -238,6 +243,7 @@ export function assertEnginePolicyCurrent(authority: EngineOrderAuthority, env: 
   if (authority.frameReviewMateriality !== profile.frameReviewMateriality) engineSiteFail('engine_runtime_policy_changed');
   if (authority.frameContinuityDrawPolicy !== profile.frameContinuityDrawPolicy) engineSiteFail('engine_runtime_policy_changed');
   if (authority.reviewCalibrationPolicy !== profile.reviewCalibrationPolicy) engineSiteFail('engine_runtime_policy_changed');
+  if (authority.reviewErrorRecoveryPolicy !== profile.reviewErrorRecoveryPolicy) engineSiteFail('engine_runtime_policy_changed');
   for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy', 'hostedResponsesWaitPolicy', 'hostedLocationsRepairPolicy', 'locationsSheetDirectionPolicy', 'hostedSheetRepairPolicy', 'materialFunctionPolicy', 'storyComparisonPolicy', 'storyContentRepairPolicy', 'storyComparisonOutputRetryPolicy', 'savedPageRecoveryPolicy', 'pageRedrawRecoveryPolicy', 'narrationRetryPolicy', 'storyboardRequirementShapePolicy', 'storyboardRefusalRepairPolicy', 'storyboardAppearanceSource', 'landmarkReviewCatalogue'] as const)
     if (canonicalHash(authority[key] ?? null) !== canonicalHash(profile[key] ?? null)) engineSiteFail('engine_runtime_policy_changed');
   digestSchema.parse(authority.policySha256);

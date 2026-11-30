@@ -1,4 +1,5 @@
 import 'server-only';
+import { reviewErrorRecoveryFromContext } from '@/lib/personal-wizard/review-error-recovery-policy';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
@@ -107,7 +108,8 @@ export function verifyLandmarkCatalogueRefusals(input: unknown, reviews: readonl
     try {
       assessAuditionReview(raw, candidateSha, contextSha, context.requirementIds, landmarks, auditionLandmarkTopology(context),
         auditionAnatomyCast(context), auditionInstanceDistinction(context), companionScaleFromContext(context),
-        enginePictureBookReview(authority), sceneRelationsFromContext(context), authority.savedPageRecoveryPolicy);
+        enginePictureBookReview(authority), sceneRelationsFromContext(context), authority.savedPageRecoveryPolicy,
+        reviewErrorRecoveryFromContext(context));
     } catch (error) {
       if (error instanceof Error && 'code' in error &&
           ['audition_review_landmark_inventory', 'audition_review_landmark_topology'].includes(String(error.code))) continue;

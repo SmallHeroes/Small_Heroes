@@ -25,6 +25,7 @@ import { EngineSiteError } from '../contract';
 import { NARRATION_RETRY_POLICY } from '../narration-retry-policy';
 import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-draw-policy';
 import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-policy';
+import { REVIEW_ERROR_RECOVERY } from '@/lib/personal-wizard/review-error-recovery-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { hash } from './fixtures';
 
@@ -364,8 +365,43 @@ describe('review calibration opt-in reaches the native page runner', () => {
   });
 });
 
-describe('a correction drawing the meter refuses before dispatch', () => {
+describe('review error recovery opt-in reaches the native page runner', () => {
   const withRecovery = () => engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
+    savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, reviewErrorRecoveryPolicy: REVIEW_ERROR_RECOVERY } });
+  it('carries review-error-recovery/v1 only with saved-page recovery, under the QA queue scope, with no new slots', async () => {
+    const policy = withRecovery();
+    const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
+    expect(a).toMatchObject({ savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, reviewErrorRecoveryPolicy: REVIEW_ERROR_RECOVERY });
+    expect(engineOrderSteps(policy)).toEqual(engineOrderSteps(newPolicy));
+    expect(engineOrderAuthoritySchema.safeParse({ ...a, savedPageRecoveryPolicy: undefined }).success).toBe(false);
+    const env = { ...activate, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake', GENERATION_SECRET: 'synthetic-only',
+      VERCEL_DEPLOYMENT_ID: 'dpl_synthetic' };
+    expect(configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(policy) })).toEqual(policy);
+    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...policy,
+      engineProfile: { ...policy.engineProfile, savedPageRecoveryPolicy: undefined } }) })).toThrow('engine_review_error_recovery_scope_required');
+    for (const [chosen, expected] of [[policy, REVIEW_ERROR_RECOVERY], [newPolicy, undefined]] as const) {
+      const f = await fixture('pass', 'pass', { policy: chosen });
+      await expect(f.run()).rejects.toBe(handoffBoundary);
+      expect(stages.pages.mock.calls.slice(-1)[0][0].reviewErrorRecovery).toBe(expected);
+    }
+  });
+  it('accepts a named validation error only on a page re-ask under the policy', async () => {
+    const codeOf = (work: () => unknown) => Promise.resolve().then(work).then(() => null, (e: Error & { code?: string }) => e.code ?? e.message);
+    for (const [chosen, allowed] of [[withRecovery(), true], [newPolicy, false]] as const) {
+      const f = await fixture('pass', 'pass', { policy: chosen });
+      await expect(f.run()).rejects.toBe(handoffBoundary);
+      const judge = stages.pages.mock.calls.slice(-1)[0][0].judge as (...a: unknown[]) => Promise<unknown>;
+      const candidate = f.image(f.child, 'page_2_0');
+      const at = (step: string, kind: string) => codeOf(() => judge(step, candidate, {}, hash('c'), [], null, kind, undefined, 'audition_review_landmark_inventory'));
+      expect(await at('page_2_0_qa', 'page')).toBe('engine_review_error_recovery_scope');
+      expect(await at('sheet_entities_0_qa2', 'sheet')).toBe('engine_review_error_recovery_scope');
+      if (allowed) expect(await at('page_2_0_qa2', 'page')).not.toBe('engine_review_error_recovery_scope');
+      else expect(await at('page_2_0_qa2', 'page')).toBe('engine_review_error_recovery_scope');
+    }
+  });
+});
+
+describe('a correction drawing the meter refuses before dispatch', () => {  const withRecovery = () => engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
     savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY } });
   const pageRender = async (policy: typeof newPolicy) => {
     const f = await fixture('pass', 'pass', { policy, refuse: ['page_2_0', 'page_2_1'] });

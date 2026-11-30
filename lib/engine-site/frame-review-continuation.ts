@@ -1,4 +1,5 @@
 import 'server-only';
+import { reviewErrorRecoveryFromContext } from '@/lib/personal-wizard/review-error-recovery-policy';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
@@ -124,7 +125,7 @@ export function verifyHeldFrameReview(input: unknown, answer: EngineProviderResu
   const review = parsed.data;
   const { assessment } = assessAuditionReview(review, candidateSha, contextSha, context.requirementIds, context.checks.uniqueLandmarks,
     auditionLandmarkTopology(context), auditionAnatomyCast(context), auditionInstanceDistinction(context), companionScaleFromContext(context),
-    enginePictureBookReview(authority), sceneRelationsFromContext(context), authority.savedPageRecoveryPolicy);
+    enginePictureBookReview(authority), sceneRelationsFromContext(context), authority.savedPageRecoveryPolicy, reviewErrorRecoveryFromContext(context));
   const findings = assessment.findings.filter(finding => finding.impact !== 'detail');
   if (assessment.safetyBlocked || assessment.invalidCitations || findings.length !== 1 || findings[0].category !== 'props' ||
       findings[0].impact !== 'story' || findings[0].verdict !== 'defect' || !findings[0].bound || findings[0].requirement !== pin.requirement)

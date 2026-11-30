@@ -51,6 +51,7 @@ import { QA_FRAME_REPAIR_NATIVE, qaFrameRepairAllowsStep, qaFrameRepairStem, una
 import { runQaFrameRepair } from './qa-frame-repair-frames';
 import { FRAME_CONTINUITY_REVIEW_RULES } from '@/lib/personal-wizard/frame-continuity';
 import { pageReviewRules } from '@/lib/personal-wizard/page-review-rules';
+import { reviewErrorInstruction } from '@/lib/personal-wizard/review-error-recovery-policy';
 import { loadEnginePrivateAsset, readEnginePrivateBytes, assetBytesSha256, type EnginePrivateAsset } from './private-assets';
 import { prepareEngineImage, prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime, EngineProviderResult, EngineRecipe } from './durable-worker';
@@ -228,7 +229,10 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     };
     const callNativeReview = createNativeReviewCaller(runtime, ports);
     const judged = async (step: string, candidate: AuditionImage, context: unknown, contextSha: string, refs: AuditionImage[],
-      previous: AuditionImage | null, kind: 'sheet' | 'page', focus?: readonly string[]) => {
+      previous: AuditionImage | null, kind: 'sheet' | 'page', focus?: readonly string[], reviewError?: string) => {
+      // review-error-recovery/v1 only: the one re-ask of an unusable page answer names the validation error it failed.
+      if (reviewError !== undefined && (kind !== 'page' || !authority.reviewErrorRecoveryPolicy || !step.endsWith('_qa2') || frameRepair || sweep))
+        engineSiteFail('engine_review_error_recovery_scope');
       const body = await auditionJudgePayload({ candidate, candidateBytes: bytesOf(candidate), context, contextSha,
         refs: refs.map(bytesOf), predecessor: previous ? bytesOf(previous) : null, kind,
         ...(pictureBook ? { pictureBookReview: pictureBook } : {}),
@@ -244,7 +248,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         return callNativeReview(step, { ...body, instructions: body.instructions + '\n' + FRAME_SWEEP_REVIEW_RULES }, kind);
       // frame-continuity-draw/v1: the page reviewer judges the same bound physical state the drawing received, with reader prose separate.
       // review-calibration/v1 alone adds only the reader-prose rule.
-      const pageRules = kind !== 'page' ? [] : pageReviewRules(authority);
+      const pageRules = kind !== 'page' ? [] : [...pageReviewRules(authority), ...(reviewError ? [reviewErrorInstruction(reviewError)] : [])];
       return callNativeReview(step, pageRules.length ? { ...body, instructions: [body.instructions, ...pageRules].join('\n') } : body, kind);
     };
     if(args.locationsRepairPreparation&&args.locationsV2RepairPreparation)engineSiteFail('local_locations_v2_preparation_changed');
@@ -602,6 +606,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(authority.landmarkReviewCatalogue ? { landmarkReviewCatalogue: authority.landmarkReviewCatalogue } : {}),
         ...(authority.frameContinuityDrawPolicy ? { frameContinuityDraw: authority.frameContinuityDrawPolicy } : {}),
         ...(authority.reviewCalibrationPolicy ? { reviewCalibration: authority.reviewCalibrationPolicy } : {}),
+        ...(authority.reviewErrorRecoveryPolicy ? { reviewErrorRecovery: authority.reviewErrorRecoveryPolicy } : {}),
         ...(landmarkReview ? { landmarkReviewContinuation: { pageNumber: landmarkReview.pageNumber, candidateSha: landmarkReview.candidateSha } } : {}),
         ...(frameReview ? { frameReviewContinuation: { pageNumber: frameReview.pageNumber, candidateSha: frameReview.candidateSha } } : {}),
         ...(sweepHold ? { frameSweep: { held: sweepHold, load: runtime.load, async restore(candidate) {

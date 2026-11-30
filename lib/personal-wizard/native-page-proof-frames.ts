@@ -11,6 +11,7 @@ import { PICTURE_BOOK_REVIEW, PICTURE_BOOK_SCALE_REVIEW, PICTURE_BOOK_SPARSE_LAN
 import { nativePageProofSteps, NATIVE_BOOK_FRAMES, NATIVE_BOOK_PAGE_ATTEMPTS, NATIVE_BOOK_REVIEW_REASKS } from './native-page-proof';
 import { FRAME_CONTINUITY_DRAW } from './frame-continuity-draw-policy';
 import { REVIEW_CALIBRATION } from './review-calibration-policy';
+import { REVIEW_ERROR_RECOVERY } from './review-error-recovery-policy';
 type Input=Pick<Parameters<typeof illustrateReviewedAudition>[0],
   'book'|'rawReview'|'texts'|'current'|'child'|'companion'|'companionDescription'|'render'|'judge'|'identity'|'check'|'save'|'progress'|'reuseSheets'|'typedCorrections'>&{pages:readonly number[]};
 const fail=(code:string):never=>{throw Object.assign(new Error(code),{code});};
@@ -28,7 +29,7 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE; landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
-  frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION;
+  frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold},
   terminalRender=false,resumePages?:Partial<Record<number,SavedPage>>,spentReviewReasks=0){
   const pages=[...args.pages],allowed=new Set(nativePageProofSteps(pages,attempts,options.reviewReask===true)),used=new Set<string>();
@@ -89,14 +90,16 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE; landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
-  frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION;
+  frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
   replayLandmarkFrames?: true;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold }){
   if(!args)fail('page_proof_scope');
-  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,replayLandmarkFrames,...base}=args;
+  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,replayLandmarkFrames,...base}=args;
   if (frameContinuityDraw !== undefined && (frameContinuityDraw !== FRAME_CONTINUITY_DRAW || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
     fail('page_proof_scope');
   if (reviewCalibration !== undefined && (reviewCalibration !== REVIEW_CALIBRATION || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
+    fail('page_proof_scope');
+  if (reviewErrorRecovery !== undefined && (reviewErrorRecovery !== REVIEW_ERROR_RECOVERY || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
     fail('page_proof_scope');
   if (savedPageRecovery !== undefined && (savedPageRecovery !== SAVED_PAGE_RECOVERY || pageRetryPolicy !== BOUND_PAGE_RETRY_POLICY))
     fail('page_proof_scope');
@@ -136,7 +139,7 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   if(resumePages&&(Object.keys(resumePages).map(Number).sort((a,b)=>a-b).some((n,i)=>n!==i)||Object.values(resumePages).some(p=>!p||p.status!=='qa_supported')))fail('page_proof_scope');
   return fencedFrames(base,pageRetryPolicy ? 2 : NATIVE_BOOK_PAGE_ATTEMPTS,{reviewReask:true,pictureBookReview,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,
     ...(pageRedraw?{pageRedraw}:{}), coverCameraRecovery, coverContinuation, landmarkReviewCatalogue, landmarkReviewContinuation, frameReviewContinuation, frameSweep,
-    ...(frameContinuityDraw?{frameContinuityDraw}:{}), ...(reviewCalibration?{reviewCalibration}:{})},true,
+    ...(frameContinuityDraw?{frameContinuityDraw}:{}), ...(reviewCalibration?{reviewCalibration}:{}), ...(reviewErrorRecovery?{reviewErrorRecovery}:{})},true,
     resumePages,spentReviewReasks);
 }
 /**
