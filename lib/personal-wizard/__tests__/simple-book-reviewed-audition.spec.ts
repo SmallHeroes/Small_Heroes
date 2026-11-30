@@ -3545,8 +3545,10 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       audition_review_issue_coverage: (reply: any) => ({ ...reply, checks: reply.checks.map((c: any, i: number) => i === 0
         ? { ...c, verdict: 'pass', issues: [issue('detail', 'scene_plan', 'A pass that still lists an issue.')] } : c) }),
     } as const;
-    const errorRecoveryRun = async (policy: boolean, broken: Partial<Record<string, (reply: any) => unknown>>, extra: Record<string, unknown> = {}) => {
+    const errorRecoveryRun = async (policy: boolean, broken: Partial<Record<string, (reply: any) => unknown>>,
+      options: Record<string, unknown> | ((input: Awaited<ReturnType<typeof proofInput>>['input']) => Record<string, unknown>) = {}) => {
       const run = await proofInput(within, BOOK), judge = run.input.judge;
+      const extra = typeof options === 'function' ? options(run.input) : options;
       const error = await runNativeBookFrames({ ...run.input, ...recoveryOptions, ...(policy ? { reviewErrorRecovery: REVIEW_ERROR_RECOVERY } : {}),
         judge: async (...a: Parameters<typeof judge>) => {
           const reply = await judge(...a);
@@ -3644,6 +3646,16 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         expect(redrawn.error).toBeNull();
         expect(redrawn.page2!.chosen.attempt).toBe(1);
         expect(redrawn.page2!.chosen.candidate.imageSha).not.toBe(redrawn.page2!.attempts[0].candidate!.imageSha);
+        // Codex HOLD F6: the same redraw returning the held bytes is not a new image; the finding stands and the book stops here.
+        const same = await errorRecoveryRun(true, { page_2_0_qa: breakFirst }, input => ({ pageRedraw: PAGE_REDRAW_RECOVERY,
+          render: async (...a: Parameters<typeof input.render>) => {
+            const returned = await input.render(...a);
+            return a[0] === 'page_2_1' ? { ...returned, imageSha: image('page_2_0').imageSha } : returned;
+          } }));
+        expect(same.error).toBe('audition_saved_page_held');
+        expect(same.calls.map(([step]) => step)).toEqual(['page_2_0_qa']);
+        expect(same.hold).toMatchObject({ pageNumber: 2, attempts: 2, reason: 'protected_finding', candidateSha: image('page_2_0').imageSha });
+        expect(same.draws).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1']);
       }
     });
 
@@ -4003,6 +4015,39 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(model.status).toBe('qa_supported_audition');
       expect(judged(h).filter(step => step.startsWith('page_2_'))).toEqual([frame + '_qa', frame + '_qa2', redraw + '_qa']);
       expect(h.saved.get('page_retry_2')).toMatchObject({ redraw: { reason: 'no_confirmed_defect' } });
+    });
+
+    // Codex HOLD F6: a fresh redraw that returns the held parent's exact bytes is no new image. It earns no second review or
+    // identity measurement; the parent's own reason and finding stand, and the returned render stays the consumed second attempt.
+    it.each(['identity', 'protected_finding', 'no_confirmed_defect'] as const)('a redraw returning the held bytes (%s) is never re-judged and parks with its original reason', async reason => {
+      const { h, input } = await proofInput(within, BOOK);
+      const measured: string[] = [];
+      let requirement = '';
+      const error = await runNativeBookFrames({ ...input, ...redrawOptions,
+        render: async (...a: Parameters<typeof input.render>) => {
+          const returned = await input.render(...a);
+          return a[0] === redraw ? { ...returned, imageSha: image(frame).imageSha } : returned;
+        },
+        identity: async (...a: Parameters<typeof input.identity>) => {
+          measured.push(a[0]);
+          return reason === 'identity' && a[0] === frame + '_identity' ? identity(.69) : input.identity(...a);
+        },
+        judge: async (...a: Parameters<typeof input.judge>) => {
+          const reply = await input.judge(...a);
+          if (reason === 'protected_finding' && a[0] === frame + '_qa') {
+            requirement = (a[2] as { requirementIds: string[] }).requirementIds.find(id => id.startsWith('anatomy:'))!;
+            return protectedReply(reply, requirement);
+          }
+          return reason === 'no_confirmed_defect' && (a[0] === frame + '_qa' || a[0] === frame + '_qa2') ? findingReply(reply, 'uncertain') : reply;
+        } }).then(() => null, (e: Error & { code?: string }) => e.code ?? e.message);
+      expect(error).toBe('audition_saved_page_held');
+      expect(drawn(h)).toEqual(['page_0_0', 'page_1_0', frame, redraw]);
+      expect(judged(h).filter(step => step.startsWith('page_2_'))).toEqual(reason === 'no_confirmed_defect' ? [frame + '_qa', frame + '_qa2'] : [frame + '_qa']);
+      expect(measured).not.toContain(redraw + '_identity');
+      expect(h.saved.get('page_retry_2')).toMatchObject({ parentImageSha: image(frame).imageSha, redraw: { version: PAGE_REDRAW_RECOVERY, reason } });
+      expect(h.saved.get(SAVED_PAGE_HOLD_OUTPUT)).toMatchObject({ pageNumber: 2, attempts: 2, reason, candidateSha: image(frame).imageSha });
+      if (reason === 'protected_finding') expect((h.saved.get(SAVED_PAGE_HOLD_OUTPUT) as { requirements: string[] }).requirements).toContain(requirement);
+      expect(h.saved.has('page_2')).toBe(false);
     });
 
     it('a redraw that still fails identity saves both attempts and stops before any later frame', async () => {

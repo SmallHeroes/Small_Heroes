@@ -1,6 +1,6 @@
 import { companionScaleFromContext, withCompanionScaleReview, assessCompanionScale, scaleRenderAppendix, scaleCoverage, SCALE_IMAGE_RULES, COMPANION_SCALE_SAMPLE_GATE, type CompanionScaleAuthority, type ScaleEvidence } from './companion-scale';
 import type { SparseLandmarkEvidence } from './landmark-topology';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PAGE_REDRAW_UNCHANGED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
 import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
   sceneRelationRenderInstructions, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
@@ -1923,7 +1923,7 @@ export async function illustrateReviewedAudition(args: {
   const attemptOnce = async (phase: 'sheet' | 'page', name: string, attempt: number, prompt: string, refs: AuditionImage[],
     mode: 'book_identity' | 'book_identity_continuity' | 'book_design' | 'book_scene_edit' | 'book_scene_render' | 'book_scene_edit_v2', roles: readonly BookDesignReferenceRole[] | undefined, context: unknown, contextSha: string,
     requirementIds: string[], judgeRefs: AuditionImage[], predecessor: AuditionImage | null, landmarks?: readonly AuditionLandmark[],
-    replacedHashes?: readonly string[]): Promise<AuditionAttempt> => {
+    replacedHashes?: readonly string[], unchangedError: string = 'audition_cover_redraw_unchanged'): Promise<AuditionAttempt> => {
     args.check();
     const step = `${prefix}${phase}_${name}_${attempt}`;
     const full = prompt + materialRenderAppendix(context) + scaleRenderAppendix(context);
@@ -1934,7 +1934,7 @@ export async function illustrateReviewedAudition(args: {
     if (args.savedPageRecovery && phase === 'page' && mode === 'book_scene_edit' && rendered.value.imageSha === refs[0]?.imageSha)
       return { attempt, candidate: rendered.value, review: null, assessment: null, status: 'unavailable', error: 'audition_page_edit_unchanged' };
     if (replacedHashes?.includes(rendered.value.imageSha))
-      return { attempt, candidate: rendered.value, review: null, assessment: null, status: 'unavailable', error: 'audition_cover_redraw_unchanged' };
+      return { attempt, candidate: rendered.value, review: null, assessment: null, status: 'unavailable', error: unchangedError };
     return judgeCandidate(phase, name, attempt, rendered.value, context, contextSha, requirementIds, judgeRefs, predecessor, landmarks);
   };
   /** The judged half of an attempt (its review, then the identity measurement a page's gate needs), on a drawn candidate. */
@@ -2415,7 +2415,9 @@ export async function illustrateReviewedAudition(args: {
         const edit = correction;
         const corrected = await attemptOnce('page', String(pageNumber), 1, edit.prompt, edit.references, edit.mode, edit.roles,
           context, contextSha, checks.requirementIds, canonical, predecessor, checks.uniqueLandmarks,
-          cameraRedraw ? [first.candidate!.imageSha, ...canonical.map(ref => ref.imageSha)] : undefined);
+          // A fresh redraw must be a NEW image: the held parent's exact bytes earn no second review or identity measurement.
+          cameraRedraw ? [first.candidate!.imageSha, ...canonical.map(ref => ref.imageSha)] : redraw ? [first.candidate!.imageSha] : undefined,
+          redraw ? AUDITION_PAGE_REDRAW_UNCHANGED : undefined);
         // The meter refused the correction drawing before dispatch: nothing new exists, so the first saved frame keeps its own reason.
         if (args.savedPageRecovery && corrected.status === 'unavailable' && !corrected.candidate &&
             corrected.error === AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED)
@@ -2426,6 +2428,9 @@ export async function illustrateReviewedAudition(args: {
         if (args.savedPageRecovery) {
           if (corrected.status === 'ineligible_safety' || corrected.status === 'review_invalid') await park(corrected, 'unsafe_or_invalid');
           if (corrected.status === 'identity_unusable' || corrected.assessment && !identityPassed(corrected.identity)) await park(corrected, 'identity');
+          // The held parent came back unchanged: its own validated finding still decides, under its original reason, and the
+          // returned render stays recorded as the consumed second attempt.
+          if (redraw && corrected.error === AUDITION_PAGE_REDRAW_UNCHANGED) await park(corrected, redraw);
           if (corrected.error === 'audition_page_edit_unchanged' || corrected.error === 'audition_cover_redraw_unchanged')
             await park(corrected, 'edit_exhausted');
           if (corrected.status === 'unavailable' || corrected.status === 'review_unusable') await park(corrected, 'unusable_evidence');

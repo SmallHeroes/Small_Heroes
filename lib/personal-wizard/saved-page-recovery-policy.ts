@@ -14,6 +14,8 @@ export const AUDITION_PIXEL_OUTPUT_LIMIT = 'audition_pixel_output_limit' as cons
 export const AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED = 'audition_page_recheck_budget_exhausted' as const;
 /** The meter refused the frame's correction drawing (edit or redraw) before dispatch: the first saved frame is held, nothing more is bought. */
 export const AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED = 'audition_page_correction_budget_exhausted' as const;
+/** A page-redraw-recovery drawing returned the held parent's exact bytes: no second review, the parent's own hold reason stands. */
+export const AUDITION_PAGE_REDRAW_UNCHANGED = 'audition_page_redraw_unchanged' as const;
 export const pageReviewRetrySlot = (step: string) => /^page_[0-8]_[01]_qa$/.test(step) ? step + '2' : undefined;
 export const SAVED_PAGE_HOLD_OUTPUT = 'saved_page_hold' as const;
 export const COVER_CONTINUATION_HOLD_OUTPUT = 'cover_continuation_hold' as const;
