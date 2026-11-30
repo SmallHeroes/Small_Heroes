@@ -239,8 +239,11 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         const instructions = recheck?.action === 'review_saved' ? unavailableFrameReviewInstruction(recheck.reviewError) : FRAME_CONTINUITY_REVIEW_RULES;
         return callNativeReview(step, { ...body, instructions: `${body.instructions}\n${FRAME_SWEEP_REVIEW_RULES}\n${instructions}` }, kind);
       }
-      return callNativeReview(step, sweep && kind === 'page' && qaFrameSweepAllowsStep(sweep.pageNumber, step)
-        ? { ...body, instructions: body.instructions + '\n' + FRAME_SWEEP_REVIEW_RULES } : body, kind);
+      if (sweep && kind === 'page' && qaFrameSweepAllowsStep(sweep.pageNumber, step))
+        return callNativeReview(step, { ...body, instructions: body.instructions + '\n' + FRAME_SWEEP_REVIEW_RULES }, kind);
+      // frame-continuity-draw/v1: the page reviewer judges the same bound physical state the drawing received, with reader prose separate.
+      return callNativeReview(step, authority.frameContinuityDrawPolicy && kind === 'page'
+        ? { ...body, instructions: `${body.instructions}\n${FRAME_SWEEP_REVIEW_RULES}\n${FRAME_CONTINUITY_REVIEW_RULES}` } : body, kind);
     };
     if(args.locationsRepairPreparation&&args.locationsV2RepairPreparation)engineSiteFail('local_locations_v2_preparation_changed');
     let prepared: any = await runtime.load('prepared_source');
@@ -595,6 +598,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(authority.savedPageRecoveryPolicy ? { savedPageRecovery: authority.savedPageRecoveryPolicy } : {}),
         ...(authority.savedPageRecoveryPolicy && authority.pageRedrawRecoveryPolicy ? { pageRedraw: authority.pageRedrawRecoveryPolicy } : {}),
         ...(authority.landmarkReviewCatalogue ? { landmarkReviewCatalogue: authority.landmarkReviewCatalogue } : {}),
+        ...(authority.frameContinuityDrawPolicy ? { frameContinuityDraw: authority.frameContinuityDrawPolicy } : {}),
         ...(landmarkReview ? { landmarkReviewContinuation: { pageNumber: landmarkReview.pageNumber, candidateSha: landmarkReview.candidateSha } } : {}),
         ...(frameReview ? { frameReviewContinuation: { pageNumber: frameReview.pageNumber, candidateSha: frameReview.candidateSha } } : {}),
         ...(sweepHold ? { frameSweep: { held: sweepHold, load: runtime.load, async restore(candidate) {
@@ -612,7 +616,8 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(recovery?{exhaustedFrameEdit:recovery.edit,usedCurrentCorrection:recovery.usedCurrentCorrection}:{}),
         ...(Object.keys(resumePages).length ? { resumePages } : {}),
         check: runtime.check, render: (step, prompt, refs, mode, roles) => {
-          if (!['book_identity', 'book_design', 'book_scene_edit'].includes(mode)) engineSiteFail('engine_native_v2_not_enabled');
+          if (!['book_identity', 'book_design', 'book_scene_edit'].includes(mode) &&
+              !(mode === 'book_identity_continuity' && authority.frameContinuityDrawPolicy)) engineSiteFail('engine_native_v2_not_enabled');
           const frame = /^page_([0-8])_/.exec(step);
           const frameNumber = frame ? Number(frame[1]) : 0;
           const frameSpatial = openingState && frame && spatial?.routes.length

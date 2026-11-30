@@ -31,6 +31,7 @@ import { LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewContinuationAuthoritySchema
 import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinuationAuthoritySchema,
   frameReviewSuccessorStep, isFrameReviewSuccessorStep } from './frame-review-materiality';
 import { QA_FRAME_SWEEP_COMPLETE, qaFrameSweepAllowsStep, qaFrameSweepAuthoritySchema } from './qa-frame-sweep-policy';
+import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-draw-policy';
 import { QA_FRAME_REPAIR_COMPLETE, qaFrameRepairAllowsStep, qaFrameRepairAuthoritySchema, qaFrameRepairTargetSteps } from './qa-frame-repair-policy';
 
 export const ENGINE_SITE_PROTOCOL = 'engine-site/v1' as const;
@@ -120,6 +121,8 @@ export const engineOrderAuthoritySchema = z.object({
   landmarkReviewContinuation: landmarkReviewContinuationAuthoritySchema.optional(),
   landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
   frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: the historical page draw. */
+  frameContinuityDrawPolicy: z.literal(FRAME_CONTINUITY_DRAW).optional(),
   frameReviewContinuation: frameReviewContinuationAuthoritySchema.optional(),
   qaFrameSweep: qaFrameSweepAuthoritySchema.optional(),
   qaFrameRepair: qaFrameRepairAuthoritySchema.optional(),
@@ -211,6 +214,8 @@ export const engineOrderAuthoritySchema = z.object({
   }
   if (value.frameReviewMateriality && (!current || !value.savedPageRecoveryPolicy))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['frameReviewMateriality'], message: 'frame_review_materiality_bundle_incomplete' });
+  if (value.frameContinuityDrawPolicy && (!current || !value.savedPageRecoveryPolicy))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['frameContinuityDrawPolicy'], message: 'frame_continuity_draw_bundle_incomplete' });
   const frameReviewSlots = value.budget.steps.filter(slot => isFrameReviewSuccessorStep(slot.id));
   if (value.frameReviewContinuation) {
     const { pageNumber, historicalSteps, originalPaymentSha256 } = value.frameReviewContinuation;

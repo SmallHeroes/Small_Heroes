@@ -243,6 +243,8 @@ export type GPTImageReferenceMode =
   | 'zone_set_derived_object'
   /** Explicit personal-book roles; never infer a particular companion from reference count. */
   | 'book_identity'
+  /** frame-continuity-draw/v1: the four book_identity references plus image 5, the same place one moment earlier. Exactly five. */
+  | 'book_identity_continuity'
   /** Explicit, individually bound reference-sheet/edit roles, not full-page positions. */
   | 'book_design'
   /** Locations only: optional layout diagram and, for a focused edit, the sheet being edited. */
@@ -530,6 +532,8 @@ export const STYLE01_ZONE_SET_DERIVED_OBJECT_PREFIX = (
   '[TARGET OBJECT ANCHOR]\n'
 );
 
+const BOOK_IDENTITY_PREFIX = '[PERSONAL BOOK REFERENCE ROLES]\nImage 1: exact fictional child identity and watercolor technique. Image 2: exact selected companion identity, colors, anatomy and accessories. Image 3: canonical recurring props and supporting cast design atlas. Image 4: canonical locations and landmark topology atlas. Use only the relevant designs, never their pose, background, layout, labels or panels. Follow current scene state and camera. Never replace these with another companion.\n';
+
 function resolveReferencePrefix(
   mode: GPTImageReferenceMode,
   referenceCount: number,
@@ -562,7 +566,9 @@ function resolveReferencePrefix(
   if (mode === 'anchor_companion_from_jpg') return STYLE01_ANCHOR_COMPANION_FROM_JPG_PREFIX;
   if (mode === 'anchor_companion_from_sheet_view') return STYLE01_ANCHOR_COMPANION_FROM_SHEET_PREFIX;
   if (mode === 'zone_set_derived_object') return STYLE01_ZONE_SET_DERIVED_OBJECT_PREFIX;
-  if (mode === 'book_identity') return '[PERSONAL BOOK REFERENCE ROLES]\nImage 1: exact fictional child identity and watercolor technique. Image 2: exact selected companion identity, colors, anatomy and accessories. Image 3: canonical recurring props and supporting cast design atlas. Image 4: canonical locations and landmark topology atlas. Use only the relevant designs, never their pose, background, layout, labels or panels. Follow current scene state and camera. Never replace these with another companion.\n';
+  if (mode === 'book_identity') return BOOK_IDENTITY_PREFIX;
+  if (mode === 'book_identity_continuity') return BOOK_IDENTITY_PREFIX.replace(/\n$/, '') +
+    ` Image 5: ${BOOK_DESIGN_ROLES.scene_continuity_reference}\n`;
   if (mode === 'style02_book') return STYLE02_BOOK_REFERENCE_PREFIX;
   if (mode === 'style') return STYLE_REFERENCE_PREFIX;
   if (mode === 'companion_dual' || referenceCount >= 2) return DUAL_REFERENCE_PREFIX;
@@ -591,7 +597,11 @@ export function planGPTImageRequest(
   const sceneV2 = isSceneV2Mode(referenceMode);
   const locationSheet = referenceMode === 'book_location_sheet';
   const continuityEdit = referenceMode === 'book_scene_edit' && input.referenceRoles?.[4] === 'scene_continuity_reference';
-  const referenceCountCap = sceneV2 || continuityEdit ? SCENE_V2_MAX_REFERENCES : locationSheet ? 2 : resolved.maxReferences;
+  // The continuity draw carries exactly the four book_identity references and the same-scene image; nothing may truncate it.
+  const continuityDraw = referenceMode === 'book_identity_continuity';
+  if (continuityDraw && referenceCountRequested !== SCENE_V2_MAX_REFERENCES)
+    throw new Error('Continuity drawing requires exactly five references.');
+  const referenceCountCap = sceneV2 || continuityEdit || continuityDraw ? SCENE_V2_MAX_REFERENCES : locationSheet ? 2 : resolved.maxReferences;
   const orderedReferenceSources = references.slice(0, referenceCountCap);
   const roles = input.referenceRoles;
   const explicitRoles = referenceMode === 'book_design' || referenceMode === 'book_scene_edit' || sceneV2 || locationSheet;

@@ -1,4 +1,5 @@
 import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
+import { FRAME_CONTINUITY_DRAW } from '../frame-continuity-draw-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
 import type { SavedSheet } from '../simple-book-reviewed-audition';
 import { companionScaleAuthority } from '../companion-scale-authority';
@@ -38,7 +39,7 @@ import { nativeBookPolicy } from '../native-page-proof';
 import { SCENE_PRESERVATION_VERSION, SCENE_PRESERVATION_MODE, REFERENCE_CONTENT_VERSION, OFFLINE_CONTENT_METHOD, contentEvidenceSha } from '../scene-preservation';
 import { REVEAL_SCOPED_ATLAS_VERSION, atlasManifestEvidenceSha } from '../reveal-scoped-atlas';
 import { PREVIEW_REFERENCE_ROLES_LINE } from '../../local-story-preview';
-import { previewContinuityContext } from '../../local-preview-quality';
+import { previewContinuityContext, previewQualityContextSha } from '../../local-preview-quality';
 import { runTrialAudition, trialBookVisualQualification, trialDrawnFrames, writeTrialReader } from '../../../scripts/personal-book-e2e-trial';
 import { AuditionMeter, readAuditionGrant, auditionMeterRules, auditionRenderRule, auditionReviewRule, auditionIdentityRule, auditionJudgePayload,
   readReusedSheets, interruptedAttempts, conservativeDebitOf, rereviewAllowance, runReviewedAudition, auditionAdapters, auditionRenderPlan,
@@ -3383,6 +3384,69 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       h.args.render.mock.calls.map(([step]) => step);
     const judged = (h: Awaited<ReturnType<typeof proofInput>>['h']) =>
       h.args.judge.mock.calls.map(([step]) => step);
+
+    // frame-continuity-draw/v1. Real-shaped frame packets: pages 1-2 are one beach scene with the same sand tower and a closed bottle,
+    // page 3 is a new scene at the same tower, every other frame is a different place. The cover keeps its historical context.
+    const continuityPacket = (n: number) => {
+      const beach = n >= 1 && n <= 3, scene = n <= 2 ? 'beach_day' : n === 3 ? 'beach_night' : `place_${n}`;
+      return { pageNumber: n, sourceDigest: 'a'.repeat(64), storyboardDigest: 'b'.repeat(64),
+        visual: { page: { locationId: beach ? 'beach' : `place_${n}`, scene: 'At the tower', composition: 'wide', childAction: 'builds',
+          companionAction: 'digs', props: beach ? [{ id: 'bottle', state: 'on the sand' }, ...(n === 2 ? [{ id: 'letter', state: 'inside the bottle' }] : [])] : [] },
+          continuity: { entities: beach ? [{ id: 'bottle', kind: 'prop', currentState: { form: 'thick glass bottle', closure: 'closed' } },
+            ...(n === 2 ? [{ id: 'letter', kind: 'prop', currentState: { form: 'folded letter' } }] : []),
+            { id: 'sand_tower', kind: 'landmark', currentState: { form: 'tall cone of packed sand' } }] : [] } },
+        sequence: n === 0 ? null : { sceneId: scene, relations: n === 2 ? [{ entityId: 'letter', value: { relation: 'inside', targetId: 'bottle' } }] : [] },
+        moment: { requirements: [] } };
+    };
+    const continuityRun = async (policy: boolean) => {
+      const run = await proofInput(within, BOOK);
+      scenePackets.frame = (...a: unknown[]) => ({ context: continuityPacket(a[2] as number), render: { prompt: `PAGE ${a[2]}` } });
+      try {
+        await runNativeBookFrames({ ...run.input, ...recoveryOptions, ...(policy ? { frameContinuityDraw: FRAME_CONTINUITY_DRAW } : {}) });
+      } finally { scenePackets.frame = null; }
+      const draws = new Map(run.h.args.render.mock.calls.map(([step, prompt, refs, mode]) =>
+        [step, { prompt: prompt as string, refs: (refs as any[]).map(r => r.imageName), mode }]));
+      return { run, draws };
+    };
+
+    it('frame-continuity-draw: each story page carries its physical state; the same scene adds the earlier supported page', async () => {
+      const { run, draws } = await continuityRun(true);
+      expect(draws.get('page_0_0')).toMatchObject({ mode: 'book_identity' });
+      expect(draws.get('page_0_0')!.prompt).not.toContain('EFFECTIVE PHYSICAL FRAME STATE');
+      // Page 1: no earlier frame of its scene; it still carries its brief and the closed bottle.
+      expect(draws.get('page_1_0')).toMatchObject({ mode: 'book_identity' });
+      expect(draws.get('page_1_0')!.refs).toHaveLength(4);
+      expect(draws.get('page_1_0')!.prompt).toContain('CURRENT FRAME DRAWING BRIEF');
+      expect(draws.get('page_1_0')!.prompt).toContain('fitted cap, lid or stopper');
+      // Page 2: same scene, same tower: page 1's chosen image is image 5, and the reviewer judges the same bound state.
+      expect(draws.get('page_2_0')).toMatchObject({ mode: 'book_identity_continuity' });
+      expect(draws.get('page_2_0')!.refs).toEqual([...draws.get('page_1_0')!.refs, 'page_1_0.png']);
+      expect(draws.get('page_2_0')!.prompt).toContain('SAME-SCENE COMPARISON');
+      const judged2 = run.h.contexts.get('page_2_0_qa') as any;
+      expect(judged2.frameContinuity).toMatchObject({ comparison: { pageNumber: 1, sameInstances: ['sand_tower'] },
+        closedContainers: [{ containerId: 'bottle', visibleContents: [{ entityId: 'letter' }] }] });
+      expect((run.h.saved.get('page_2') as SavedPage).contextSha).toBe(previewQualityContextSha(judged2));
+      // Page 3: a new scene at the same tower draws fresh (no inherited view); other places carry no landmark state.
+      expect(draws.get('page_3_0')).toMatchObject({ mode: 'book_identity' });
+      expect((run.h.contexts.get('page_3_0_qa') as any).frameContinuity.comparison).toBeNull();
+      expect(draws.get('page_5_0')!.prompt).not.toContain('fitted cap');
+    });
+
+    it('frame-continuity-draw: absent, every draw, prompt and judged context is the historical one', async () => {
+      const { run, draws } = await continuityRun(false);
+      for (const [step, draw] of draws) {
+        expect(draw.mode, step).toBe('book_identity');
+        expect(draw.prompt, step).not.toContain('EFFECTIVE PHYSICAL FRAME STATE');
+      }
+      expect(run.h.contexts.get('page_2_0_qa')).not.toHaveProperty('frameContinuity');
+    });
+
+    it('frame-continuity-draw: requires saved-page recovery and never composes with a sweep', async () => {
+      const run = await proofInput(within, BOOK);
+      await expect(runNativeBookFrames({ ...run.input, ...retryOptions, frameContinuityDraw: FRAME_CONTINUITY_DRAW })).rejects.toThrow('page_proof_scope');
+      await expect(runNativeBookFrames({ ...run.input, ...recoveryOptions, frameContinuityDraw: 'frame-continuity-draw/v0' as any })).rejects.toThrow('page_proof_scope');
+      expect(run.h.args.render).not.toHaveBeenCalled();
+    });
 
     it.each(['repair', 'unusable'] as const)('recovers the saved page with a new catalogue and handles %s', async scenario => {
       const original = await proofInput(within, BOOK);

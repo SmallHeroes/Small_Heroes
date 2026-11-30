@@ -29,6 +29,7 @@ import { PICTURE_BOOK_REVIEW, PICTURE_BOOK_SCALE_REVIEW, PICTURE_BOOK_SPARSE_LAN
 import type { AuditionImage } from './simple-book-illustrations';
 import { AUDITION_FRAME_SWEEP_REVIEW_FILTERED, FRAME_ART_LETTERING, frameDrawingBrief, frameSweepDrawKey, frameSweepImageSchema, frameSweepRowKey, frameSweepRowSchema,
   frameSweepRowsSchema, type FrameSweepRow } from './frame-review-sweep';
+import { FRAME_CONTINUITY_DRAW, frameContinuityDraw, type ContinuityCandidate } from './frame-continuity-draw';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
 import type { BookDesignReferenceRole } from '../generate-image';
 import type { PersonalWizardOptions } from './options';
@@ -1213,7 +1214,7 @@ function closedAttempts(list: readonly AuditionAttempt[] | undefined, limit: num
 type Judge = (step: string, candidate: AuditionImage, context: unknown, contextSha: string, refs: AuditionImage[],
   predecessor: AuditionImage | null, kind: 'sheet' | 'page', focus?: readonly string[]) => Promise<unknown>;
 type SavedPageRecovery = { version: typeof SAVED_PAGE_RECOVERY; canReask: () => boolean; redraw?: typeof PAGE_REDRAW_RECOVERY };
-type Render = (step: string, prompt: string, refs: AuditionImage[], mode: 'book_identity' | 'book_design' | 'book_scene_edit' | 'book_scene_render' | 'book_scene_edit_v2', roles?: readonly BookDesignReferenceRole[]) => Promise<AuditionImage>;
+type Render = (step: string, prompt: string, refs: AuditionImage[], mode: 'book_identity' | 'book_identity_continuity' | 'book_design' | 'book_scene_edit' | 'book_scene_render' | 'book_scene_edit_v2', roles?: readonly BookDesignReferenceRole[]) => Promise<AuditionImage>;
 /** native-cde-book/v2 opt-in input. Only the offline proof mode exists: real atlas mappings and content evidence need their own qualified source. */
 export type ScenePreservationRun = { version: typeof SCENE_PRESERVATION_VERSION; mode: typeof SCENE_PRESERVATION_MODE;
   atlases: { entities: { bytes: Buffer; manifest: unknown } | null; locations: { bytes: Buffer; manifest: unknown } };
@@ -1682,6 +1683,8 @@ export async function illustrateReviewedAudition(args: {
   pageRetryPolicy?: typeof BOUND_PAGE_RETRY_POLICY;
   savedPageRecovery?: SavedPageRecovery;
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE;
+  /** Opt-in (hosted QA spend policy): each page draw carries its frame brief, physical state and same-scene earlier page. */
+  frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW;
   landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
@@ -1739,6 +1742,9 @@ export async function illustrateReviewedAudition(args: {
       args.sample || !args.frameReviewContinuation || args.coverContinuation || sweep.held.reason !== 'edit_exhausted' ||
       sweep.held.pageNumber <= args.frameReviewContinuation.pageNumber || sweep.held.attempts !== 2 || !sweep.held.candidateSha))
     fail('audition_frame_sweep_scope');
+  if (args.frameContinuityDraw !== undefined && (args.frameContinuityDraw !== FRAME_CONTINUITY_DRAW || !args.pageRetryPolicy ||
+      !args.savedPageRecovery || sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
+    fail('audition_frame_continuity_draw_scope');
   if (freshCohort && (freshCohort !== AUDITION_FRESH_COHORT_VERSION || args.resume || args.sample || diagnostic || calibration ||
       args.anatomyRecovery || args.pageAttempts !== 1 || !args.structuralAnatomy || args.localAnatomyRepair)) fail('audition_fresh_cohort_scope');
   if (args.referenceQualification !== undefined && args.referenceQualification !== REFERENCE_QUALIFICATION_VERSION) fail('audition_reference_contract');
@@ -1840,7 +1846,7 @@ export async function illustrateReviewedAudition(args: {
       fail('audition_rereview_binding');
   } else args.save('audition_sheet_designs', { policy, designs });
   const attemptOnce = async (phase: 'sheet' | 'page', name: string, attempt: number, prompt: string, refs: AuditionImage[],
-    mode: 'book_identity' | 'book_design' | 'book_scene_edit' | 'book_scene_render' | 'book_scene_edit_v2', roles: readonly BookDesignReferenceRole[] | undefined, context: unknown, contextSha: string,
+    mode: 'book_identity' | 'book_identity_continuity' | 'book_design' | 'book_scene_edit' | 'book_scene_render' | 'book_scene_edit_v2', roles: readonly BookDesignReferenceRole[] | undefined, context: unknown, contextSha: string,
     requirementIds: string[], judgeRefs: AuditionImage[], predecessor: AuditionImage | null, landmarks?: readonly AuditionLandmark[],
     replacedHashes?: readonly string[]): Promise<AuditionAttempt> => {
     args.check();
@@ -2089,6 +2095,8 @@ export async function illustrateReviewedAudition(args: {
   const diagnosticCandidates = new Map<number, AuditionImage>();
   const sweepRows = new Map<number, FrameSweepRow>();
   const sweepCached = new Map<number, FrameSweepRow>();
+  /** frame-continuity-draw/v1: each page's judged context in THIS run, for a later page's same-scene comparison. */
+  const judgedContexts = new Map<number, unknown>();
   const drawSweepTail = async (sweep: FrameSweepControl) => {
     if (!sweepRows.has(sweep.held.pageNumber)) fail('audition_frame_sweep_parent');
     for (const n of order.filter(page => page > sweep.held.pageNumber)) {
@@ -2164,10 +2172,22 @@ export async function illustrateReviewedAudition(args: {
       checks: auditionPageChecks(args.book, pageNumber, args.companionDescription, LANDMARK_DESIGN_HEAD_VERSION, args.current.locationsOpeningState), child: args.child, companion: args.companion,
       predecessor, previous: predecessor && previous && sceneFrames.has(pageNumber - 1) ? { ...sceneFrames.get(pageNumber - 1)!, page: previous } : null,
       topology: topology! }) : null;
-    const { context, contextSha, checks, renderChecks = checks } = auditionPageContext(args.book, packet.context, pageNumber, args.companionDescription,
+    const framed = auditionPageContext(args.book, packet.context, pageNumber, args.companionDescription,
       scene ? scene.judgeRefs : canonical, refs, predecessor, calibration || topology ? LANDMARK_DESIGN_HEAD_VERSION : undefined, topology, args.structuralAnatomy,
       scene ? { record: scene.record, referenceRoles: scene.judgeRoles } : undefined, args.current.locationsOpeningState,
       pageNumber >= (args.landmarkReviewContinuation?.pageNumber ?? 0) ? args.landmarkReviewCatalogue : undefined);
+    // frame-continuity-draw/v1 (story pages): drawing and review share one context that binds the frame's physical state and, when an
+    // earlier supported page of the same scene shows the same landmark instances, that page. The cover keeps its historical context.
+    const continuity = args.frameContinuityDraw && pageNumber >= 1 ? frameContinuityDraw(framed.context, pages.flatMap(page => {
+      const judged = judgedContexts.get(page.pageNumber);
+      return judged && page.pageNumber < pageNumber && page.chosen.candidate ? [{ pageNumber: page.pageNumber, status: page.status,
+        image: page.chosen.candidate, context: judged, contextSha: page.contextSha } satisfies ContinuityCandidate] : [];
+    })) : null;
+    const { checks, renderChecks = checks } = framed;
+    const context = continuity?.context ?? framed.context, contextSha = continuity?.contextSha ?? framed.contextSha;
+    judgedContexts.set(pageNumber, context);
+    const pageRefs = continuity?.reference ? [...canonical, continuity.reference] : canonical;
+    const pageMode = continuity?.reference ? 'book_identity_continuity' as const : 'book_identity' as const;
     if (scene) {
       sceneFrames.set(pageNumber, { projection: scene.projection, context, contextSha, checks });
       args.save(`scene_frame_${pageNumber}`, { version: SCENE_PRESERVATION_VERSION, record: scene.record, recordDigest: recordDigest(scene.record),
@@ -2265,7 +2285,8 @@ export async function illustrateReviewedAudition(args: {
     }
     // RSM-1: the page's closed paid attempts first; its next attempt continues after them, inside the same ceiling.
     const attempts = closedAttempts(closed, pageAttempts);
-    const base = `${packet.render.prompt}${suffix}\n${pageChecksPrompt(renderChecks, refs)}${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}`;
+    const base = `${packet.render.prompt}${suffix}\n${pageChecksPrompt(renderChecks, refs)}${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}` +
+      (continuity ? '\n' + continuity.prompt : '');
     const diagnoses: NonNullable<SavedPage['recovery']>['diagnoses'] = [];
     if (args.pageRetryPolicy) {
       const holdEvidence = (outcome: AuditionAttempt, reason: SavedPageHold['reason'], correctionBudgetExhausted = false) => {
@@ -2286,7 +2307,7 @@ export async function illustrateReviewedAudition(args: {
         await args.save(name, holdEvidence(outcome, reason, correctionBudgetExhausted));
         fail('audition_saved_page_held');
       };
-      const first = await attemptOnce('page', String(pageNumber), 0, base, canonical, 'book_identity', undefined,
+      const first = await attemptOnce('page', String(pageNumber), 0, base, pageRefs, pageMode, undefined,
         context, contextSha, checks.requirementIds, canonical, predecessor, checks.uniqueLandmarks);
       attempts.push(first); report('page', String(pageNumber), first);
       if (args.savedPageRecovery && (first.status === 'review_unusable' || first.status === 'unavailable'))
@@ -2310,8 +2331,8 @@ export async function illustrateReviewedAudition(args: {
         ...(redraw ? { redraw: { version: PAGE_REDRAW_RECOVERY, reason: redraw } } : {}) });
       if (args.savedPageRecovery && plan.decision.action === 'hold' && !redraw) await park(first, plan.decision.reason);
       const correction = cameraRedraw ? { mode: 'book_identity' as const,
-        prompt: coverCameraRedrawPrompt(base, first), references: canonical, roles: undefined } : plan.render ?? (redraw ? { mode: 'book_identity' as const,
-        prompt: base + auditionCorrections(first, 'page', TYPED_PAGE_CORRECTION_VERSION), references: canonical, roles: undefined } : null);
+        prompt: coverCameraRedrawPrompt(base, first), references: canonical, roles: undefined } : plan.render ?? (redraw ? { mode: pageMode,
+        prompt: base + auditionCorrections(first, 'page', TYPED_PAGE_CORRECTION_VERSION), references: pageRefs, roles: undefined } : null);
       if (correction) {
         const edit = correction;
         const corrected = await attemptOnce('page', String(pageNumber), 1, edit.prompt, edit.references, edit.mode, edit.roles,

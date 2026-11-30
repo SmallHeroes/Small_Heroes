@@ -23,6 +23,7 @@ import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, PAGE_REDRAW_RECOVERY, SAVED_
 import { ReviewedAuditionError } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { EngineSiteError } from '../contract';
 import { NARRATION_RETRY_POLICY } from '../narration-retry-policy';
+import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-draw-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { hash } from './fixtures';
 
@@ -301,6 +302,42 @@ describe('page redraw opt-in reaches the native page runner', () => {
       const f = await fixture('pass', 'pass', { policy });
       await expect(f.run()).rejects.toBe(handoffBoundary);
       expect(stages.pages.mock.calls.slice(-1)[0][0].pageRedraw).toBe(expected);
+    }
+  });
+});
+
+describe('frame continuity draw opt-in reaches the native page runner', () => {
+  const withContinuity = () => engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
+    savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, frameContinuityDrawPolicy: FRAME_CONTINUITY_DRAW } });
+  it('carries frame-continuity-draw/v1 only with saved-page recovery, under the QA queue scope, with no new slots', async () => {
+    const policy = withContinuity();
+    const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
+    expect(a).toMatchObject({ savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, frameContinuityDrawPolicy: FRAME_CONTINUITY_DRAW });
+    expect(engineOrderSteps(policy)).toEqual(engineOrderSteps(newPolicy));
+    expect(engineOrderAuthoritySchema.safeParse({ ...a, savedPageRecoveryPolicy: undefined }).success).toBe(false);
+    const env = { ...activate, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake', GENERATION_SECRET: 'synthetic-only',
+      VERCEL_DEPLOYMENT_ID: 'dpl_synthetic' };
+    expect(configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(policy) })).toEqual(policy);
+    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...policy,
+      engineProfile: { ...policy.engineProfile, savedPageRecoveryPolicy: undefined } }) })).toThrow('engine_frame_continuity_draw_scope_required');
+    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...policy, qaWorkerDispatch: undefined }) })).toThrow();
+    for (const [chosen, expected] of [[policy, FRAME_CONTINUITY_DRAW], [newPolicy, undefined]] as const) {
+      const f = await fixture('pass', 'pass', { policy: chosen });
+      await expect(f.run()).rejects.toBe(handoffBoundary);
+      expect(stages.pages.mock.calls.slice(-1)[0][0].frameContinuityDraw).toBe(expected);
+    }
+  });
+  it('lets the continuity draw mode reach the image call only under the policy', async () => {
+    for (const [chosen, allowed] of [[withContinuity(), true], [newPolicy, false]] as const) {
+      const f = await fixture('pass', 'pass', { policy: chosen });
+      await expect(f.run()).rejects.toBe(handoffBoundary);
+      const render = stages.pages.mock.calls.slice(-1)[0][0].render as (step: string, prompt: string, refs: unknown[], mode: string) => Promise<unknown>;
+      const refs = [f.image(f.child, 'reference_child'), f.image(f.companion, 'reference_companion')];
+      // The recipe's mode guard throws synchronously; a promise wrapper reads both outcomes alike.
+      const code = await Promise.resolve().then(() => render('page_2_0', 'Synthetic continuity prompt.', refs, 'book_identity_continuity')).then(() => null,
+        (e: Error & { code?: string }) => e.code ?? e.message);
+      if (allowed) expect(code).not.toBe('engine_native_v2_not_enabled');
+      else expect(code).toBe('engine_native_v2_not_enabled');
     }
   });
 });
