@@ -1291,8 +1291,16 @@ export async function judgeReviewedAuditionCandidate(a: { phase: 'sheet' | 'page
   // prompt). A second unusable answer ends the run exactly as before.
   // review-error-recovery/v1: the re-ask names the validation error, a reading with an unverified landmark inventory also earns it, and a
   // usable first reading is kept when the re-ask brings nothing usable.
+  // A same-image re-ask may only replace a reading whose sole blockers are its own unverified-landmark findings. Any validated material
+  // finding (safety, invalid citation, identity, anatomy, story, scale, a cited landmark) keeps the first reading and its own path.
+  // With an unusable inventory no inventory count exists, so the only derived uncertain landmark findings are the unverified ones;
+  // a reviewer-cited landmark issue is not derived and keeps the first reading.
+  const unverifiedLandmark = (f: AuditionFinding) => f.derived === true && f.category === 'environment' && f.verdict === 'uncertain' &&
+    f.impact === 'continuity' && f.bound && f.requirement.startsWith('landmark_unique:');
+  const inventoryOnly = (assessment: AuditionAssessment) => !!assessment.landmarkReview && !assessment.safetyBlocked &&
+    !assessment.invalidCitations && assessment.findings.every(f => f.impact === 'detail' || unverifiedLandmark(f));
   const firstProblem = 'error' in outcome ? (outcome.unusable ? outcome.error : undefined)
-    : errorRecovery ? outcome.judged.assessment.landmarkReview?.unverified : undefined;
+    : errorRecovery && inventoryOnly(outcome.judged.assessment) ? outcome.judged.assessment.landmarkReview!.unverified : undefined;
   if (a.reaskUnusable && firstProblem && (!a.savedPageRecovery || a.savedPageRecovery.canReask())) {
     const first = outcome;
     reask = { firstError: firstProblem };

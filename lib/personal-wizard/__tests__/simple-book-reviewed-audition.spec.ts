@@ -3616,6 +3616,54 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(y.page2!.chosen.attempt).toBe(1);
     });
 
+    // Codex HOLD F5: a same-image re-ask may replace only a reading whose sole blockers are its own unverified landmarks.
+    it.each(['safety', 'identity', 'anatomy'] as const)('review-error-recovery: a validated %s finding keeps the first reading; a clean re-ask cannot clear it', async kind => {
+      const breakFirst = (reply: any) => {
+        const broken = answerBreaks.audition_review_landmark_inventory(reply);
+        if (kind === 'anatomy') return { ...broken, anatomy: { ...broken.anatomy,
+          actors: broken.anatomy.actors.map((actor: any, i: number) => i === 0 ? { ...actor,
+            limbs: { ...actor.limbs, condition: 'extra', visibleDistinct: 5,
+              evidence: 'Synthetic five attached limbs on a four-limbed actor.', correction: 'Restore the canonical limb count.' } } : actor) } };
+        const requirement = kind === 'safety' ? 'safety' : 'cast:child';
+        return { ...broken, checks: broken.checks.map((c: any) => c.category === kind ? { ...c, verdict: 'defect',
+          observation: `Synthetic material ${kind} defect with readable evidence.`, correction: 'Correct the visible defect.',
+          issues: [issue(kind, requirement)] } : c) };
+      };
+      const expected = kind === 'safety' ? 'unsafe_or_invalid' : 'protected_finding';
+      // A contradictory clean second answer is never requested: the first reading's own path decides.
+      const y = await errorRecoveryRun(true, { page_2_0_qa: breakFirst });
+      expect(y.calls.map(([step]) => step)).toEqual(['page_2_0_qa']);
+      expect(y.error).toBe('audition_saved_page_held');
+      expect(y.hold).toMatchObject({ pageNumber: 2, reason: expected });
+      expect(y.draws).not.toContain('page_3_0');
+      // With the redraw rule a NEW image may pass its own complete review; safety never redraws.
+      const redrawn = await errorRecoveryRun(true, { page_2_0_qa: breakFirst }, { pageRedraw: PAGE_REDRAW_RECOVERY });
+      expect(redrawn.calls.map(([step]) => step)).not.toContain('page_2_0_qa2');
+      if (kind === 'safety') expect(redrawn.hold).toMatchObject({ reason: 'unsafe_or_invalid' });
+      else {
+        expect(redrawn.error).toBeNull();
+        expect(redrawn.page2!.chosen.attempt).toBe(1);
+        expect(redrawn.page2!.chosen.candidate.imageSha).not.toBe(redrawn.page2!.attempts[0].candidate!.imageSha);
+      }
+    });
+
+    it('review-error-recovery: a reviewer-cited landmark finding keeps the first reading with that finding', async () => {
+      const cited = (reply: any) => {
+        const broken = answerBreaks.audition_review_landmark_inventory(reply);
+        return { ...broken, checks: broken.checks.map((c: any) => c.category === 'environment' ? { ...c, verdict: 'defect',
+          observation: 'Two old trees are drawn.', correction: 'Keep one old tree.',
+          issues: [issue('continuity', 'landmark_unique:old_tree', 'Two old trees are drawn.')] } : c) };
+      };
+      const y = await errorRecoveryRun(true, { page_2_0_qa: cited }, { pageRedraw: PAGE_REDRAW_RECOVERY });
+      expect(y.calls.map(([step]) => step)).not.toContain('page_2_0_qa2');
+      // The cited duplicate stays on the first image (held), and only a NEW image passes its own complete review.
+      expect(y.error).toBeNull();
+      expect(y.page2!.attempts.map(a => [a.status, a.candidate?.imageName])).toEqual([['held', 'page_2_0.png'], ['qa_supported', 'page_2_1.png']]);
+      expect(y.page2!.attempts[0].assessment!.landmarkReview).toEqual({ unverified: 'audition_review_landmark_inventory' });
+      expect(y.page2!.attempts[0].assessment!.findings).toContainEqual(expect.objectContaining({
+        requirement: 'landmark_unique:old_tree', verdict: 'defect', note: 'Two old trees are drawn.' }));
+      expect(y.page2!.attempts[0].reviewReask).toBeUndefined();
+    });
     it('review-error-recovery: an unverified inventory never hides safety, and never passes without a redraw', async () => {
       const unsafe = (reply: any) => answerBreaks.audition_review_landmark_inventory({ ...reply,
         checks: reply.checks.map((c: any) => c.category === 'safety' ? { ...c, verdict: 'defect', observation: 'Synthetic unsafe detail.',
