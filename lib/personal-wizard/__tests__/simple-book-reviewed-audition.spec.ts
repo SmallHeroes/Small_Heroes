@@ -3626,6 +3626,27 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(old.draws).not.toContain('page_2_1');
     });
 
+    // Codex F13: the cutoff's one successor must be the exact original request (the meter's exact-wire rule); only a complete answer
+    // that failed validation is re-asked with review-error-recovery's named correction.
+    it.each(['page_2_0', 'page_2_2'] as const)('review-error-recovery: an output-limit cutoff on %s is re-asked with the identical request', async frame => {
+      const cutoff = () => { throw new ReviewedAuditionError(AUDITION_PIXEL_OUTPUT_LIMIT); };
+      const ladderRun = frame === 'page_2_2';
+      const y = await errorRecoveryRun(true, { [`${frame}_qa`]: cutoff }, input => ladderRun ? { pageRedraw: PAGE_REDRAW_RECOVERY,
+        pageDelivery: PAGE_DELIVERY_LADDER, identity: async (...a: Parameters<typeof input.identity>) =>
+          /^page_2_[01]_identity$/.test(a[0]) ? identity(.69) : input.identity(...a) } : {});
+      expect(y.error).toBeNull();
+      const [first, second] = y.calls.filter(([step]) => (step as string).startsWith(frame));
+      expect([first[0], second[0]]).toEqual([`${frame}_qa`, `${frame}_qa2`]);
+      // Seven arguments, the same as the first request: no focus, no named correction.
+      expect(second).toHaveLength(7);
+      expect(second.slice(1)).toEqual(first.slice(1));
+      const page = y.page2!.attempts.find(a => a.candidate?.imageName === `${frame}.png`)!;
+      expect(page.reviewReask).toEqual({ firstError: AUDITION_PIXEL_OUTPUT_LIMIT });
+      // A complete answer with an inconsistent inventory still gets its named correction.
+      const named = await errorRecoveryRun(true, { page_2_0_qa: answerBreaks.audition_review_landmark_topology });
+      expect(named.calls[1].slice(7)).toEqual([undefined, 'audition_review_landmark_topology']);
+    });
+
     it('review-error-recovery: a non-inventory validation error is never read as unverified; two of them still end unusable', async () => {
       const breakIt = answerBreaks.audition_review_issue_coverage;
       const y = await errorRecoveryRun(true, { page_2_0_qa: breakIt, page_2_0_qa2: breakIt }, { pageRedraw: PAGE_REDRAW_RECOVERY });

@@ -11,6 +11,8 @@ import { AUDITION_PAGE_LADDER_UNCHANGED, AUDITION_PAGE_REDRAW_UNCHANGED } from '
 /** The engine's own unchanged-correction guards: the returned bytes were already drawn, so the attempt earned no review. */
 const UNCHANGED_DRAW_GUARDS = new Set<string>(['audition_page_edit_unchanged', 'audition_cover_redraw_unchanged',
   AUDITION_PAGE_REDRAW_UNCHANGED, AUDITION_PAGE_LADDER_UNCHANGED]);
+/** The guards whose drawing also refuses the canonical references' bytes (cover camera redraw, the ladder's safe redraw). */
+const REFERENCE_BOUND_GUARDS = new Set<string>(['audition_cover_redraw_unchanged', AUDITION_PAGE_LADDER_UNCHANGED]);
 import { engineSiteFail } from './contract';
 import { enginePictureBookReview } from './current-engine-policy';
 import { HOSTED_LOCATIONS_REPAIR_PARENT } from './hosted-locations-policy';
@@ -156,6 +158,21 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
   const texts = [prepared.source.manuscript.title, ...prepared.source.manuscript.pages.map((p: any) => p.text)];
   const voice = narrationVoice(context.snapshot.request.bookOptions.voiceId, context.snapshot.options.voices.map(v => v.id));
   if (context.book.voiceId !== voice.id || context.book.title !== texts[0]) engineSiteFail('engine_readmission_text_changed');
+  // The canonical references a page's corrections were bound to: the `references` of the chosen attempt's own bound review context
+  // (the same context every attempt of the page was judged in; that review wire is verified in full below).
+  const pageReferenceDigests = async (page: SavedPage) => {
+    const chosen = page.chosen, chosenStep = chosen.candidate.imageName.replace(/\.png$/, '');
+    const qaStep = nativeReviewReceiptStep(`${chosenStep}_${chosen.reviewReask && chosen.reviewReask.recoveryError === undefined ? 'qa2' : 'qa'}`,
+      landmark?.pageNumber, checkpoint.authority.frameReviewContinuation?.pageNumber);
+    const claim = checkpoint.calls[qaStep];
+    if (!claim) engineSiteFail('engine_readmission_call_missing');
+    const request = await readJson(claim.requestAssetId);
+    let judged: { contextSha?: string; context?: { references?: { imageSha?: unknown }[] } };
+    try { judged = JSON.parse(request.wire.body.input[0].content.find((part: any) => part.type === 'input_text').text); }
+    catch { engineSiteFail('engine_readmission_review_wire_changed'); }
+    if (judged.contextSha !== page.contextSha || !Array.isArray(judged.context?.references)) engineSiteFail('engine_readmission_review_wire_changed');
+    return judged.context!.references!.map(ref => ref.imageSha).filter((sha): sha is string => typeof sha === 'string');
+  };
   for (const page of final as SavedPage[]) {
     if (context.book.pages[page.pageNumber].text !== texts[page.pageNumber] || context.book.pages[page.pageNumber].image.sha256 !== page.chosen.candidate.imageSha)
       engineSiteFail('engine_readmission_reader_changed');
@@ -174,9 +191,12 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       if (!attempt.review) {
         // Codex F9: a correction drawing whose bound receipt returned bytes already drawn for this page is recorded unreviewed by the
         // engine's own unchanged guard. It stays counted, buys no review, and can never be the chosen image.
+        // Codex F14: the guard compares against the digests bound to THAT correction: earlier drawings, plus the canonical references
+        // for the cover camera redraw and the ladder's safe redraw (read from the page's own bound review context).
         const earlier = page.attempts.filter(a => a.attempt < attempt.attempt).map(a => a.candidate?.imageSha);
+        const bound = REFERENCE_BOUND_GUARDS.has(attempt.error ?? '') ? [...earlier, ...await pageReferenceDigests(page)] : earlier;
         const unchangedGuard = UNCHANGED_DRAW_GUARDS.has(attempt.error ?? '') && attempt.status === 'unavailable' &&
-          earlier.includes(attempt.candidate.imageSha) && !checkpoint.calls[`${step}_qa`];
+          bound.includes(attempt.candidate.imageSha) && !checkpoint.calls[`${step}_qa`] && !checkpoint.calls[`${step}_identity`];
         // page-delivery-ladder/v1: a non-chosen attempt whose bought review never became usable is re-derived by the engine replay above
         // from its own wire-bound receipts; the delivered page's chosen image keeps the complete review and identity evidence below.
         const unusableReview = !!checkpoint.authority.pageDeliveryPolicy && attempt.status === 'review_unusable' && !!checkpoint.calls[`${step}_qa`];

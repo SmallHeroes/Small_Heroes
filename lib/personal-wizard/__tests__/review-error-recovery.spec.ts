@@ -18,7 +18,6 @@ describe('review-error-recovery/v1 policy', () => {
     ['audition_review_landmark_topology', 'inconsistent structured landmark topology'],
     ['audition_review_landmark_inventory', 'landmark inventory consistency'],
     ['audition_review_issue_coverage', 'verdict did not match its issues'],
-    ['audition_pixel_output_limit', 'cut off at the output limit'],
     ['audition_attempt_failed', 'could not be parsed'],
   ])('names what %s failed and keeps the verdict open', (code, detail) => {
     const text = reviewErrorInstruction(code);
@@ -26,6 +25,10 @@ describe('review-error-recovery/v1 policy', () => {
     expect(text).toContain('Re-examine the supplied original pixels');
     expect(text).toContain('A real visual failure, uncertainty or safety concern still belongs in the new review.');
     expect(text).not.toMatch(/\bpass\b(?! has no issues)/);
+  });
+
+  it('has no wording for an output-limit cutoff: that re-ask is always the exact original request (Codex F13)', () => {
+    expect(reviewErrorInstruction('audition_pixel_output_limit')).not.toContain('output limit');
   });
 
   it('states that the count is not established', () => {

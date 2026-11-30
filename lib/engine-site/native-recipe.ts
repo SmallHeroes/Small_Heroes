@@ -1,5 +1,5 @@
 import 'server-only';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT, NATIVE_RESIDUAL_REPORT, PAGE_DELIVERY_LADDER, pageLadderHoldSchema, SAVED_PAGE_HOLD_OUTPUT, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT, NATIVE_RESIDUAL_REPORT, PAGE_DELIVERY_LADDER, pageLadderHoldSchema, SAVED_PAGE_HOLD_OUTPUT, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { nativePlanningAuthority } from './landmark-review-continuation-record';
 import { APPEARANCE_REPLACEMENTS } from './appearance-continuation-policy';
 import { readFileSync } from 'fs';
@@ -233,7 +233,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     const judged = async (step: string, candidate: AuditionImage, context: unknown, contextSha: string, refs: AuditionImage[],
       previous: AuditionImage | null, kind: 'sheet' | 'page', focus?: readonly string[], reviewError?: string) => {
       // review-error-recovery/v1 only: the one re-ask of an unusable page answer names the validation error it failed.
-      if (reviewError !== undefined && (kind !== 'page' || !authority.reviewErrorRecoveryPolicy || !step.endsWith('_qa2') || frameRepair || sweep))
+      // An output-limit cutoff's successor must be the exact original request (Codex F13), so it never carries a correction.
+      if (reviewError !== undefined && (kind !== 'page' || !authority.reviewErrorRecoveryPolicy || !step.endsWith('_qa2') || frameRepair || sweep ||
+          reviewError === AUDITION_PIXEL_OUTPUT_LIMIT))
         engineSiteFail('engine_review_error_recovery_scope');
       const body = await auditionJudgePayload({ candidate, candidateBytes: bytesOf(candidate), context, contextSha,
         refs: refs.map(bytesOf), predecessor: previous ? bytesOf(previous) : null, kind,

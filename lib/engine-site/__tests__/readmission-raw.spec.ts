@@ -47,7 +47,9 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
   narrationFailure?: { page: number; retried: boolean; status?: number; receipt?: 'other_wire' | 'malformed' | TransientReceiptVariant;
     retryReceipt?: SuccessReceiptVariant }, savedSuccess?: { page: number; receipt: SuccessReceiptVariant },
   /** Codex F9: page 2 = a reviewed first drawing, an unreviewed second drawing (identical or changed bytes), and a reviewed chosen third. */
-  page2?: 'unchanged_second' | 'changed_second') {
+  page2?: 'unchanged_second' | 'changed_second' | 'cover_reference_second' | 'cover_unrelated_second') {
+  const cover = page2 === 'cover_reference_second' || page2 === 'cover_unrelated_second';
+  const companionPng = Buffer.from('synthetic companion reference bytes'), companionSha = assetBytesSha256(companionPng);
   const policy = JSON.parse(syntheticEngineActivationEnv().ENGINE_SITE_SPEND_POLICY!);
   if (cutoff || narrationFailure) policy.engineProfile = { version: ENGINE_CURRENT_CUSTOMER_V9, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
     imageModelPolicy: { version: ENGINE_IMAGE26_POLICY, model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
@@ -88,15 +90,18 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
     maxRetries: 0, apiKey: 'SYNTHETIC_REPLAY', fetchImpl: async () => new Response(JSON.stringify(identityRaw)) });
   for (let n=0;n<9;n++) {
     const attempts: any[] = [];
-    for (let a=0;a<(blocked && n===0 ? 2 : page2 && n===2 ? 3 : 1);a++) {
+    const variantPage = cover ? n === 0 : !!page2 && n === 2;
+    for (let a=0;a<(blocked && n===0 ? 2 : variantPage ? (cover ? 2 : 3) : 1);a++) {
       const step = `page_${n}_${a}`, excluded = blocked && n===0 && a===0;
-      if (page2 && n === 2 && a === 1) {
-        // The bound draw receipt returned bytes: identical to the first drawing (the guard's case) or changed (must be refused).
-        const bytes = page2 === 'unchanged_second' ? png : Buffer.from('synthetic changed bytes'), sha = assetBytesSha256(bytes), u = { input_tokens: 100, output_tokens: 100 };
+      if (variantPage && a === 1) {
+        // The bound draw receipt returned bytes: identical to the first drawing or (cover camera) to a bound canonical reference
+        // (the guard's cases), or changed / unrelated (must be refused).
+        const bytes = page2 === 'unchanged_second' ? png : page2 === 'cover_reference_second' ? companionPng : Buffer.from('synthetic changed bytes');
+        const sha = assetBytesSha256(bytes), u = { input_tokens: 100, output_tokens: 100 };
         await record(step, { usable: true, model: cp.authority.imageModelPolicy?.model ?? 'gpt-image-2', output: { b64: bytes.toString('base64'), imageSha: sha },
           raw: { data: [{ b64_json: bytes.toString('base64') }], usage: u }, estimatedMicroUsd: auditionUsageCost(u, 'image') });
         attempts.push({ attempt: 1, candidate: { imageName: `${step}.png`, imageSha: sha }, review: null, assessment: null,
-          status: 'unavailable', error: 'audition_page_redraw_unchanged' });
+          status: 'unavailable', error: cover ? 'audition_cover_redraw_unchanged' : 'audition_page_redraw_unchanged' });
         continue;
       }
       const rawReview = { candidateSha: imageSha, contextSha: canonicalHash(n), landmarkInventory: { objects: [], landmarks: [] },
@@ -104,13 +109,14 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
           observation: whitespace ? ' pose ok ' : 'pose ok', correction: excluded ? 'Correct the marked synthetic issue' : '', issues: excluded && category === (blocked === 'citation' ? 'identity' : 'safety')
             ? [{ impact: blocked === 'citation' ? 'identity' : 'safety', requirement: 'unknown_requirement', note: 'Synthetic excluded first attempt' }] : [] })) };
       const { review, assessment } = assessAuditionReview(rawReview, imageSha, canonicalHash(n), [], []);
-      const attempt = { ...(page2 && n === 2 ? { attempt: a } : {}), candidate: { imageName: `${step}.png`, imageSha }, review, assessment,
+      const attempt = { ...(variantPage ? { attempt: a } : {}), candidate: { imageName: `${step}.png`, imageSha }, review, assessment,
         ...(excluded ? {} : { identity: measured }) }; attempts.push(attempt);
       const usage = { input_tokens: 100, output_tokens: 100 };
       await record(step, { usable: true, model: cp.authority.imageModelPolicy?.model ?? 'gpt-image-2', output: { b64, imageSha }, raw: { data: [{ b64_json: b64 }], usage }, estimatedMicroUsd: auditionUsageCost(usage, 'image') });
       const qaStep = `${step}_qa`;
       const qaWire = { version: 'engine-site-responses/v1', body: { input: [{ content: [{ type: 'input_text',
-        text: JSON.stringify({ candidateSha: imageSha, contextSha: canonicalHash(n), context: { requirementIds: [], checks: { uniqueLandmarks: [] } } }),
+        text: JSON.stringify({ candidateSha: imageSha, contextSha: canonicalHash(n), context: { requirementIds: [], checks: { uniqueLandmarks: [] },
+          ...(cover && n === 0 ? { references: [{ imageName: 'reference_child.png', imageSha }, { imageName: 'reference_companion.png', imageSha: companionSha }] } : {}) } }),
       }] }] } };
       const repaired = cutoff === 'page' && n === 2;
       if (repaired) {
@@ -126,7 +132,8 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
         await record(`${step}_identity`, { usable: true, raw: identityRaw, output: measured, estimatedMicroUsd: auditionUsageCost(usage, 'identity') }, wire);
       }
     }
-    pages.push({ pageNumber: n, context: {}, contextSha: canonicalHash(n), attempts, chosen: attempts[attempts.length - 1] });
+    // A guarded cover keeps its first, fully reviewed drawing as the chosen image.
+    pages.push({ pageNumber: n, context: {}, contextSha: canonicalHash(n), attempts, chosen: cover && n === 0 ? attempts[0] : attempts[attempts.length - 1] });
     const plan = prepareEngineNarration(cp.authority, prepareNarrationWire(n, texts[n], voice), { key: () => { throw Error('forbidden'); }, fetch: async () => { throw Error('forbidden'); } });
     // A live-shaped success: the transport's full receipt (2xx, reported usage, request id, MP3 type, the exact bytes and their price).
     const audio = Buffer.from('synthetic admitted audio bytes '.repeat(40)), audioSha256 = assetBytesSha256(audio), characters = (plan.wire as any).narration.body.text.length;
@@ -306,6 +313,16 @@ describe('Q5/Q11 actual raw-evidence admission (producer/compiler boundary isola
     expect(admitted[2].attempts).toHaveLength(3);
     const changed = await fixture(false, false, undefined, undefined, undefined, 'changed_second');
     await expect(admitEngineBookEvidence(changed.db, changed.storage, changed.context)).rejects.toThrow('engine_readmission_call_missing');
+  }, 120_000);
+  // Codex F14: the cover camera guard also refuses the bytes of a bound canonical reference (here the companion's).
+  it('admits a cover redraw that returned a bound reference\'s bytes beside the reviewed first cover; unrelated bytes are refused', async () => {
+    const reference = await fixture(false, false, undefined, undefined, undefined, 'cover_reference_second');
+    expect(reference.cp.calls.page_0_1_qa).toBeUndefined();
+    const admitted = await admitEngineBookEvidence(reference.db, reference.storage, reference.context);
+    expect(admitted).toHaveLength(9);
+    expect(admitted[0].chosen.candidate.imageName).toBe('page_0_0.png');
+    const unrelated = await fixture(false, false, undefined, undefined, undefined, 'cover_unrelated_second');
+    await expect(admitEngineBookEvidence(unrelated.db, unrelated.storage, unrelated.context)).rejects.toThrow('engine_readmission_call_missing');
   }, 120_000);
   it('R2 P3 derives the identity exception from verified raw review rather than a saved safety flag',async()=>{
     const s=await fixture(false,false),asset=await import('../private-assets').then(m=>m.loadEnginePrivateAsset(s.db,s.cp.outputs.native_book));

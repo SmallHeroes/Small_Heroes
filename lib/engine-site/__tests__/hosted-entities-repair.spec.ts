@@ -471,6 +471,11 @@ describe('review error recovery opt-in reaches the native page runner', () => {
       expect(await at('sheet_entities_0_qa2', 'sheet')).toBe('engine_review_error_recovery_scope');
       if (allowed) expect(await at('page_2_0_qa2', 'page')).not.toBe('engine_review_error_recovery_scope');
       else expect(await at('page_2_0_qa2', 'page')).toBe('engine_review_error_recovery_scope');
+      // Codex F13: an output-limit cutoff's successor is the exact original request; a named cutoff is refused before any call.
+      const fresh = f.fresh.length;
+      expect(await codeOf(() => judge('page_2_0_qa2', candidate, {}, hash('c'), [], null, 'page', undefined, 'audition_pixel_output_limit')))
+        .toBe('engine_review_error_recovery_scope');
+      expect(f.fresh.length).toBe(fresh);
     }
   });
 });

@@ -1352,7 +1352,10 @@ export async function judgeReviewedAuditionCandidate(a: { phase: 'sheet' | 'page
   if (a.reaskUnusable && firstProblem && (!a.savedPageRecovery || a.savedPageRecovery.canReask())) {
     const first = outcome;
     reask = { firstError: firstProblem };
-    const second = await ask(`${a.step}_qa2`, undefined, errorRecovery ? firstProblem : undefined);
+    // Codex F13: an output-limit cutoff is repeated with the EXACT original request (its one reserved exact-wire successor); only an answer
+    // that arrived complete but failed validation gets review-error-recovery's named correction.
+    const second = await ask(`${a.step}_qa2`, undefined,
+      errorRecovery && firstProblem !== AUDITION_PIXEL_OUTPUT_LIMIT ? firstProblem : undefined);
     if ('error' in second && 'judged' in first) reask = { ...reask, recoveryError: second.error };
     else outcome = second;
   }

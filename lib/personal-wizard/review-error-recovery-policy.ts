@@ -29,9 +29,8 @@ export function reviewErrorInstruction(code: string) {
       ? 'The previous response failed landmark inventory consistency. Cover every required landmark exactly once and evaluate each candidate against every one of its own valid feature IDs exactly once. Keep each distinct object ID stable and listed once across the inventory and topology, and claim an object as the own instance of at most one landmark.'
       : code === 'audition_review_issue_coverage'
         ? 'The previous response had a check whose verdict did not match its issues: a pass has no issues, and a defect or uncertain verdict lists at least one issue.'
-        : code === 'audition_pixel_output_limit'
-          ? 'The previous response was cut off at the output limit. Keep every note and evidence string short; do not repeat the requirements.'
-          : 'The previous response could not be parsed as the required review object. Provide every required field with the specified value types.';
+        // An output-limit cutoff is never named: its re-ask is the exact original request (Codex F13).
+        : 'The previous response could not be parsed as the required review object. Provide every required field with the specified value types.';
   return `REVIEW CORRECTION REQUEST: ${detail} Re-examine the supplied original pixels and all requirements. Return a new full review with the same candidate and context hashes. A real visual failure, uncertainty or safety concern still belongs in the new review.`;
 }
 
