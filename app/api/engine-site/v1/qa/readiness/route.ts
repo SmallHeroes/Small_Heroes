@@ -73,6 +73,7 @@ export async function GET() {
       ...(policy.engineProfile?.landmarkReviewCatalogue ? { landmarkReviewCatalogue: policy.engineProfile.landmarkReviewCatalogue } : {}),
       ...(policy.engineProfile?.frameReviewMateriality ? { frameReviewMateriality: policy.engineProfile.frameReviewMateriality } : {}),
       ...(policy.engineProfile?.frameContinuityDrawPolicy ? { frameContinuityDrawPolicy: policy.engineProfile.frameContinuityDrawPolicy } : {}),
+      ...(policy.engineProfile?.reviewCalibrationPolicy ? { reviewCalibrationPolicy: policy.engineProfile.reviewCalibrationPolicy } : {}),
       ...(policy.engineProfile?.hostedLocationsRepairPolicy ? {
         hostedLocationsRepairPolicy: policy.engineProfile.hostedLocationsRepairPolicy,
       } : {}),

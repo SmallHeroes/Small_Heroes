@@ -30,6 +30,7 @@ import type { AuditionImage } from './simple-book-illustrations';
 import { AUDITION_FRAME_SWEEP_REVIEW_FILTERED, FRAME_ART_LETTERING, frameDrawingBrief, frameSweepDrawKey, frameSweepImageSchema, frameSweepRowKey, frameSweepRowSchema,
   frameSweepRowsSchema, type FrameSweepRow } from './frame-review-sweep';
 import { FRAME_CONTINUITY_DRAW, frameContinuityDraw, type ContinuityCandidate } from './frame-continuity-draw';
+import { REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
 import type { BookDesignReferenceRole } from '../generate-image';
 import type { PersonalWizardOptions } from './options';
@@ -692,6 +693,10 @@ export function assessAuditionReview(raw: unknown, candidateSha: string, context
   if (scaleAssessment?.disposition === 'defect') findings.push({ category:'relative_scale', verdict:'defect',
     impact:'continuity', requirement:'companion_scale', bound:true, derived:true,
     note:'Measured natural standing height is outside the approved companion range.' });
+  // review-calibration/v1: a ratio inside the measurement margin is recorded as a non-material detail, never a hold.
+  if (scaleAssessment && 'tolerated' in scaleAssessment) findings.push({ category:'relative_scale', verdict:'defect',
+    impact:'detail', requirement:'companion_scale', bound:true, derived:true,
+    note:'Measured natural standing height is slightly outside the approved range, within the measurement tolerance.' });
   const landmarkAssessment = landmarks ? assessLandmarkInventory(inventory!, landmarks, topology ? inventory!.topology : undefined, instance,
     pictureBookReview === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW ? (savedPageRecovery === SAVED_PAGE_RECOVERY ? 'visible_whole' : true) : undefined) : undefined;
   for (const l of landmarkAssessment ?? []) {
@@ -778,7 +783,9 @@ export function localEvaluationEligible(attempt: AuditionAttempt): attempt is Ch
     !assessment.findings.some(f=>f.impact==='safety'||f.impact==='identity'||f.category==='anatomy'||
       f.category==='identity'||/^(?:cast:|anatomy:)/.test(f.requirement)||
       (f.category==='relative_scale'||f.requirement==='companion_scale')&&
-        !(f.impact==='detail'&&f.verdict==='uncertain'&&assessment.companionScale!.disposition==='abstain'));
+        !(f.impact==='detail'&&f.verdict==='uncertain'&&assessment.companionScale!.disposition==='abstain')&&
+        // review-calibration/v1: a measured size within the tolerance is a recorded detail, like an abstention.
+        !(f.impact==='detail'&&'tolerated' in assessment.companionScale!));
 }
 
 const critical = (a: AuditionAssessment) => a.counts.story + a.counts.identity + a.counts.continuity;
@@ -1685,6 +1692,8 @@ export async function illustrateReviewedAudition(args: {
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE;
   /** Opt-in (hosted QA spend policy): each page draw carries its frame brief, physical state and same-scene earlier page. */
   frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW;
+  /** Opt-in (hosted QA spend policy): page reviews tolerate measurement noise in companion scale and keep reader prose separate. */
+  reviewCalibration?: typeof REVIEW_CALIBRATION;
   landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
@@ -1745,6 +1754,9 @@ export async function illustrateReviewedAudition(args: {
   if (args.frameContinuityDraw !== undefined && (args.frameContinuityDraw !== FRAME_CONTINUITY_DRAW || !args.pageRetryPolicy ||
       !args.savedPageRecovery || sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
     fail('audition_frame_continuity_draw_scope');
+  if (args.reviewCalibration !== undefined && (args.reviewCalibration !== REVIEW_CALIBRATION || !args.pageRetryPolicy ||
+      !args.savedPageRecovery || sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
+    fail('audition_review_calibration_scope');
   if (freshCohort && (freshCohort !== AUDITION_FRESH_COHORT_VERSION || args.resume || args.sample || diagnostic || calibration ||
       args.anatomyRecovery || args.pageAttempts !== 1 || !args.structuralAnatomy || args.localAnatomyRepair)) fail('audition_fresh_cohort_scope');
   if (args.referenceQualification !== undefined && args.referenceQualification !== REFERENCE_QUALIFICATION_VERSION) fail('audition_reference_contract');
@@ -2178,13 +2190,16 @@ export async function illustrateReviewedAudition(args: {
       pageNumber >= (args.landmarkReviewContinuation?.pageNumber ?? 0) ? args.landmarkReviewCatalogue : undefined);
     // frame-continuity-draw/v1 (story pages): drawing and review share one context that binds the frame's physical state and, when an
     // earlier supported page of the same scene shows the same landmark instances, that page. The cover keeps its historical context.
-    const continuity = args.frameContinuityDraw && pageNumber >= 1 ? frameContinuityDraw(framed.context, pages.flatMap(page => {
+    // review-calibration/v1 (every frame): the companion-scale authority carries the measurement tolerance, before continuity binds it.
+    const calibratedContext = args.reviewCalibration ? withReviewCalibration(framed.context) : framed.context;
+    const calibratedSha = calibratedContext === framed.context ? framed.contextSha : previewQualityContextSha(calibratedContext);
+    const continuity = args.frameContinuityDraw && pageNumber >= 1 ? frameContinuityDraw(calibratedContext, pages.flatMap(page => {
       const judged = judgedContexts.get(page.pageNumber);
       return judged && page.pageNumber < pageNumber && page.chosen.candidate ? [{ pageNumber: page.pageNumber, status: page.status,
         image: page.chosen.candidate, context: judged, contextSha: page.contextSha } satisfies ContinuityCandidate] : [];
     })) : null;
     const { checks, renderChecks = checks } = framed;
-    const context = continuity?.context ?? framed.context, contextSha = continuity?.contextSha ?? framed.contextSha;
+    const context = continuity?.context ?? calibratedContext, contextSha = continuity?.contextSha ?? calibratedSha;
     judgedContexts.set(pageNumber, context);
     const pageRefs = continuity?.reference ? [...canonical, continuity.reference] : canonical;
     const pageMode = continuity?.reference ? 'book_identity_continuity' as const : 'book_identity' as const;

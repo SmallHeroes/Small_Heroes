@@ -50,6 +50,7 @@ import { QA_FRAME_SWEEP_NATIVE, qaFrameSweepAllowsStep } from './qa-frame-sweep-
 import { QA_FRAME_REPAIR_NATIVE, qaFrameRepairAllowsStep, qaFrameRepairStem, unavailableFrameReviewInstruction } from './qa-frame-repair-policy';
 import { runQaFrameRepair } from './qa-frame-repair-frames';
 import { FRAME_CONTINUITY_REVIEW_RULES } from '@/lib/personal-wizard/frame-continuity';
+import { pageReviewRules } from '@/lib/personal-wizard/page-review-rules';
 import { loadEnginePrivateAsset, readEnginePrivateBytes, assetBytesSha256, type EnginePrivateAsset } from './private-assets';
 import { prepareEngineImage, prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
 import type { EngineRuntime, EngineProviderResult, EngineRecipe } from './durable-worker';
@@ -242,8 +243,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
       if (sweep && kind === 'page' && qaFrameSweepAllowsStep(sweep.pageNumber, step))
         return callNativeReview(step, { ...body, instructions: body.instructions + '\n' + FRAME_SWEEP_REVIEW_RULES }, kind);
       // frame-continuity-draw/v1: the page reviewer judges the same bound physical state the drawing received, with reader prose separate.
-      return callNativeReview(step, authority.frameContinuityDrawPolicy && kind === 'page'
-        ? { ...body, instructions: `${body.instructions}\n${FRAME_SWEEP_REVIEW_RULES}\n${FRAME_CONTINUITY_REVIEW_RULES}` } : body, kind);
+      // review-calibration/v1 alone adds only the reader-prose rule.
+      const pageRules = kind !== 'page' ? [] : pageReviewRules(authority);
+      return callNativeReview(step, pageRules.length ? { ...body, instructions: [body.instructions, ...pageRules].join('\n') } : body, kind);
     };
     if(args.locationsRepairPreparation&&args.locationsV2RepairPreparation)engineSiteFail('local_locations_v2_preparation_changed');
     let prepared: any = await runtime.load('prepared_source');
@@ -599,6 +601,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(authority.savedPageRecoveryPolicy && authority.pageRedrawRecoveryPolicy ? { pageRedraw: authority.pageRedrawRecoveryPolicy } : {}),
         ...(authority.landmarkReviewCatalogue ? { landmarkReviewCatalogue: authority.landmarkReviewCatalogue } : {}),
         ...(authority.frameContinuityDrawPolicy ? { frameContinuityDraw: authority.frameContinuityDrawPolicy } : {}),
+        ...(authority.reviewCalibrationPolicy ? { reviewCalibration: authority.reviewCalibrationPolicy } : {}),
         ...(landmarkReview ? { landmarkReviewContinuation: { pageNumber: landmarkReview.pageNumber, candidateSha: landmarkReview.candidateSha } } : {}),
         ...(frameReview ? { frameReviewContinuation: { pageNumber: frameReview.pageNumber, candidateSha: frameReview.candidateSha } } : {}),
         ...(sweepHold ? { frameSweep: { held: sweepHold, load: runtime.load, async restore(candidate) {

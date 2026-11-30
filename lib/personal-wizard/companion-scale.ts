@@ -6,8 +6,14 @@ export const COMPANION_SCALE_SAMPLE_GATE = 'companion-scale-sample-gate/v1' as c
 export const standingScaleSchema = z.object({ standingHeightInChildHeights: z.object({ min: z.number().finite().positive(), max: z.number().finite().positive() }).strict()
   .refine(r => r.min <= r.max, 'inverted standing-height range') }).strict();
 export type StandingScale = z.infer<typeof standingScaleSchema>;
-export type CompanionScaleAuthority = { version: typeof COMPANION_SCALE_VERSION; companionId: string; scale: StandingScale };
-export const companionScaleAuthoritySchema = z.object({version:z.literal(COMPANION_SCALE_VERSION),companionId:z.string().regex(/^[a-z][a-z0-9_]{0,49}$/),scale:standingScaleSchema}).strict();
+/**
+ * review-calibration/v1: the reviewer's ratio is an eyeballed estimate. A measured ratio within this relative margin of the approved range
+ * is a recorded detail, not a scale defect; only a clearly wrong size stays a blocking finding. Absent: the exact historical range.
+ */
+export const COMPANION_SCALE_MEASUREMENT_TOLERANCE = 0.15;
+export type CompanionScaleAuthority = { version: typeof COMPANION_SCALE_VERSION; companionId: string; scale: StandingScale; measurementTolerance?: number };
+export const companionScaleAuthoritySchema = z.object({version:z.literal(COMPANION_SCALE_VERSION),companionId:z.string().regex(/^[a-z][a-z0-9_]{0,49}$/),scale:standingScaleSchema,
+  measurementTolerance:z.literal(COMPANION_SCALE_MEASUREMENT_TOLERANCE).optional()}).strict();
 export function validateCompanionScale(authority: CompanionScaleAuthority, proposed: number) {
   const range = companionScaleAuthoritySchema.parse(authority).scale.standingHeightInChildHeights;
   if (!Number.isFinite(proposed) || proposed < range.min || proposed > range.max) throw Error('personal_storyboard_companion_scale');
@@ -19,9 +25,14 @@ export const scaleEvidenceSchema = z.object({ comparable: z.boolean(), reason: z
   });
 export type ScaleEvidence = z.infer<typeof scaleEvidenceSchema>;
 export function assessCompanionScale(raw: unknown, authority: CompanionScaleAuthority) {
-  const evidence = scaleEvidenceSchema.parse(raw), range = companionScaleAuthoritySchema.parse(authority).scale.standingHeightInChildHeights;
-  return { evidence, disposition: !evidence.comparable ? 'abstain' as const : evidence.estimatedRatio! < range.min || evidence.estimatedRatio! > range.max
-    ? 'defect' as const : 'pass' as const };
+  const evidence = scaleEvidenceSchema.parse(raw), parsed = companionScaleAuthoritySchema.parse(authority);
+  const range = parsed.scale.standingHeightInChildHeights, tolerance = parsed.measurementTolerance;
+  if (!evidence.comparable) return { evidence, disposition: 'abstain' as const };
+  const ratio = evidence.estimatedRatio!, inRange = ratio >= range.min && ratio <= range.max;
+  if (inRange || tolerance === undefined) return { evidence, disposition: inRange ? 'pass' as const : 'defect' as const };
+  // Calibrated: inside the measurement margin the size reads as approved; the result records that it was tolerated.
+  return ratio >= range.min * (1 - tolerance) && ratio <= range.max * (1 + tolerance)
+    ? { evidence, disposition: 'pass' as const, tolerated: true as const } : { evidence, disposition: 'defect' as const };
 }
 export function scaleCoverage(evidence: readonly ReturnType<typeof assessCompanionScale>[]) {
   return evidence.some(e => e.disposition === 'defect') ? 'defect' as const : evidence.some(e => e.disposition === 'pass') ? 'observed_within_range' as const : 'unverified' as const;

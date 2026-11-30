@@ -24,6 +24,7 @@ import { ReviewedAuditionError } from '@/lib/personal-wizard/simple-book-reviewe
 import { EngineSiteError } from '../contract';
 import { NARRATION_RETRY_POLICY } from '../narration-retry-policy';
 import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-draw-policy';
+import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { hash } from './fixtures';
 
@@ -338,6 +339,27 @@ describe('frame continuity draw opt-in reaches the native page runner', () => {
         (e: Error & { code?: string }) => e.code ?? e.message);
       if (allowed) expect(code).not.toBe('engine_native_v2_not_enabled');
       else expect(code).toBe('engine_native_v2_not_enabled');
+    }
+  });
+});
+
+describe('review calibration opt-in reaches the native page runner', () => {
+  it('carries review-calibration/v1 only with saved-page recovery, under the QA queue scope, with no new slots', async () => {
+    const policy = engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
+      savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, reviewCalibrationPolicy: REVIEW_CALIBRATION } });
+    const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
+    expect(a).toMatchObject({ savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, reviewCalibrationPolicy: REVIEW_CALIBRATION });
+    expect(engineOrderSteps(policy)).toEqual(engineOrderSteps(newPolicy));
+    expect(engineOrderAuthoritySchema.safeParse({ ...a, savedPageRecoveryPolicy: undefined }).success).toBe(false);
+    const env = { ...activate, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake', GENERATION_SECRET: 'synthetic-only',
+      VERCEL_DEPLOYMENT_ID: 'dpl_synthetic' };
+    expect(configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(policy) })).toEqual(policy);
+    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...policy,
+      engineProfile: { ...policy.engineProfile, savedPageRecoveryPolicy: undefined } }) })).toThrow('engine_review_calibration_scope_required');
+    for (const [chosen, expected] of [[policy, REVIEW_CALIBRATION], [newPolicy, undefined]] as const) {
+      const f = await fixture('pass', 'pass', { policy: chosen });
+      await expect(f.run()).rejects.toBe(handoffBoundary);
+      expect(stages.pages.mock.calls.slice(-1)[0][0].reviewCalibration).toBe(expected);
     }
   });
 });

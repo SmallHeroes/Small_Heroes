@@ -32,6 +32,7 @@ import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinu
   frameReviewSuccessorStep, isFrameReviewSuccessorStep } from './frame-review-materiality';
 import { QA_FRAME_SWEEP_COMPLETE, qaFrameSweepAllowsStep, qaFrameSweepAuthoritySchema } from './qa-frame-sweep-policy';
 import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-draw-policy';
+import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-policy';
 import { QA_FRAME_REPAIR_COMPLETE, qaFrameRepairAllowsStep, qaFrameRepairAuthoritySchema, qaFrameRepairTargetSteps } from './qa-frame-repair-policy';
 
 export const ENGINE_SITE_PROTOCOL = 'engine-site/v1' as const;
@@ -123,6 +124,8 @@ export const engineOrderAuthoritySchema = z.object({
   frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: the historical page draw. */
   frameContinuityDrawPolicy: z.literal(FRAME_CONTINUITY_DRAW).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: the historical review. */
+  reviewCalibrationPolicy: z.literal(REVIEW_CALIBRATION).optional(),
   frameReviewContinuation: frameReviewContinuationAuthoritySchema.optional(),
   qaFrameSweep: qaFrameSweepAuthoritySchema.optional(),
   qaFrameRepair: qaFrameRepairAuthoritySchema.optional(),
@@ -216,6 +219,8 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['frameReviewMateriality'], message: 'frame_review_materiality_bundle_incomplete' });
   if (value.frameContinuityDrawPolicy && (!current || !value.savedPageRecoveryPolicy))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['frameContinuityDrawPolicy'], message: 'frame_continuity_draw_bundle_incomplete' });
+  if (value.reviewCalibrationPolicy && (!current || !value.savedPageRecoveryPolicy))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['reviewCalibrationPolicy'], message: 'review_calibration_bundle_incomplete' });
   const frameReviewSlots = value.budget.steps.filter(slot => isFrameReviewSuccessorStep(slot.id));
   if (value.frameReviewContinuation) {
     const { pageNumber, historicalSteps, originalPaymentSha256 } = value.frameReviewContinuation;

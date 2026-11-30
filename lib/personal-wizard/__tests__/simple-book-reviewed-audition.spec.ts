@@ -1,5 +1,6 @@
 import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
 import { FRAME_CONTINUITY_DRAW } from '../frame-continuity-draw-policy';
+import { REVIEW_CALIBRATION } from '../review-calibration-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
 import type { SavedSheet } from '../simple-book-reviewed-audition';
 import { companionScaleAuthority } from '../companion-scale-authority';
@@ -3439,6 +3440,41 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         expect(draw.prompt, step).not.toContain('EFFECTIVE PHYSICAL FRAME STATE');
       }
       expect(run.h.contexts.get('page_2_0_qa')).not.toHaveProperty('frameContinuity');
+    });
+
+    // review-calibration/v1: page 2's reviewer measures the elephant (approved 0.60-0.75) at the given ratio; every other frame is in range.
+    const calibrationRun = async (ratio: number, policy: boolean) => {
+      const run = await proofInput(within, BOOK), judge = run.input.judge;
+      const result = runNativeBookFrames({ ...run.input, ...recoveryOptions, ...(policy ? { reviewCalibration: REVIEW_CALIBRATION } : {}),
+        judge: async (...a: Parameters<typeof judge>) => {
+          const reply = await judge(...a), context = a[2] as any;
+          return a[0] === 'page_2_0_qa' && context.companionScale ? { ...reply, scaleEvidence: { ...within, estimatedRatio: ratio } } : reply;
+        } });
+      return { run, result };
+    };
+    it('review-calibration: a slightly-off measured size is a recorded detail and the page passes on its first drawing', async () => {
+      const { run, result } = await calibrationRun(0.8, true);
+      await result;
+      const page2 = run.h.saved.get('page_2') as SavedPage;
+      expect(page2.status).toBe('qa_supported');
+      expect(page2.attempts).toHaveLength(1);
+      expect(page2.chosen.assessment!.companionScale).toMatchObject({ disposition: 'pass', tolerated: true });
+      expect(page2.chosen.assessment!.findings.filter(f => f.requirement === 'companion_scale')).toEqual([expect.objectContaining({ impact: 'detail' })]);
+      expect((run.h.contexts.get('page_2_0_qa') as any).companionScale.measurementTolerance).toBe(0.15);
+    });
+    it('review-calibration: a clearly wrong size stays a blocking defect; without the policy the slight one blocks too', async () => {
+      for (const [ratio, policy] of [[0.9, true], [0.8, false]] as const) {
+        const { run, result } = await calibrationRun(ratio, policy);
+        await result;
+        // The first drawing's measured size is a blocking defect, so the frame spends its scale correction (whose review is in range).
+        const page2 = run.h.saved.get('page_2') as SavedPage;
+        expect(page2.attempts[0].assessment!.companionScale, `${ratio} policy=${policy}`).toEqual(expect.objectContaining({ disposition: 'defect' }));
+        expect(page2.attempts[0].assessment!.companionScale).not.toHaveProperty('tolerated');
+        expect(page2.attempts[0].assessment!.findings).toContainEqual(expect.objectContaining({ requirement: 'companion_scale', impact: 'continuity' }));
+        expect(page2.attempts).toHaveLength(2);
+        expect(run.h.contexts.get('page_2_0_qa')).toHaveProperty('companionScale');
+        expect((run.h.contexts.get('page_2_0_qa') as any).companionScale.measurementTolerance).toBe(policy ? 0.15 : undefined);
+      }
     });
 
     it('frame-continuity-draw: requires saved-page recovery and never composes with a sweep', async () => {
