@@ -97,7 +97,8 @@ const newPolicy = engineSpendPolicySchema.parse({ ...basePolicy, engineProfile: 
 } });
 
 async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
-  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; policy?: typeof newPolicy; refuse?: string[] } = {}) {
+  options: { legacy?: boolean; unchanged?: boolean; interruptBeforeRepairReview?: boolean; policy?: typeof newPolicy; refuse?: string[];
+    loads?: Record<string, unknown> } = {}) {
   const authority = engineCustomerAuthority('synthetic_order', opts, hash('d'), options.policy ?? (options.legacy ? basePolicy : newPolicy));
   const [entities, locations, correction, child, companion] = await Promise.all(['green', 'red', 'yellow', 'blue', 'purple'].map(background =>
     sharp({ create: { width: 1024, height: 1024, channels: 3, background } }).png().toBuffer()));
@@ -116,7 +117,7 @@ async function fixture(first: ReviewCase, second: ReviewCase = 'pass',
   stages.pages.mockRejectedValue(handoffBoundary);
   const runtime: EngineRuntime = {
     checkpoint, check() {}, signal: new AbortController().signal,
-    load: async name => name === 'prepared_source' ? prepared : null, result: denied, advance: async () => denied(),
+    load: async name => name === 'prepared_source' ? prepared : options.loads?.[name] ?? null, result: denied, advance: async () => denied(),
     save: async (name, value) => {
       if (records.has(name)) expect(records.get(name)).toEqual(value);
       else records.set(name, structuredClone(value));
@@ -393,6 +394,17 @@ describe('page delivery ladder opt-in reaches the native page runner', () => {
       await expect(f.run()).rejects.toBe(handoffBoundary);
       expect(stages.pages.mock.calls.slice(-1)[0][0].pageDelivery).toBe(expected);
     }
+  });
+  it('Codex F10: under the policy no saved page record is resumed; every page is re-derived from its receipts', async () => {
+    const saved = { pageNumber: 0, status: 'qa_supported', chosen: { candidate: { imageName: 'page_0_0.png', imageSha: hash('f') } } };
+    const redrawOnly = engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
+      savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY } });
+    const ladder = await fixture('pass', 'pass', { policy: withLadder(), loads: { native_page_0: saved } });
+    await expect(ladder.run()).rejects.toBe(handoffBoundary);
+    expect(stages.pages.mock.calls.slice(-1)[0][0].resumePages).toBeUndefined();
+    // Without the policy the historical resume reads the saved record (here its image receipt is denied, proving it was attempted).
+    const historical = await fixture('pass', 'pass', { policy: redrawOnly, loads: { native_page_0: saved } });
+    await expect(historical.run()).rejects.toThrow('provider_or_database_forbidden');
   });
   it('a third drawing the meter refuses before dispatch is the named budget outcome under the policy only', async () => {
     const redrawOnly = engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,

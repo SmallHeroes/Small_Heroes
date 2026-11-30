@@ -31,6 +31,16 @@ describe('new-engine launch authority and the single delivery gate', () => {
     }
   });
 
+  it('a delivery label never accepts a held frame without page-delivery-ladder/v1 in the order authority', () => {
+    const s = setup();
+    const held = s.assessed.map(f => f.pageNumber !== 2 ? f : { ...f, attempt: { ...f.attempt, review: {} as any,
+      assessment: { ...f.attempt.assessment!, findings: [{ category: 'scene', verdict: 'defect' as const, impact: 'story' as const,
+        requirement: 'scene_plan', note: 'n', bound: true }], counts: { ...f.attempt.assessment!.counts, story: 1 } } },
+      delivery: { version: 'page-delivery-ladder/v1' as const, reason: 'edit_exhausted' as const, ladderAttempt: null } });
+    expect(evaluateAutomaticAcceptance({ authority: s.auth, manifest: s.book, frames: held, prerequisiteHolds: [] }))
+      .toMatchObject({ status: 'held', holdReasons: ['engine_page_held'] });
+  });
+
   it('holds an automatically accepted book for launch review, then sends eligibility through the same path', () => {
     const s = setup();
     expect(s.evaluate().status).toBe('accepted');

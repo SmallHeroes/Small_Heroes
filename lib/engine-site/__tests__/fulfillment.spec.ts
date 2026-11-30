@@ -24,7 +24,10 @@ import { admitEngineBookEvidence } from '../readmission';
 import { parseEngineCheckpoint, runEngineDurableInvocation } from '../durable-worker';
 import { engineTestDb } from './engine-test-db';
 import { startEnginePersonalJob } from '../personal-jobs';
-import { engineRecipeSteps, type EngineSpendPolicy } from '../platform-policy';
+import { engineOrderSteps, engineRecipeSteps, type EngineSpendPolicy } from '../platform-policy';
+import { evaluateAutomaticAcceptance } from '../delivery-gate';
+import { ENGINE_CURRENT_CUSTOMER_V9 } from '../current-engine-policy';
+import { NATIVE_RESIDUAL_REPORT, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 const entry = vi.hoisted(() => ({ db: null as any, storage: null as any }));
 vi.mock('@/lib/prisma', () => ({ prisma: new Proxy({}, { get(_t,k) { if (entry.db) return entry.db[k]; throw Error('production_db_forbidden'); } }) }));
 vi.mock('@/lib/engine-site/private-storage', async original => ({ ...await original<any>(), productionEnginePrivateStorage: () => entry.storage }));
@@ -56,6 +59,68 @@ async function setup() {
     cas: (r, token, expiry, now) => casEngineClaimSendSlot(s.db, r, token, expiry, now, ports) }) : null; };
   return { ...s, c, ports, command, reconcile, context, claim, send, deliver };
 }
+describe('page-delivery-ladder/v1 reaches the customer through the real materialize and fulfillment path (Codex F7)', () => {
+  const draft: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sourceRevision: 'a'.repeat(40), maximumMicroUsd: 12_000_000,
+    maximumCalls: 200, approvalReference: 'SYNTHETIC_TEST_ONLY', approvedBy: 'synthetic_test', approvedAt: '2026-11-04T00:00:00.000Z',
+    paidProviderActivation: 'owner_approved_live_personal_orders',
+    engineProfile: { version: ENGINE_CURRENT_CUSTOMER_V9, imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
+      savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY, pageDeliveryPolicy: PAGE_DELIVERY_LADDER } };
+  const ladder: EngineSpendPolicy = { ...draft, maximumCalls: engineOrderSteps(draft).length };
+  const note = 'Synthetic residual: the child looks at the companion instead of the bucket.';
+  const delivered = (pages: Record<string, any>[]) => pages.map(p => p.pageNumber !== 2 ? p : { ...p, status: 'held',
+    delivery: { version: PAGE_DELIVERY_LADDER, reason: 'edit_exhausted', ladderAttempt: null },
+    chosen: { ...p.chosen, status: 'held', assessment: { ...p.chosen.assessment,
+      findings: [{ category: 'scene', verdict: 'defect', impact: 'story', requirement: 'scene_plan', note, bound: true }],
+      counts: { ...p.chosen.assessment.counts, story: 1 } } } });
+  const report = { version: PAGE_DELIVERY_LADDER, residualReport: [{ pageNumber: 2, status: 'held', residuals: [{ requirement: 'scene_plan', note }] }] };
+  it('a complete book with a safe, still-held story page is materialized, accepted, ready and sent; the residual stays private', async () => {
+    const s = await syntheticMaterializedEngineBook(image, audio, { policy: ladder, editPages: delivered, outputs: { [NATIVE_RESIDUAL_REPORT]: report } });
+    stores.push(s);
+    const c = await s.finish();
+    expect(c.book.pages).toHaveLength(9);
+    expect(c.book.pages.every(p => p.audio && p.image)).toBe(true);
+    expect(c.book.pdf).toBeTruthy();
+    const cp = c.checkpoint;
+    expect(cp.authority.pageDeliveryPolicy).toBe(PAGE_DELIVERY_LADDER);
+    // The real automatic acceptance on the same admitted frames: the delivered frame passes only with its re-derived delivery,
+    // only under the policy, and only while its chosen attempt stays deliverable.
+    const frames = (edit: (p: any) => any = p => p) => (s.pages as any[]).map(p => edit({ pageNumber: p.pageNumber, attempt: p.chosen,
+      ...(p.delivery ? { delivery: p.delivery } : {}) }));
+    const evaluate = (f: any[]) => evaluateAutomaticAcceptance({ authority: cp.authority, manifest: c.book.manifest, frames: f, prerequisiteHolds: [] });
+    expect(evaluate(frames())).toMatchObject({ status: 'accepted', holdReasons: [] });
+    const only2 = (edit: (f: any) => any) => frames(f => f.pageNumber === 2 ? edit(f) : f);
+    for (const variant of [
+      only2(({ delivery: _d, ...f }) => f),
+      only2(f => ({ ...f, delivery: { ...f.delivery, version: 'page-delivery-ladder/v0' } })),
+      only2(f => ({ ...f, attempt: { ...f.attempt, identity: { ...f.attempt.identity, status: 'failed', resemblanceScore: .69, sameChild: false, reasonCode: 'different_child' } } })),
+      only2(f => ({ ...f, attempt: { ...f.attempt, assessment: { ...f.attempt.assessment, safetyBlocked: true } } })),
+      only2(f => ({ ...f, attempt: { ...f.attempt, assessment: { ...f.attempt.assessment, invalidCitations: 1 } } })),
+      only2(f => ({ ...f, attempt: { ...f.attempt, assessment: { ...f.attempt.assessment, findings: [...f.attempt.assessment.findings,
+        { category: 'anatomy', verdict: 'defect', impact: 'continuity', requirement: 'anatomy:child', note: 'extra limb', bound: true }] } } })),
+    ]) expect(evaluate(variant)).toMatchObject({ status: 'held', holdReasons: ['engine_page_held'] });
+    // The actual fulfillment entry: admission (synthetic frames), automatic acceptance, readiness, then the outbox send.
+    const ports = { storage: s.storage, origin: 'https://app.example.invalid', admit: async () => s.pages as unknown as SavedPage[] };
+    await ensureEngineLaunchPolicy(s.db);
+    const p = await readEngineLaunchPolicy(s.db);
+    await changeEngineLaunchPolicy(s.db, { expectedPolicySha256: policyDigest(p), idempotencyKey: 'u5_delivery_off', mode: 'off', reason: 'Synthetic' }, 'synthetic_guy');
+    await reconcileEngineBook(s.db, 'synthetic_order', ports);
+    expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.status).toBe('ready');
+    const row = (await claimDueDeliveries(s.db, new Date(), 1))[0];
+    expect(await processDelivery(s.db, row, { send: async () => ({ providerMessageId: 'synthetic_u5' }),
+      cas: (r, token, expiry, now) => casEngineClaimSendSlot(s.db, r, token, expiry, now, ports) })).toBe('sent');
+    // The residual note is private: present in the operator-only order output, absent from everything the reader serves.
+    const reportAsset = await loadEnginePrivateAsset(s.db, cp.outputs[NATIVE_RESIDUAL_REPORT]);
+    expect((await s.storage.read(reportAsset.key)).toString('utf8')).toContain(note);
+    expect(JSON.stringify(c.book)).not.toContain(note);
+  }, 180_000);
+  it('without the policy the same delivered page never reaches the reader (materialize refuses it)', async () => {
+    const { pageDeliveryPolicy: _off, ...profile } = draft.engineProfile!;
+    const policy = { ...draft, engineProfile: profile }, s = await syntheticMaterializedEngineBook(image, audio, { policy, editPages: delivered });
+    stores.push(s);
+    await expect(s.finish()).rejects.toThrow();
+  }, 180_000);
+});
+
 describe('personal automatic path + audited launch gate + existing readiness/outbox/refund (synthetic only)', () => {
   it('M15 a delivered book cannot acquire a new infrastructure hold after a storage outage', async () => {
     const s = await setup(), policy = await readEngineLaunchPolicy(s.db);

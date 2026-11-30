@@ -26,7 +26,9 @@ export const NATIVE_RESIDUAL_REPORT = 'native_residual_report' as const;
 export const AUDITION_PAGE_LADDER_UNCHANGED = 'audition_page_ladder_unchanged' as const;
 /** A page-redraw-recovery drawing returned the held parent's exact bytes: no second review, the parent's own hold reason stands. */
 export const AUDITION_PAGE_REDRAW_UNCHANGED = 'audition_page_redraw_unchanged' as const;
-export const pageReviewRetrySlot = (step: string) => /^page_[0-8]_[01]_qa$/.test(step) ? step + '2' : undefined;
+/** The one exact-wire successor of a page's first review. page-delivery-ladder/v1 adds its third drawing (slot 2); otherwise slots 0-1. */
+export const pageReviewRetrySlot = (step: string, pageDelivery?: string | null) =>
+  (pageDelivery === PAGE_DELIVERY_LADDER ? /^page_[0-8]_[012]_qa$/ : /^page_[0-8]_[01]_qa$/).test(step) ? step + '2' : undefined;
 export const SAVED_PAGE_HOLD_OUTPUT = 'saved_page_hold' as const;
 export const COVER_CONTINUATION_HOLD_OUTPUT = 'cover_continuation_hold' as const;
 export const LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT = 'landmark_review_continuation_hold' as const;

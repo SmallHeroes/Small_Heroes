@@ -3,9 +3,10 @@ import 'server-only';
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
 import {
-  attemptStatus,
-  type AuditionAttempt,
+  attemptStatus, pageDeliverable,
+  type AuditionAttempt, type PageDelivery,
 } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import { PAGE_DELIVERY_LADDER } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import {
   authorityDigest, bookDigest, boundBookManifest, digestSchema, engineSiteFail,
   identifierSchema, utcSchema,
@@ -15,7 +16,9 @@ import {
 /** This is a subset of engine output AFTER raw review/context/byte admission, never public input. */
 export type AdmittedFrame = {
   pageNumber: number;
-  attempt: Pick<AuditionAttempt, 'candidate' | 'assessment' | 'identity'>;
+  attempt: Pick<AuditionAttempt, 'candidate' | 'assessment' | 'identity'> & Partial<Pick<AuditionAttempt, 'review'>>;
+  /** page-delivery-ladder/v1: the delivery the admission's own receipt replay re-derived for this frame (never a stored label). */
+  delivery?: PageDelivery;
 };
 
 export type AutomaticAcceptance = ReturnType<typeof evaluateAutomaticAcceptance>;
@@ -45,7 +48,12 @@ export function evaluateAutomaticAcceptance(input: {
     // Same identity 0.70, safety, materiality and citation policy as the native engine.
     // Fine-detail findings remain in its stored evidence and do not block this result.
     try {
-      if (attemptStatus('page', frame.attempt) !== 'qa_supported') holds.add('engine_page_held');
+      const status = attemptStatus('page', frame.attempt);
+      // page-delivery-ladder/v1: a re-derived delivery ships its chosen attempt only when that attempt is deliverable by the same rule
+      // as the engine (never unsafe, unverified, wrong-child, anatomy or invalid-citation); its residuals stay in the private report.
+      const delivered = input.authority.pageDeliveryPolicy === PAGE_DELIVERY_LADDER && frame.delivery?.version === PAGE_DELIVERY_LADDER &&
+        pageDeliverable({ attempt: 0, review: null, ...frame.attempt, status } as AuditionAttempt);
+      if (status !== 'qa_supported' && !delivered) holds.add('engine_page_held');
     } catch { holds.add('engine_evidence_unusable'); }
   }
   const holdReasons = [...holds].sort();

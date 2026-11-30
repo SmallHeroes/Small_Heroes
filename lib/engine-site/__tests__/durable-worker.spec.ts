@@ -24,7 +24,7 @@ import { prepareEngineResponse } from '../provider-plans';
 import { createNativeReviewCaller } from '../native-page-review';
 import { readQaSavedPageHold } from '../qa-saved-page';
 import { ENGINE_SAVED_PAGE_HELD } from '../contract';
-import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 const policy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sourceRevision: 'a'.repeat(40), maximumMicroUsd: 10_000_000,
   maximumCalls: 200, approvalReference: 'SYNTHETIC_TEST_ONLY', approvedBy: 'synthetic_test', approvedAt: '2026-11-04T00:00:00.000Z',
   paidProviderActivation: 'owner_approved_live_personal_orders' };
@@ -197,6 +197,77 @@ describe('saved illustration recovery in the durable worker', () => {
     expect(await s.invoke(recipe)).toMatchObject({ kind: 'busy' });
     expect(s.execute).toHaveBeenCalledTimes(1);
   });
+
+  // page-delivery-ladder/v1 (Codex F8, F12): the third drawing's review has the same cutoff, successor and reserve rules.
+  const ladderDraft = { ...recovery, engineProfile: { ...recovery.engineProfile, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY,
+    pageDeliveryPolicy: PAGE_DELIVERY_LADDER } } as EngineSpendPolicy;
+  const ladder = { ...ladderDraft, maximumCalls: engineOrderSteps(ladderDraft).length } as EngineSpendPolicy;
+  const reviewBody = (input: string) => ({ model: 'gpt-6.1-sol', service_tier: 'default', reasoning: { effort: 'medium' },
+    instructions: 'Synthetic QA only', input, max_output_tokens: 1000,
+    text: { format: { type: 'json_schema', name: 'synthetic', strict: true, schema: {
+      type: 'object', properties: { supported: { type: 'boolean' } }, required: ['supported'], additionalProperties: false } } } });
+  it('a cut-off review of the third drawing replays across invocations on its one exact-wire successor; the meter stays open', async () => {
+    const s = await setup(ladder, true), step = 'page_2_2_qa', body = reviewBody('Same exact third-drawing pixels');
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'resp_synthetic_ladder_cutoff', status: 'incomplete', error: null,
+        model: body.model, service_tier: 'default', incomplete_details: { reason: 'max_output_tokens' }, max_output_tokens: 1000,
+        usage: { input_tokens: 500, output_tokens: 1000 } })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'resp_synthetic_ladder_retry', status: 'completed', error: null,
+        model: body.model, service_tier: 'default', output_text: JSON.stringify({ supported: true }), usage: { input_tokens: 500, output_tokens: 300 } })));
+    const ports = { fetch, openAIKey: () => 'SYNTHETIC_TEST_ONLY', anthropicKey: () => { throw Error('forbidden'); } };
+    const recipe = async (runtime: EngineRuntime) => {
+      await runtime.call(s.plan('page_2_2'));
+      const review = createNativeReviewCaller(runtime, ports);
+      let answer;
+      try { answer = await review(step, body, 'page'); }
+      catch (error) {
+        if ((error as { code?: string }).code !== AUDITION_PIXEL_OUTPUT_LIMIT) throw error;
+        answer = await review(step + '2', body, 'page');
+      }
+      await runtime.save('synthetic_admitted_review', answer);
+      await runtime.advance('materialize');
+    };
+    for (let n = 0; n < 4; n++) await s.invoke(recipe);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[1][1]?.body).toBe(fetch.mock.calls[0][1]?.body);
+    const state = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
+    expect(state.phase).toBe('materialize');
+    expect(state.calls[step].wireSha256).toBe(state.calls[step + '2'].wireSha256);
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({
+      logicalCalls: 3, pendingCalls: 0, unknownCalls: 0, failedCalls: 1, blocked: false });
+  });
+  it('a reserve refusal of the third drawing\'s review is the named recheck outcome, with no dispatch', async () => {
+    const step = 'page_2_2_qa', slots = engineOrderSteps(ladder);
+    const largest = slots.reduce((a, b) => a.maximumMicroUsd > b.maximumMicroUsd ? a : b);
+    const reviewReserve = slots.find(slot => slot.id === step)!.maximumMicroUsd;
+    const s = await setup({ ...ladder, maximumMicroUsd: largest.maximumMicroUsd }, true);
+    s.execute.mockResolvedValueOnce({ kind: 'completed', result: { output: { synthetic: true }, raw: { synthetic: true },
+      estimatedMicroUsd: largest.maximumMicroUsd - reviewReserve + 1 } });
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const ports = { fetch, openAIKey: () => 'SYNTHETIC_TEST_ONLY', anthropicKey: () => { throw Error('forbidden'); } };
+    const codes: string[] = [];
+    const recipe = async (runtime: EngineRuntime) => {
+      await runtime.call(s.plan(largest.id));
+      try { await createNativeReviewCaller(runtime, ports)(step, reviewBody('Third drawing'), 'page'); }
+      catch (error) { codes.push((error as { code?: string }).code ?? String(error)); }
+    };
+    // One fresh call per invocation: the drawing, then (replayed) the review's reserve refusal.
+    for (let n = 0; n < 3; n++) await s.invoke(recipe);
+    expect(codes.filter(code => code !== 'audition_cancelled')).toEqual([AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED,
+      AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED]);
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).logicalCalls).toBe(1);
+  });
+  it.each([['the policy', true], ['saved-page recovery alone', false]] as const)(
+    'the protected operator view reads the ladder floor\'s three-drawing hold under %s: %s', async (_label, readable) => {
+      const hold = { version: SAVED_PAGE_RECOVERY, pageNumber: 2, attempts: 3, reason: 'identity',
+        candidateSha: 'b'.repeat(64), rechecked: false, reviewEndedAtOutputLimit: false, requirements: ['cast:child'] };
+      const s = await setup(readable ? ladder : recovery, true);
+      await s.invoke(async r => { await r.call(s.plan()); await r.save(SAVED_PAGE_HOLD_OUTPUT, hold); engineSiteFail(ENGINE_SAVED_PAGE_HELD); });
+      const read = readQaSavedPageHold(s.db, () => s.storage, 'synthetic_order', s.parent.id, syntheticQaOrigin);
+      if (readable) expect(await read).toEqual(hold);
+      else await expect(read).rejects.toThrow();
+    });
 });
 
 describe('hosted QA Responses wait', () => {

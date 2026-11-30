@@ -30,6 +30,7 @@ import type { AuditionImage } from './simple-book-illustrations';
 import { AUDITION_FRAME_SWEEP_REVIEW_FILTERED, FRAME_ART_LETTERING, frameDrawingBrief, frameSweepDrawKey, frameSweepImageSchema, frameSweepRowKey, frameSweepRowSchema,
   frameSweepRowsSchema, type FrameSweepRow } from './frame-review-sweep';
 import { FRAME_CONTINUITY_DRAW, frameContinuityDraw, type ContinuityCandidate } from './frame-continuity-draw';
+import { frameContinuityCorrections } from './frame-continuity';
 import { CALIBRATED_SCALE_REVIEW_RULES, COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
 import { LANDMARK_CONSISTENCY_ERRORS, REVIEW_ERROR_RECOVERY, reviewErrorRecoveryFromContext, unverifiedLandmarkNote } from './review-error-recovery-policy';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
@@ -1867,9 +1868,11 @@ export async function illustrateReviewedAudition(args: {
       sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
     fail('audition_review_error_recovery_scope');
   // The ladder replaces only the ordinary page park; every QA operator continuation keeps its own park-and-resume contract.
+  // Codex F10: it never resumes saved page records. A host re-entry re-derives every page from its settled receipts (no provider call),
+  // so the attempts, their measurements, order, stop reason and the ladder decision are re-derived, never read from a saved copy.
   const ladder = args.pageDelivery;
   if (ladder !== undefined && (ladder !== PAGE_DELIVERY_LADDER || !args.pageRetryPolicy || args.savedPageRecovery?.redraw !== PAGE_REDRAW_RECOVERY ||
-      args.coverContinuation || args.landmarkReviewContinuation || args.frameReviewContinuation || args.resume?.rereview || args.resume?.interrupted ||
+      args.coverContinuation || args.landmarkReviewContinuation || args.frameReviewContinuation || args.resume ||
       sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
     fail('audition_page_delivery_scope');
   if (freshCohort && (freshCohort !== AUDITION_FRESH_COHORT_VERSION || args.resume || args.sample || diagnostic || calibration ||
@@ -1938,21 +1941,8 @@ export async function illustrateReviewedAudition(args: {
         phase==='page' ? args.pictureBookReview : undefined, sceneRelationsFromContext(context),
         phase === 'page' ? args.savedPageRecovery?.version : undefined,
         phase === 'page' ? reviewErrorRecoveryFromContext(context) : undefined).assessment } : a);
-    // page-delivery-ladder/v1: a delivered page is re-derived by the ladder's own rule. Its chosen attempt is the deliverable selection of
-    // the re-derived attempts; a ladder drawing is the page's last attempt, drawn only when nothing before it was deliverable.
-    const delivery = phase === 'page' ? (prior as SavedPage).delivery : undefined;
-    if (delivery) {
-      const rederivedStatus = attempts.map(a => a.candidate && a.assessment && a.status !== 'identity_unusable' ? { ...a, status: attemptStatus('page', a) } : a);
-      const chosen = selectDeliverableAttempt(rederivedStatus), last = attempts.length - 1;
-      if (!ladder || (prior as SavedPage).recovery || canonicalJson(Object.keys(delivery).sort()) !== canonicalJson(['ladderAttempt', 'reason', 'version']) ||
-          delivery.version !== PAGE_DELIVERY_LADDER || !(PAGE_DELIVERY_REASONS as readonly string[]).includes(delivery.reason) ||
-          attempts.some((a, i) => a.attempt !== i) || attempts.length > pageAttempts + 1 ||
-          (delivery.ladderAttempt === null ? attempts.length > pageAttempts
-            : delivery.ladderAttempt !== last || last < 1 || !!selectDeliverableAttempt(rederivedStatus.slice(0, last))) ||
-          prior.contextSha !== contextSha || canonicalJson(prior.requirementIds) !== canonicalJson(requirementIds) || !chosen ||
-          canonicalJson(chosen) !== canonicalJson(prior.chosen) || attemptStatus('page', chosen) !== prior.status) fail('audition_resume_binding');
-      return prior;
-    }
+    // A delivered page is never resumed from a saved record (the ladder refuses resume; its host re-derives pages from receipts).
+    if (phase === 'page' && (prior as SavedPage).delivery) fail('audition_resume_binding');
     const again = selectAuditionAttempt(phase, attempts);
     // A measured page attempt without usable identity evidence would have halted the run; it is never trusted from a save.
     const unknownIdentity = phase === 'page' && attempts.some(a => a.status === 'identity_unusable' ||
@@ -2557,8 +2547,11 @@ export async function illustrateReviewedAudition(args: {
           const index = attempts.length;
           const parent = [...attempts].reverse().find(a => a.assessment);
           const drawn = [...attempts.flatMap(a => a.candidate ? [a.candidate.imageSha] : []), ...canonical.map(ref => ref.imageSha)];
+          // Canonical references only: the frame's own brief and physical state stay; no instruction names an earlier view it is not given.
+          const canonicalBase = continuity?.reference ? `${packet.render.prompt}${suffix}\n${pageChecksPrompt(renderChecks, refs)}` +
+            `${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}\n${frameContinuityCorrections(framed.context, [], null)}` : base;
           const safe = await attemptOnce('page', String(pageNumber), index,
-            base + auditionCorrections(parent, 'page', TYPED_PAGE_CORRECTION_VERSION) + PAGE_LADDER_SAFE_REDRAW_RULES, canonical, 'book_identity',
+            canonicalBase + auditionCorrections(parent, 'page', TYPED_PAGE_CORRECTION_VERSION) + PAGE_LADDER_SAFE_REDRAW_RULES, canonical, 'book_identity',
             undefined, context, contextSha, checks.requirementIds, canonical, predecessor, checks.uniqueLandmarks, drawn, AUDITION_PAGE_LADDER_UNCHANGED);
           // The meter refused the drawing before dispatch: nothing new exists, so the page keeps its own evidence and reason.
           if (safe.status === 'unavailable' && !safe.candidate && safe.error === AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED) refused = true;

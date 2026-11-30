@@ -6,6 +6,11 @@ import { auditionPageReviewSchemaForContext,assessAuditionReview,auditionAnatomy
 import { sceneRelationsFromContext } from '@/lib/personal-wizard/storyboard-scene-relations';
 import { companionScaleFromContext } from '@/lib/personal-wizard/companion-scale';
 import type { SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import { AUDITION_PAGE_LADDER_UNCHANGED, AUDITION_PAGE_REDRAW_UNCHANGED } from '@/lib/personal-wizard/saved-page-recovery-policy';
+
+/** The engine's own unchanged-correction guards: the returned bytes were already drawn, so the attempt earned no review. */
+const UNCHANGED_DRAW_GUARDS = new Set<string>(['audition_page_edit_unchanged', 'audition_cover_redraw_unchanged',
+  AUDITION_PAGE_REDRAW_UNCHANGED, AUDITION_PAGE_LADDER_UNCHANGED]);
 import { engineSiteFail } from './contract';
 import { enginePictureBookReview } from './current-engine-policy';
 import { HOSTED_LOCATIONS_REPAIR_PARENT } from './hosted-locations-policy';
@@ -165,6 +170,19 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       if (!image.usable || image.model !== (checkpoint.authority.imageModelPolicy?.model ?? 'gpt-image-2') || typeof rawImage.data?.[0]?.b64_json !== 'string' ||
           rawImage.data[0].b64_json !== output.b64 || assetBytesSha256(Buffer.from(output.b64, 'base64')) !== attempt.candidate.imageSha ||
           auditionUsageCost(rawImage.usage, 'image') !== image.estimatedMicroUsd) engineSiteFail('engine_readmission_image_changed');
+      const chosenAttempt = canonicalHash(attempt) === canonicalHash(page.chosen);
+      if (!attempt.review) {
+        // Codex F9: a correction drawing whose bound receipt returned bytes already drawn for this page is recorded unreviewed by the
+        // engine's own unchanged guard. It stays counted, buys no review, and can never be the chosen image.
+        const earlier = page.attempts.filter(a => a.attempt < attempt.attempt).map(a => a.candidate?.imageSha);
+        const unchangedGuard = UNCHANGED_DRAW_GUARDS.has(attempt.error ?? '') && attempt.status === 'unavailable' &&
+          earlier.includes(attempt.candidate.imageSha) && !checkpoint.calls[`${step}_qa`];
+        // page-delivery-ladder/v1: a non-chosen attempt whose bought review never became usable is re-derived by the engine replay above
+        // from its own wire-bound receipts; the delivered page's chosen image keeps the complete review and identity evidence below.
+        const unusableReview = !!checkpoint.authority.pageDeliveryPolicy && attempt.status === 'review_unusable' && !!checkpoint.calls[`${step}_qa`];
+        if (chosenAttempt || !(unchangedGuard || unusableReview)) engineSiteFail('engine_readmission_call_missing');
+        continue;
+      }
       // An unusable semantic recheck is replayed above, but the attempt still carries its original valid assessment.
       const acceptedRecheck = attempt.reviewReask && attempt.reviewReask.recoveryError === undefined;
       const plannedStep = `${step}_${acceptedRecheck ? 'qa2' : 'qa'}`;
@@ -199,7 +217,12 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
         reviewErrorRecoveryFromContext(judged.context)).assessment;}
       catch{engineSiteFail('engine_readmission_assessment_changed');}
       if(canonicalHash(assessment)!==canonicalHash(attempt.assessment))engineSiteFail('engine_readmission_assessment_changed');
-      if (attempt.status === 'identity_unusable') engineSiteFail('engine_readmission_identity_changed');
+      if (attempt.status === 'identity_unusable') {
+        // page-delivery-ladder/v1 only: a non-chosen attempt whose measurement was unusable (the engine re-derived it from receipts).
+        if (!checkpoint.authority.pageDeliveryPolicy || chosenAttempt || !checkpoint.calls[`${step}_identity`])
+          engineSiteFail('engine_readmission_identity_changed');
+        continue;
+      }
       if (assessment.safetyBlocked || assessment.invalidCitations) continue;
       const identityStep = `${step}_identity`, oldIdentity = archived(identityStep);
       const measured = oldIdentity?.result ?? await result(identityStep), raw = measured.raw as any;

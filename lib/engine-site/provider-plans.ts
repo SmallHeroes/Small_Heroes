@@ -179,7 +179,8 @@ export function prepareEngineResponse(a: EngineOrderAuthority, step: string, bod
   const repeatComparison = options && 'repeatComparison' in options && options.repeatComparison === true;
   if (repeatComparison && (authority.storyComparisonOutputRetryPolicy !== STORY_COMPARISON_OUTPUT_RETRY_POLICY ||
       !isStoryComparisonStep(step))) engineSiteFail('engine_story_comparison_retry_plan_invalid');
-  const pageRetry = options && 'repeatPageReview' in options && options.repeatPageReview === true ? pageReviewRetrySlot(step) : undefined;
+  const pageRetry = options && 'repeatPageReview' in options && options.repeatPageReview === true
+    ? pageReviewRetrySlot(step, authority.pageDeliveryPolicy) : undefined;
   if (options && 'repeatPageReview' in options && (!authority.savedPageRecoveryPolicy || !pageRetry))
     engineSiteFail('engine_page_review_retry_plan_invalid');
   const allowed = new Set(['model', 'store', 'service_tier', 'reasoning', 'instructions', 'input', 'max_output_tokens', 'text', 'metadata']);

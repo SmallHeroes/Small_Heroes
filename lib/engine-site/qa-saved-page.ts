@@ -1,6 +1,6 @@
 import 'server-only';
 import type { PrismaClient } from '@prisma/client';
-import { COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CONTINUATION_HOLD_OUTPUT, pageLadderHoldSchema, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { z } from 'zod';
 import { ENGINE_SAVED_PAGE_HELD } from './contract';
 import { FRAME_REVIEW_HOLD_OUTPUT } from './frame-review-materiality';
@@ -21,6 +21,8 @@ export async function readQaSavedPageHold(db: PrismaClient, storage: () => Engin
   const asset = await loadEnginePrivateAsset(db, id);
   if (asset.orderId !== orderId || asset.ownerId !== actorId || asset.draftId !== checkpoint.draftId ||
       asset.kind !== 'receipt' || asset.contentType !== 'application/json') return;
-  const schema = checkpoint.authority.coverContinuation ? z.union([savedPageHoldSchema, coverContinuationHoldSchema]) : savedPageHoldSchema;
+  // page-delivery-ladder/v1: the floor's hold after the safe redraw records its three drawings.
+  const schema = checkpoint.authority.coverContinuation ? z.union([savedPageHoldSchema, coverContinuationHoldSchema])
+    : checkpoint.authority.pageDeliveryPolicy ? z.union([savedPageHoldSchema, pageLadderHoldSchema]) : savedPageHoldSchema;
   return schema.parse(JSON.parse((await readEnginePrivateBytes(storage(), asset)).toString('utf8')));
 }

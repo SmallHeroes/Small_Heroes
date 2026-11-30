@@ -111,7 +111,7 @@ async function admittedAutomatic(db: PrismaClient, c: EngineReaderContext, ports
     const pdf = await PDFDocument.load(await verifyEngineBookAsset(db, ports.storage, c, c.book.pdf, 'pdf'));
     if (pdf.getPageCount() !== 9) engineSiteFail('engine_final_pdf_invalid');
     const automatic = evaluateAutomaticAcceptance({ authority: cp.authority, manifest: c.book.manifest,
-      frames: pages.map(p => ({ pageNumber: p.pageNumber, attempt: p.chosen })), prerequisiteHolds: meter.blocked ? ['engine_meter_blocked'] : [] });
+      frames: pages.map(p => ({ pageNumber: p.pageNumber, attempt: p.chosen, ...(p.delivery ? { delivery: p.delivery } : {}) })), prerequisiteHolds: meter.blocked ? ['engine_meter_blocked'] : [] });
     if (automatic.status !== 'accepted') engineSiteFail('engine_automatic_acceptance_held');
     const ids = [...new Set([...Object.values(cp.outputs), ...Object.values(cp.calls).flatMap(x => [x.requestAssetId, ...(x.resultAssetId ? [x.resultAssetId] : [])]),
       ...c.book.pages.flatMap(p => [p.image.assetId, p.audio.assetId]), c.book.pdf.assetId])];

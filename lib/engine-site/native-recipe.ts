@@ -583,12 +583,12 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         engineSiteFail('engine_qa_frame_sweep_hold_changed');
       const saved: Record<string, unknown> = {};
       const resumePages: Partial<Record<number, SavedPage>> = {};
-      for (const n of spentReviewReasks ? [] : NATIVE_BOOK_FRAMES) {
+      // page-delivery-ladder/v1 (Codex F10): no saved page record is resumed. Every page is re-derived from its settled receipts (the
+      // runtime answers each settled call without a provider request), and its checkpoint save must equal the stored native_page_N.
+      for (const n of spentReviewReasks || authority.pageDeliveryPolicy ? [] : NATIVE_BOOK_FRAMES) {
         const prior = await runtime.load(`native_page_${n}`) as SavedPage | null;
         if (!prior) break;
-        // A delivered page resumes only under its own policy; the engine then re-derives its whole delivery decision.
-        if (prior.pageNumber !== n || prior.status !== 'qa_supported' && !(authority.pageDeliveryPolicy && prior.delivery))
-          engineSiteFail('engine_native_checkpoint_invalid');
+        if (prior.pageNumber !== n || prior.status !== 'qa_supported') engineSiteFail('engine_native_checkpoint_invalid');
         if (cover && n === 0 && (prior.chosen.attempt !== 2 || prior.attempts.length !== 3 ||
             prior.chosen.candidate.imageName !== 'page_0_2.png')) engineSiteFail('engine_native_checkpoint_invalid');
         resumePages[n] = prior; saved[`page_${n}`] = prior;

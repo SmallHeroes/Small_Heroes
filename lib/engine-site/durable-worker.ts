@@ -121,7 +121,7 @@ export function recoverableResponseFailure(authority: EngineOrderAuthority, step
   }
   if (result.responsesOutputLimit !== true) return {};
   if (authority.storyComparisonOutputRetryPolicy && isStoryComparisonStep(step)) return { comparisonOutputLimit: true as const };
-  if (authority.savedPageRecoveryPolicy && pageReviewRetrySlot(step)) return { pageReviewOutputLimit: true as const };
+  if (authority.savedPageRecoveryPolicy && pageReviewRetrySlot(step, authority.pageDeliveryPolicy)) return { pageReviewOutputLimit: true as const };
   return {};
 }
 export type PreparedEngineCall = { call: EngineCall; wire: unknown; requiredMs: number;

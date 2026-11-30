@@ -333,7 +333,7 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
       continue;
     }
     if (!result.pageReviewOutputLimit) continue;
-    const slot = pageReviewRetrySlot(result.step);
+    const slot = pageReviewRetrySlot(result.step, authority.pageDeliveryPolicy);
     if (!slot || result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId)
       engineSiteFail('engine_page_review_retry_evidence_invalid');
     // An isolated QA survey records the cutoff beside its saved frame. This known debit has no replacement attempt.
@@ -507,7 +507,7 @@ export async function settleEngineCall(db: PrismaClient, input: {
   if (result.comparisonOutputLimit && (!authority.storyComparisonOutputRetryPolicy || !isStoryComparisonStep(result.step) ||
       result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId))
     engineSiteFail('engine_story_comparison_retry_evidence_invalid');
-  if (result.pageReviewOutputLimit && (!authority.savedPageRecoveryPolicy || !pageReviewRetrySlot(result.step) ||
+  if (result.pageReviewOutputLimit && (!authority.savedPageRecoveryPolicy || !pageReviewRetrySlot(result.step, authority.pageDeliveryPolicy) ||
       result.completed || result.estimatedMicroUsd === null || !result.privateResultAssetId))
     engineSiteFail('engine_page_review_retry_evidence_invalid');
   if (result.sweepReviewFiltered && (!authority.qaFrameSweep || !qaFrameSweepFirstReview(authority.qaFrameSweep.pageNumber, result.step) ||

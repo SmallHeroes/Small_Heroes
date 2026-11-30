@@ -35,7 +35,8 @@ export function createNativeReviewCaller(runtime: EngineRuntime, ports: EnginePr
       if (kind !== 'page' || !authority.savedPageRecoveryPolicy || runtime.signal.aborted || !(error instanceof EngineSiteError)) throw error;
       // This reserve refusal precedes dispatch. Report the existing (paid) candidate and why its review was unavailable: the first
       // review or the repeat of a frame's first or correction drawing.
-      if (error.code === 'engine_budget_exhausted' && (pageReviewRetrySlot(step.slice(0, -1)) === step || pageReviewRetrySlot(step)))
+      const ladder = authority.pageDeliveryPolicy;
+      if (error.code === 'engine_budget_exhausted' && (pageReviewRetrySlot(step.slice(0, -1), ladder) === step || pageReviewRetrySlot(step, ladder)))
         throw new ReviewedAuditionError(AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED);
       const cause = (error as Error & { cause?: unknown }).cause;
       if (!['engine_worker_provider_result_unusable', 'engine_worker_saved_result_unusable'].includes(error.code) ||
@@ -44,7 +45,7 @@ export function createNativeReviewCaller(runtime: EngineRuntime, ports: EnginePr
           qaFrameSweepFirstReview(authority.qaFrameSweep.pageNumber, step))
         throw new ReviewedAuditionError(AUDITION_FRAME_SWEEP_REVIEW_FILTERED);
       if (cause.code !== ENGINE_RESPONSES_OUTPUT_LIMIT) throw error;
-      const retrySlot = pageReviewRetrySlot(step);
+      const retrySlot = pageReviewRetrySlot(step, ladder);
       if (retrySlot) truncatedReviews.set(retrySlot, step);
       throw new ReviewedAuditionError(AUDITION_PIXEL_OUTPUT_LIMIT);
     }

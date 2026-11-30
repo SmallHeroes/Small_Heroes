@@ -100,7 +100,7 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   if(!args)fail('page_proof_scope');
   const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,pageDelivery,replayLandmarkFrames,...base}=args;
   if (pageDelivery !== undefined && (pageDelivery !== PAGE_DELIVERY_LADDER || pageRedraw !== PAGE_REDRAW_RECOVERY || frameSweep || coverContinuation ||
-      landmarkReviewContinuation || frameReviewContinuation || replayLandmarkFrames))
+      landmarkReviewContinuation || frameReviewContinuation || replayLandmarkFrames || resumePages))
     fail('page_proof_scope');
   if (frameContinuityDraw !== undefined && (frameContinuityDraw !== FRAME_CONTINUITY_DRAW || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
     fail('page_proof_scope');
@@ -143,7 +143,7 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
     Object.entries(replayAttempts).some(([n,count])=>!/^[0-8]$/.test(n)||!Number.isInteger(count)||count!<1||count!>NATIVE_BOOK_PAGE_ATTEMPTS)))
     fail('page_proof_scope');
   if(!args||Object.keys(base).some(k=>!keys.has(k))||!Array.isArray(args.pages)||JSON.stringify(args.pages)!==JSON.stringify(NATIVE_BOOK_FRAMES)||!nativeSource(args,materialFunctionPolicy))fail('page_proof_scope');
-  if(resumePages&&(Object.keys(resumePages).map(Number).sort((a,b)=>a-b).some((n,i)=>n!==i)||Object.values(resumePages).some(p=>!p||p.status!=='qa_supported'&&!(pageDelivery&&p.delivery))))fail('page_proof_scope');
+  if(resumePages&&(Object.keys(resumePages).map(Number).sort((a,b)=>a-b).some((n,i)=>n!==i)||Object.values(resumePages).some(p=>!p||p.status!=='qa_supported')))fail('page_proof_scope');
   return fencedFrames(base,pageRetryPolicy ? 2 : NATIVE_BOOK_PAGE_ATTEMPTS,{reviewReask:true,pictureBookReview,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,
     ...(pageRedraw?{pageRedraw}:{}), coverCameraRecovery, coverContinuation, landmarkReviewCatalogue, landmarkReviewContinuation, frameReviewContinuation, frameSweep,
     ...(frameContinuityDraw?{frameContinuityDraw}:{}), ...(reviewCalibration?{reviewCalibration}:{}), ...(reviewErrorRecovery?{reviewErrorRecovery}:{}),

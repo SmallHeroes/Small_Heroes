@@ -45,7 +45,9 @@ const stores: Awaited<ReturnType<typeof engineTestDb>>[] = [];
 afterEach(async () => { producer.observe = undefined; for (const s of stores.splice(0)) await s.pg.close(); });
 async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutoff?: 'comparison' | 'page',
   narrationFailure?: { page: number; retried: boolean; status?: number; receipt?: 'other_wire' | 'malformed' | TransientReceiptVariant;
-    retryReceipt?: SuccessReceiptVariant }, savedSuccess?: { page: number; receipt: SuccessReceiptVariant }) {
+    retryReceipt?: SuccessReceiptVariant }, savedSuccess?: { page: number; receipt: SuccessReceiptVariant },
+  /** Codex F9: page 2 = a reviewed first drawing, an unreviewed second drawing (identical or changed bytes), and a reviewed chosen third. */
+  page2?: 'unchanged_second' | 'changed_second') {
   const policy = JSON.parse(syntheticEngineActivationEnv().ENGINE_SITE_SPEND_POLICY!);
   if (cutoff || narrationFailure) policy.engineProfile = { version: ENGINE_CURRENT_CUSTOMER_V9, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
     imageModelPolicy: { version: ENGINE_IMAGE26_POLICY, model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
@@ -86,14 +88,23 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
     maxRetries: 0, apiKey: 'SYNTHETIC_REPLAY', fetchImpl: async () => new Response(JSON.stringify(identityRaw)) });
   for (let n=0;n<9;n++) {
     const attempts: any[] = [];
-    for (let a=0;a<(blocked && n===0 ? 2 : 1);a++) {
+    for (let a=0;a<(blocked && n===0 ? 2 : page2 && n===2 ? 3 : 1);a++) {
       const step = `page_${n}_${a}`, excluded = blocked && n===0 && a===0;
+      if (page2 && n === 2 && a === 1) {
+        // The bound draw receipt returned bytes: identical to the first drawing (the guard's case) or changed (must be refused).
+        const bytes = page2 === 'unchanged_second' ? png : Buffer.from('synthetic changed bytes'), sha = assetBytesSha256(bytes), u = { input_tokens: 100, output_tokens: 100 };
+        await record(step, { usable: true, model: cp.authority.imageModelPolicy?.model ?? 'gpt-image-2', output: { b64: bytes.toString('base64'), imageSha: sha },
+          raw: { data: [{ b64_json: bytes.toString('base64') }], usage: u }, estimatedMicroUsd: auditionUsageCost(u, 'image') });
+        attempts.push({ attempt: 1, candidate: { imageName: `${step}.png`, imageSha: sha }, review: null, assessment: null,
+          status: 'unavailable', error: 'audition_page_redraw_unchanged' });
+        continue;
+      }
       const rawReview = { candidateSha: imageSha, contextSha: canonicalHash(n), landmarkInventory: { objects: [], landmarks: [] },
         checks: QUALITY_CATEGORIES.map(category => ({ category, verdict: excluded && category === (blocked === 'citation' ? 'identity' : 'safety') ? 'defect' : 'pass',
           observation: whitespace ? ' pose ok ' : 'pose ok', correction: excluded ? 'Correct the marked synthetic issue' : '', issues: excluded && category === (blocked === 'citation' ? 'identity' : 'safety')
             ? [{ impact: blocked === 'citation' ? 'identity' : 'safety', requirement: 'unknown_requirement', note: 'Synthetic excluded first attempt' }] : [] })) };
       const { review, assessment } = assessAuditionReview(rawReview, imageSha, canonicalHash(n), [], []);
-      const attempt = { candidate: { imageName: `${step}.png`, imageSha }, review, assessment,
+      const attempt = { ...(page2 && n === 2 ? { attempt: a } : {}), candidate: { imageName: `${step}.png`, imageSha }, review, assessment,
         ...(excluded ? {} : { identity: measured }) }; attempts.push(attempt);
       const usage = { input_tokens: 100, output_tokens: 100 };
       await record(step, { usable: true, model: cp.authority.imageModelPolicy?.model ?? 'gpt-image-2', output: { b64, imageSha }, raw: { data: [{ b64_json: b64 }], usage }, estimatedMicroUsd: auditionUsageCost(usage, 'image') });
@@ -286,6 +297,16 @@ describe('Q5/Q11 actual raw-evidence admission (producer/compiler boundary isola
     expect((await probe(decision, decision)).forwarded).not.toBeNull();
   });
 
+  // Codex F9: the engine's unchanged guard buys no review for a correction that returned bytes already drawn for the page.
+  it('admits an unreviewed identical second drawing beside a fully reviewed chosen third; a changed unreviewed one is refused', async () => {
+    const same = await fixture(false, false, undefined, undefined, undefined, 'unchanged_second');
+    expect(same.cp.calls.page_2_1_qa).toBeUndefined();
+    const admitted = await admitEngineBookEvidence(same.db, same.storage, same.context);
+    expect(admitted).toHaveLength(9);
+    expect(admitted[2].attempts).toHaveLength(3);
+    const changed = await fixture(false, false, undefined, undefined, undefined, 'changed_second');
+    await expect(admitEngineBookEvidence(changed.db, changed.storage, changed.context)).rejects.toThrow('engine_readmission_call_missing');
+  }, 120_000);
   it('R2 P3 derives the identity exception from verified raw review rather than a saved safety flag',async()=>{
     const s=await fixture(false,false),asset=await import('../private-assets').then(m=>m.loadEnginePrivateAsset(s.db,s.cp.outputs.native_book));
     const native=JSON.parse((await s.storage.read(asset.key)).toString('utf8'));native.pages[0].attempts[0].assessment.safetyBlocked=true;

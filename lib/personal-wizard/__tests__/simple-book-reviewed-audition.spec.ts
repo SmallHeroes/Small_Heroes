@@ -3436,6 +3436,30 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(draws.get('page_5_0')!.prompt).not.toContain('fitted cap');
     });
 
+    it('Codex F11: the ladder\'s canonical-only safe redraw keeps the physical frame state but never names an earlier view it lacks', async () => {
+      const run = await proofInput(within, BOOK);
+      scenePackets.frame = (...a: unknown[]) => ({ context: continuityPacket(a[2] as number), render: { prompt: `PAGE ${a[2]}` } });
+      try {
+        await runNativeBookFrames({ ...run.input, ...recoveryOptions, frameContinuityDraw: FRAME_CONTINUITY_DRAW, pageRedraw: PAGE_REDRAW_RECOVERY,
+          pageDelivery: PAGE_DELIVERY_LADDER, identity: async (...a: Parameters<typeof run.input.identity>) =>
+            /^page_2_[01]_identity$/.test(a[0]) ? identity(.69) : run.input.identity(...a) });
+      } finally { scenePackets.frame = null; }
+      const draws = new Map(run.h.args.render.mock.calls.map(([step, prompt, refs, mode]) =>
+        [step, { prompt: prompt as string, refs: (refs as any[]).map(r => r.imageName), mode }]));
+      expect(draws.get('page_2_0')).toMatchObject({ mode: 'book_identity_continuity' });
+      expect(draws.get('page_2_0')!.prompt).toContain('Use the attached earlier view');
+      const safe = draws.get('page_2_2')!;
+      expect(safe.mode).toBe('book_identity');
+      expect(safe.refs).toHaveLength(4);
+      expect(safe.prompt).toContain('EFFECTIVE PHYSICAL FRAME STATE');
+      expect(safe.prompt).toContain('fitted cap, lid or stopper');
+      expect(safe.prompt).not.toContain('SAME-SCENE COMPARISON');
+      expect(safe.prompt).not.toContain('attached earlier view');
+      expect(safe.prompt).toContain(PAGE_LADDER_SAFE_REDRAW_RULES);
+      // The review of the safe redraw still judges against its own bound comparison context.
+      expect((run.h.contexts.get('page_2_2_qa') as any).frameContinuity.comparison).toMatchObject({ pageNumber: 1 });
+    });
+
     it('frame-continuity-draw: absent, every draw, prompt and judged context is the historical one', async () => {
       const { run, draws } = await continuityRun(false);
       for (const [step, draw] of draws) {
@@ -4060,20 +4084,22 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(same.hold).toMatchObject({ attempts: 3, reason: 'edit_exhausted' });
     });
 
-    it('a delivered page resumes with zero calls; a changed delivery record or a disabled policy refuses it', async () => {
+    it('Codex F10: the ladder never resumes saved page records; the same receipts re-derive the identical pages and delivery', async () => {
       const first = await run(story);
       const saved = Object.fromEntries([0, 1, 2].map(n => [n, first.h.saved.get(`page_${n}`) as SavedPage]));
-      const resume = async (pages: Record<number, SavedPage>, options: Record<string, unknown> = ladderOptions) => run(() => ({ resumePages: pages }), options);
-      const again = await resume(saved);
-      expect(again.error).toBeNull();
-      expect(again.drawn).toEqual(rest);
-      expect(again.model.status).toBe('delivered_with_residuals');
-      for (const delivery of [{ ...saved[2].delivery!, ladderAttempt: 1 }, { ...saved[2].delivery!, reason: 'shipped' }, { ...saved[2].delivery!, extra: true }])
-        expect((await resume({ ...saved, 2: { ...saved[2], delivery: delivery as any } })).error).toBe('audition_resume_binding');
-      // A non-deliverable attempt claimed as chosen is refused (the chosen attempt is re-derived, never trusted).
-      const swapped = { ...saved[2], chosen: { ...saved[2].chosen, identity: identity(.69) } };
-      expect((await resume({ ...saved, 2: swapped })).error).toBe('audition_resume_binding');
-      expect((await resume(saved, { ...ladderOptions, pageDelivery: undefined })).error).toBe('page_proof_scope');
+      // Any saved prefix (genuine, a changed reason, a forged measurement) is refused before any callback.
+      for (const pages of [saved, { ...saved, 2: { ...saved[2], delivery: { ...saved[2].delivery!, reason: 'unsafe_or_invalid' as const } } },
+        { ...saved, 0: { ...saved[0], chosen: { ...saved[0].chosen, identity: identity(.82) } } }]) {
+        const again = await run(() => ({ resumePages: pages }));
+        expect(again.error).toBe('page_proof_scope');
+        expect(again.drawn).toEqual([]);
+      }
+      // A host re-entry replays the same settled answers: every page, its order, measurements and delivery re-derive identically.
+      const replay = await run(story);
+      for (const n of [0, 1, 2, 3, 4, 5, 6, 7, 8]) expect(replay.h.saved.get(`page_${n}`)).toEqual(first.h.saved.get(`page_${n}`));
+      // A saved record never resumes outside a re-derivation, even without the ladder.
+      expect((await run(() => ({ resumePages: { 0: saved[0], 1: saved[1], 2: saved[2] } }), { ...ladderOptions, pageDelivery: undefined })).error)
+        .toBe('page_proof_scope');
     });
 
     it('requires page redraw and never composes with a QA continuation', async () => {
