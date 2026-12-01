@@ -33,6 +33,11 @@ type Props = {
   /** The current clip was already sent once; sending again needs a new recording. */
   clipSent: boolean;
   onSend: () => void;
+  /**
+   * Codex VOICE-F1: a clip recorded under the "stays on the device" notice, now that live processing is available. It is
+   * offered for sending only as an explicit choice, with the external-processing notice right beside the button.
+   */
+  sendOffer?: boolean;
 };
 
 const RETRYABLE = new Set(['permission_denied', 'no_device', 'device_busy', 'empty', 'failed']);
@@ -50,6 +55,7 @@ export function RecorderPanel({
   recordMoreLabel,
   clipSent,
   onSend,
+  sendOffer = false,
 }: Props) {
   const level = useLevelMeter(stream);
   const clipUrl = useObjectUrl(snapshot.clip?.blob ?? null);
@@ -100,6 +106,14 @@ export function RecorderPanel({
     phase === 'recorded' && clip ? (
       <>
         {liveIntake && !clip.sendable ? <p className={styles.hint}>{RECORDER.notSendable}</p> : null}
+        {sendOffer && !liveIntake && clip.sendable && !clipSent ? (
+          <div className={styles.actionsRow} data-send-offer="local">
+            <p className={styles.privacyLine}>{RECORDER.privacyLive}</p>
+            <button type="button" className={styles.btnPrimarySmall} onClick={onSend}>
+              {RECORDER.sendLocalClip}
+            </button>
+          </div>
+        ) : null}
         <div className={styles.actionsRow}>
           {liveIntake && clip.sendable && !clipSent ? (
             <button type="button" className={styles.btnPrimarySmall} onClick={onSend}>
@@ -148,6 +162,8 @@ export function RecorderPanel({
             {recordMoreLabel}
           </button>
         )}
+        {/* A live "add by voice" from the card: the external-processing notice is visible before recording starts. */}
+        {liveIntake && !clipControls ? <p className={styles.privacyLine}>{RECORDER.privacyLive}</p> : null}
       </div>
     );
   }

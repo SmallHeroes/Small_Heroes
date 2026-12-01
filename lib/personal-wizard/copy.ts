@@ -265,6 +265,8 @@ export const RECORDER = {
   retry: 'לנסות שוב',
   level: 'עוצמת הקול שהמיקרופון קולט',
   sent: 'ההקלטה נשלחה לעיבוד.',
+  /** A clip recorded under "stays on the device": sending it is an explicit choice, next to the notice (Codex VOICE-F1). */
+  sendLocalClip: 'לשלוח את ההקלטה הזו לעיבוד',
   privacyLive:
     'ההקלטה והתמלול נשלחים לעיבוד אצל ספק חיצוני ואינם נשמרים אצלנו. הספק עשוי לשמור את טקסט התמלול עד 30 יום לבדיקות אבטחה.',
   privacyWritten:

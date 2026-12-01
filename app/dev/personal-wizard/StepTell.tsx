@@ -61,6 +61,13 @@ type Props = {
   };
   playback: { playingId: string | null; play: (id: string, url: string) => void; stop: () => void };
   liveIntake: boolean;
+  /**
+   * Whether the CURRENT recording may be sent for live processing (Codex VOICE-F1): fixed when it started, under the
+   * notice shown then. Defaults to `liveIntake`.
+   */
+  recorderLive?: boolean;
+  /** A recording made locally while live intake was off, and live intake is available now: an explicit send offer with the notice. */
+  offerLocalSend?: boolean;
   signInRequired?: boolean;
   intakeNotice: IntakeNotice | null;
   lateIgnored: boolean;
@@ -100,7 +107,8 @@ export function StepTell(props: Props) {
     stream: recorder.stream,
     controller: recorder.controller,
     playback,
-    liveIntake,
+    liveIntake: props.recorderLive ?? liveIntake,
+    sendOffer: props.offerLocalSend === true,
     voiceCta: copy.voiceCta,
     cuesTitle: copy.cuesTitle,
     cues: MUST_HAVE_CUES,

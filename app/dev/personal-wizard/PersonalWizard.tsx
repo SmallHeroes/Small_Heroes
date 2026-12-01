@@ -31,6 +31,7 @@ import {
   type LiveIntakeResponse,
 } from '@/lib/personal-wizard/intake-live-client';
 import type { RecordedClip } from '@/lib/personal-wizard/recorder';
+import { nextStartedLive, recordingRoute, type StartedLive } from '@/lib/personal-wizard/recording-route';
 import { watchAvailability } from '@/lib/personal-wizard/availability-client';
 import { prepareEnginePhotoUpload } from '@/lib/engine-site/photo-upload-client';
 import { ENGINE_SITE_LAUNCH_OFFER, engineSitePriceIls } from '@/lib/engine-site/offer-definition';
@@ -295,13 +296,24 @@ export function PersonalWizard({ options, nativeBookPreview = false, simpleBookP
 
   // "Done, organise the details" requests exactly one submission; the controller hands it out once.
   const recorderPhase = recorder.snapshot.phase;
+  // Codex VOICE-F1: where a recording goes is fixed when it STARTS, under the notice the parent saw then. A recording
+  // begun while the screen said "stays on the device" stays local even if live intake becomes available mid-recording
+  // or after it; it can leave only through an explicit send offer shown with the external-processing notice.
+  const [recordingStartedLive, setRecordingStartedLive] = useState<StartedLive>(null);
   useEffect(() => {
-    if (!liveIntake || !sendRequested || recorderPhase !== 'recorded') return;
+    // `liveIntake` is true (live) or 'audio' (the dev machine's local voice path); both route a clip off the device.
+    setRecordingStartedLive(current => nextStartedLive(current, recorderPhase, Boolean(liveIntake)));
+    // Only a phase change captures; a later liveIntake change must not rewrite the started recording's route.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recorderPhase]);
+  const { recorderLive, offerLocalSend } = recordingRoute(Boolean(liveIntake), recordingStartedLive);
+  useEffect(() => {
+    if (!recorderLive || !sendRequested || recorderPhase !== 'recorded') return;
     const clip = recorderController()?.takeSendRequest();
     if (clip) sendClip(clip);
     // sendClip reads the latest draft through the store ref; re-running on its identity is not wanted.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveIntake, sendRequested, recorderPhase, recorderController]);
+  }, [recorderLive, sendRequested, recorderPhase, recorderController]);
 
   const abortLive = () => {
     pendingLive.current?.controller.abort();
@@ -546,6 +558,8 @@ export function PersonalWizard({ options, nativeBookPreview = false, simpleBookP
             recorder={recorder}
             playback={playback}
             liveIntake={Boolean(liveIntake)}
+            recorderLive={recorderLive}
+            offerLocalSend={offerLocalSend}
             signInRequired={intakeSignInRequired}
             intakeNotice={intakeNotice}
             lateIgnored={lateIgnored}
