@@ -3,6 +3,7 @@ import { prisma } from '@/lib/prisma';
 import { ENGINE_QA_SESSION_ID, ENGINE_QA_SESSION_PREFIX, engineQaRequired, engineQaScope, engineQaMaxOrders } from '@/lib/engine-site/qa-order-policy';
 import { engineSiteCheckoutEnabled } from '@/lib/engine-site/offer';
 import { engineOrderIntakeEnabled } from '@/lib/engine-site/personal-orders';
+import { engineQaVoiceIntakeSettings } from '@/lib/engine-site/qa-voice-intake';
 import { configuredEngineSpendPolicy, engineProfileAuthority } from '@/lib/engine-site/platform-policy';
 import { ENGINE_HOSTED_RESPONSES_WAIT_MS } from '@/lib/engine-site/current-engine-policy';
 import { assertEnginePrivateDatabase, assertEnginePrivateStoragePolicy } from '@/lib/engine-site/private-assets';
@@ -44,6 +45,12 @@ export async function GET() {
     ...(policy?.qaWorkerDispatch ? { workerDispatch: policy.qaWorkerDispatch } : {}),
     productionResourceLeak: findProdResourceLeak(process.env) !== null,
     flags: { checkout: engineSiteCheckoutEnabled(), intake: engineOrderIntakeEnabled(), fulfillment: engineFulfillmentEnabled() },
+    // Non-secret: whether the order Wizard offers voice, its models and per-process ceilings (never the key or the parent).
+    voiceIntake: (() => {
+      const voice = engineQaVoiceIntakeSettings();
+      return voice.enabled ? { enabled: true, transcribeModel: voice.config.transcribeModel, extractModel: voice.config.extractModel,
+        budgetUsdPerInstance: voice.config.budgetUsd, maxJobsPerInstance: voice.config.maxJobs } : { enabled: false, reason: voice.reason };
+    })(),
     spendPolicy: policy ? { valid: true, revisionMatches: true, maximumUsd: policy.maximumMicroUsd / 1e6, maximumCalls: policy.maximumCalls,
       currentEngine: 'currentEngine' in profile, profileVersion: policy.engineProfile?.version ?? null,
       imageModel: policy.engineProfile?.imageModelPolicy ?? null,
