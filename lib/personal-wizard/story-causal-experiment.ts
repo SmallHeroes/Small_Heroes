@@ -178,9 +178,11 @@ export function compileCausalEdit(prepared: PreparedStory, original: StoryReview
 }
 
 export function causalReviewPackets(prepared: PreparedStory, original: StoryReviewDocument, revised: StoryReviewDocument,
-  childProfile?: import('./simple-story-child-policy').ChildStoryProfile) {
-  const existing = prepareStoryTextReview(prepared, original, revised, childProfile);
-  const packets = { original: prepareOriginalStoryTextReview(prepared, original, childProfile), final: existing.final, comparison: existing.comparison };
+  childProfile?: import('./simple-story-child-policy').ChildStoryProfile,
+  /** Only the simple-story comparison projection passes `edited_facts` (see StoryReviewFactBinding). */
+  factBinding: 'strict' | 'edited_facts' = 'strict') {
+  const existing = prepareStoryTextReview(prepared, original, revised, childProfile, factBinding);
+  const packets = { original: prepareOriginalStoryTextReview(prepared, original, childProfile, factBinding), final: existing.final, comparison: existing.comparison };
   for (const [kind, packet] of Object.entries(packets)) addCausalCriticInstructions(kind, packet);
   return packets;
 }

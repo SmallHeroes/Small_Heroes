@@ -13,19 +13,26 @@ const digest = (v: unknown) => createHash('sha256').update(canonicalJson(v)).dig
 const prose = (v: StoryReviewDocument) => ({ title: v.manuscript.title, pages: v.manuscript.pages.map(({ pageNumber, text }) => ({ pageNumber, text })) });
 
 /**
- * Source-bound text QA packets, no SDK/dispatch/billing and no editor self-assessments.
- * The original side is the author's draft. Its plan may cite a fact id the writer's own draft check flags (`unknown_fact`) and hands to
- * the editor to correct (e.g. an id copied with a stray space). Plan fact ids never enter a review packet (brief and prose only), so the
- * approved-fact rule binds the edited document; every other binding (request, character, plan digest, spreads, pages, resilience) binds
- * both. `draftOnly`: the original-only reading, whose "revised" argument is the same draft.
+ * How the approved-fact rule binds the two documents. Every other binding (request, character, plan digest, spreads, pages,
+ * resilience) always binds both.
+ * - `strict` (default, every legacy caller): both documents cite approved facts only.
+ * - `edited_facts`: the simple-story comparison projection. The original is the author's draft, whose plan may cite a fact id the writer's
+ *   own draft check flagged (`unknown_fact`) and handed to the editor to correct (e.g. an id copied with a stray space). Plan fact ids
+ *   never enter a review packet (brief and prose only). The edited document, the current candidate, must cite approved facts only; an
+ *   unrecognized draft id is neither required nor treated as approved.
+ * - `edited_facts_draft_reading`: the same projection's original-only reading (its "revised" argument is the same draft).
  */
+export type StoryReviewFactBinding = 'strict' | 'edited_facts' | 'edited_facts_draft_reading';
+
+/** Source-bound text QA packets, no SDK/dispatch/billing and no editor self-assessments. */
 export function prepareStoryTextReview(prepared: PreparedStory, rawOriginal: unknown, rawRevised: unknown, childProfile?: ChildStoryProfile,
-  draftOnly = false) {
+  factBinding: StoryReviewFactBinding = 'strict') {
+  if (!['strict', 'edited_facts', 'edited_facts_draft_reading'].includes(factBinding)) throw Error('story_text_review_source_binding');
   if (childProfile) assertChildStoryProfile(childProfile, prepared.brief.child.age);
   const original = document.parse(rawOriginal), revised = document.parse(rawRevised);
   const ids = new Set(prepared.brief.facts.map(f => f.id));
   for (const doc of [original, revised]) {
-    const factsBound = doc === revised && !draftOnly;
+    const factsBound = factBinding === 'strict' || factBinding === 'edited_facts' && doc === revised;
     if (canonicalJson(doc) !== canonicalJson(doc === original ? rawOriginal : rawRevised) ||
       doc.characterDigest !== prepared.brief.companion.characterDigest || doc.plan.requestId !== prepared.brief.requestId ||
       doc.manuscript.requestId !== prepared.brief.requestId || digest(doc.plan) !== doc.manuscript.planDigest ||
@@ -53,8 +60,10 @@ export function prepareStoryTextReview(prepared: PreparedStory, rawOriginal: unk
 }
 
 /** Isolated original-only reading. Never includes the editor or a second version. */
-export function prepareOriginalStoryTextReview(prepared: PreparedStory, rawOriginal: unknown, childProfile?: ChildStoryProfile) {
-  const packet = prepareStoryTextReview(prepared, rawOriginal, rawOriginal, childProfile, true).final;
+export function prepareOriginalStoryTextReview(prepared: PreparedStory, rawOriginal: unknown, childProfile?: ChildStoryProfile,
+  factBinding: 'strict' | 'edited_facts' = 'strict') {
+  const packet = prepareStoryTextReview(prepared, rawOriginal, rawOriginal, childProfile,
+    factBinding === 'edited_facts' ? 'edited_facts_draft_reading' : 'strict').final;
   return { ...packet, version: 'personal-story-text-review/original-v1',
     instructions: packet.instructions.replace('FINAL complete', 'ORIGINAL complete') };
 }

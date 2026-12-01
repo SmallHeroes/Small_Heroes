@@ -142,7 +142,17 @@ function historicalReadingPackets(request: unknown, result: CurrentSimpleStoryRe
   const original = compileSimpleStory(prepared, baseline, result.accounting, continued ? 'continuation' : repaired);
   const document = (r: typeof original) => ({ plan: r.plan, manuscript: r.manuscript,
     characterDigest: prepared.brief.companion.characterDigest });
-  const packets = causalReviewPackets(preparePersonalStory(request, options), document(original), document(result), prepared.book.childStoryProfile);
+  // The edited story is the current candidate: its plan must cite approved facts. The author's draft is compared by prose only, so a draft
+  // fact id the writer's draft check flagged and the editor corrected does not refuse the reading (order cmx5bnkqc, 12/02).
+  // Any remaining binding refusal is a deterministic decision on these saved inputs: a fixed story-family code, never an infrastructure retry.
+  let packets: ReturnType<typeof causalReviewPackets>;
+  try {
+    packets = causalReviewPackets(preparePersonalStory(request, options), document(original), document(result), prepared.book.childStoryProfile, 'edited_facts');
+  } catch (error) {
+    if (error instanceof Error && error.message === 'story_text_review_source_binding')
+      throw Object.assign(new SimpleStorySourceError('review_source_binding'), { cause: error });
+    throw error;
+  }
   if (prepared.version === SIMPLE_STORY_DELIGHT_VERSION) {
     for (const packet of Object.values(packets)) packet.instructions += DELIGHT_REVIEW_INSTRUCTIONS;
   } else if (prepared.version === SIMPLE_CHILD_VERSION) {

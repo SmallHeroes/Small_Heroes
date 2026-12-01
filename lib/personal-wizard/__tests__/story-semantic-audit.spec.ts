@@ -166,15 +166,23 @@ describe('semantic edit accountability, not semantic truth', () => {
     };
     const draft = withSlip(structuredClone(f.result.editing.original));
     const edited = { plan: f.result.plan, manuscript: f.result.manuscript, characterDigest: f.result.characterDigest };
-    const packets = prepareStoryTextReview(p, draft, edited);
+    // Legacy callers stay strict: the draft is the only or current candidate there.
+    expect(() => prepareStoryTextReview(p, draft, edited)).toThrow('story_text_review_source_binding');
+    expect(() => prepareOriginalStoryTextReview(p, draft)).toThrow('story_text_review_source_binding');
+    // The simple-story comparison projection (edited_facts): the draft's flagged id is not required, and never shown to the reviewer.
+    const packets = prepareStoryTextReview(p, draft, edited, undefined, 'edited_facts');
     expect(JSON.stringify(packets)).not.toContain(p.brief.facts[0].id.slice(0, 5) + ' ');
-    expect(prepareOriginalStoryTextReview(p, draft).version).toBe('personal-story-text-review/original-v1');
-    // The same slip in the EDITED document is still refused, and every other draft binding still holds.
-    expect(() => prepareStoryTextReview(p, draft, withSlip(structuredClone(edited)))).toThrow('story_text_review_source_binding');
+    expect(prepareOriginalStoryTextReview(p, draft, undefined, 'edited_facts').version).toBe('personal-story-text-review/original-v1');
+    // Clean pair: the projection's packets are byte-identical to the strict ones.
+    const cleanDraft = structuredClone(f.result.editing.original);
+    expect(prepareStoryTextReview(p, cleanDraft, edited, undefined, 'edited_facts')).toEqual(prepareStoryTextReview(p, cleanDraft, edited));
+    // The same slip in the EDITED (current) document is still refused, and every other draft binding still holds.
+    expect(() => prepareStoryTextReview(p, draft, withSlip(structuredClone(edited)), undefined, 'edited_facts')).toThrow('story_text_review_source_binding');
     const foreign = structuredClone(draft); foreign.plan.requestId = 'other'; reDigest(foreign);
-    expect(() => prepareStoryTextReview(p, foreign, edited)).toThrow('story_text_review_source_binding');
+    expect(() => prepareStoryTextReview(p, foreign, edited, undefined, 'edited_facts')).toThrow('story_text_review_source_binding');
     const stale = structuredClone(draft); stale.manuscript.planDigest = 'a'.repeat(64);
-    expect(() => prepareStoryTextReview(p, stale, edited)).toThrow('story_text_review_source_binding');
+    expect(() => prepareStoryTextReview(p, stale, edited, undefined, 'edited_facts')).toThrow('story_text_review_source_binding');
+    expect(() => prepareStoryTextReview(p, draft, edited, undefined, 'loose' as never)).toThrow('story_text_review_source_binding');
   });
   it('retains archived v2 without inventing an audit', async () => {
     const { f } = await setup(); const archived = structuredClone(f.result);

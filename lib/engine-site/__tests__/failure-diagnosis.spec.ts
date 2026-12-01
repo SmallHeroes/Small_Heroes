@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { SimpleStoryboardDiagnosticError } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { SimpleStoryError } from '@/lib/personal-wizard/simple-story-engine';
+import { SimpleStorySourceError } from '@/lib/personal-wizard/simple-story-source';
 import { EngineSiteError, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED, engineQualityHoldDomain } from '../contract';
 import { engineDeterministicFailure, engineErrorCode, engineOwnershipLost, engineRefusalOutsideCalls } from '../failure-policy';
 import { engineFailureDiagnosis, engineFailureDiagnosisSchema } from '../failure-diagnosis';
@@ -71,6 +72,14 @@ describe('a preparation stage names a compiler refusal raised outside any call, 
     const story = await caught(engineRefusalOutsideCalls(runtime(async () => answer), ENGINE_STORY_PREPARATION_REFUSED, async () => {
       throw new SimpleStoryError('simple_story_compile_invalid', { output: CANARY }); }));
     expect(engineErrorCode(story)).toBe(ENGINE_STORY_PREPARATION_REFUSED);
+    // Order cmx5bnkqc: a review-source binding refusal on saved story inputs is a fixed story code, not an infrastructure retry.
+    const binding = Object.assign(new SimpleStorySourceError('review_source_binding'), { cause: Error('story_text_review_source_binding') });
+    const held = await caught(engineRefusalOutsideCalls(runtime(async () => answer), ENGINE_STORY_PREPARATION_REFUSED, async () => { throw binding; }));
+    expect(engineErrorCode(held)).toBe(ENGINE_STORY_PREPARATION_REFUSED);
+    expect(engineFailureDiagnosis(held).chain[1]).toEqual({ name: 'Error', code: 'simple_story_source_review_source_binding' });
+    // The bare legacy refusal (no trusted family) stays the existing infrastructure path.
+    const bare = Error('story_text_review_source_binding');
+    expect(await caught(engineRefusalOutsideCalls(runtime(async () => answer), ENGINE_STORY_PREPARATION_REFUSED, async () => { throw bare; }))).toBe(bare);
     // A family belongs to its stage: a storyboard refusal is not a story refusal, and the reverse.
     const other = Error('storyboard_claim_basis_requirement_shape');
     expect(await caught(engineRefusalOutsideCalls(runtime(async () => answer), ENGINE_STORY_PREPARATION_REFUSED, async () => { throw other; }))).toBe(other);
