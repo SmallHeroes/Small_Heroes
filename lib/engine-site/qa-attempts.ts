@@ -7,7 +7,9 @@ import { parseEngineCheckpoint } from './durable-worker';
 import { assetBytesSha256, loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope } from './qa-order-policy';
-import { readQaSettledResult } from './qa-storyboard-reviews';
+import { ENGINE_SAVED_PAGE_HELD } from './contract';
+import { projectQaSavedPageHold } from './qa-saved-page';
+import { qaHeldOrderState, readQaSettledResult } from './qa-storyboard-reviews';
 import { engineOperatorIds } from './reader';
 
 /**
@@ -33,7 +35,8 @@ const PAGE_STEP = /^page_([0-8])_(\d{1,2})$/;
 export const QA_ATTEMPTS_API = '/api/engine-site/v1/qa/attempts';
 
 type Checkpoint = ReturnType<typeof parseEngineCheckpoint>;
-type Gate = { ok: true; checkpoint: Checkpoint; orderStatus: string } | { ok: false; status: 401 | 403 | 404; error: string };
+/** pageHeld: the order is parked on a saved illustration-page hold (the same order checks as the saved-hold continuation views). */
+type Gate = { ok: true; checkpoint: Checkpoint; orderStatus: string; pageHeld: boolean } | { ok: false; status: 401 | 403 | 404; error: string };
 
 /** Every gate before any storage read. 404 = not a QA surface / not a QA order; 401 = no session; 403 = another account. */
 export async function qaAttemptsGate(req: NextRequest, orderId: string, ports: QaAttemptsPorts): Promise<Gate> {
@@ -52,7 +55,7 @@ export async function qaAttemptsGate(req: NextRequest, orderId: string, ports: Q
   let checkpoint: Checkpoint;
   try { checkpoint = parseEngineCheckpoint(order.generationJob.pipelineCache); } catch { return { ok: false, status: 404, error: 'not_found' }; }
   if (checkpoint.authority.orderId !== orderId) return { ok: false, status: 404, error: 'not_found' };
-  return { ok: true, checkpoint, orderStatus: String(order.status) };
+  return { ok: true, checkpoint, orderStatus: String(order.status), pageHeld: qaHeldOrderState(order, checkpoint, orderId, [ENGINE_SAVED_PAGE_HELD]) };
 }
 
 // The review answer, read leniently for display (the engine itself validates it strictly when it decides).
@@ -71,7 +74,13 @@ const savedPageShape = z.object({ pageNumber: z.number(), status: z.string().opt
 export type QaAttemptCheck = { category: string; verdict: string; observation: string; correction: string;
   issues: { impact: string; requirement: string; note: string }[] };
 export type QaAttempt = {
-  step: string; attempt: number; imageUrl: string | null;
+  step: string; attempt: number;
+  /** Only for a settled drawing whose receipt holds usable image bytes (the image handler re-verifies the same bytes). */
+  imageUrl: string | null;
+  /** drawing: not settled yet; drawn: usable image bytes; unavailable: the drawing settled without a usable image (no link, no review). */
+  draw: 'drawing' | 'drawn' | 'unavailable';
+  /** This drawing's bytes are the candidate the page's saved hold names. */
+  heldCandidate: boolean;
   /** The review's own checks (every category; pass included), first answer and, when the engine re-asked, the recheck. */
   review: { step: string; checks: QaAttemptCheck[] }[];
   /** The engine's decision for a finished page: qa_supported, held, review_unusable, ... (null while the page is still being drawn). */
@@ -80,8 +89,17 @@ export type QaAttempt = {
   identity: { status: string; score: number | null; threshold: number | null; reason: string | null } | null;
   chosen: boolean;
 };
-export type QaAttemptsPage = { pageNumber: number; complete: boolean; status: string | null; attempts: QaAttempt[] };
-export type QaAttemptsPayload = { orderId: string; orderStatus: string; phase: string; pages: QaAttemptsPage[] };
+/** The saved hold that stopped a page on this run (the engine's own record; nothing more is drawn or reviewed for it on this run). */
+export type QaAttemptsHold = { reason: string; attempts: number; candidateSha: string | null; rechecked: boolean;
+  reviewEndedAtOutputLimit: boolean; reviewBudgetExhausted: boolean; correctionBudgetExhausted: boolean; requirements: string[] };
+export type QaAttemptsPage = {
+  pageNumber: number;
+  /** complete: the page has its saved result; stopped: a saved hold parked the order on this page; in_progress: still being drawn/reviewed. */
+  state: 'complete' | 'stopped' | 'in_progress';
+  complete: boolean; status: string | null; hold: QaAttemptsHold | null; attempts: QaAttempt[];
+};
+/** drawing: the run is still in its story/drawing phases (an unfinished page there is genuinely active; otherwise it is not). */
+export type QaAttemptsPayload = { orderId: string; orderStatus: string; phase: string; drawing: boolean; pages: QaAttemptsPage[] };
 
 async function readSavedPage(db: PrismaClient, storage: () => EnginePrivateStorage, orderId: string, cp: Checkpoint, pageNumber: number) {
   const id = cp.outputs[`native_page_${pageNumber}`];
@@ -109,45 +127,67 @@ async function readIdentity(db: PrismaClient, storage: () => EnginePrivateStorag
     threshold: typeof out.threshold === 'number' ? out.threshold : null, reason: typeof out.reasonCode === 'string' ? out.reasonCode : null };
 }
 
-/** The per-page attempts of a gated order: everything settled so far, in drawing order. */
+/** A settled drawing's image bytes when its bound receipt holds exactly one usable image; otherwise null (a known unusable response). */
+async function settledImageBytes(db: PrismaClient, storage: () => EnginePrivateStorage, orderId: string, cp: Checkpoint, step: string) {
+  if (!cp.calls[step]?.settled) return null;
+  const result = await readQaSettledResult(db, storage, orderId, cp, step);
+  const raw = result?.raw as { data?: { b64_json?: unknown }[] } | undefined, output = result?.output as { b64?: unknown } | undefined;
+  if (!result?.usable || typeof output?.b64 !== 'string' || raw?.data?.length !== 1 || raw.data[0].b64_json !== output.b64) return null;
+  return Buffer.from(output.b64, 'base64');
+}
+
+const holdView = (hold: NonNullable<Awaited<ReturnType<typeof projectQaSavedPageHold>>>): QaAttemptsHold => ({
+  reason: hold.reason, attempts: hold.attempts, candidateSha: hold.candidateSha, rechecked: hold.rechecked,
+  reviewEndedAtOutputLimit: hold.reviewEndedAtOutputLimit, reviewBudgetExhausted: hold.reviewBudgetExhausted === true,
+  correctionBudgetExhausted: hold.correctionBudgetExhausted === true, requirements: [...hold.requirements] });
+
+/**
+ * The per-page attempts of a gated order: everything settled so far, in drawing order. pageHeld comes from the gate (the order is parked
+ * on a saved illustration-page hold); the hold itself is read through the same bound projection the saved-hold continuations use.
+ */
 export async function readQaAttempts(db: PrismaClient, storage: () => EnginePrivateStorage, orderId: string, cp: Checkpoint,
-  orderStatus: string): Promise<QaAttemptsPayload> {
+  orderStatus: string, pageHeld = false): Promise<QaAttemptsPayload> {
   const byPage = new Map<number, { step: string; attempt: number }[]>();
   for (const step of Object.keys(cp.calls)) {
     const m = PAGE_STEP.exec(step); if (!m) continue;
     const list = byPage.get(Number(m[1])) ?? []; list.push({ step, attempt: Number(m[2]) }); byPage.set(Number(m[1]), list);
   }
+  const hold = pageHeld ? await projectQaSavedPageHold(db, storage, orderId, cp).catch(() => undefined) : undefined;
+  if (hold && !byPage.has(hold.pageNumber)) byPage.set(hold.pageNumber, []);
   const pages: QaAttemptsPage[] = [];
   for (const pageNumber of [...byPage.keys()].sort((a, b) => a - b)) {
     const saved = await readSavedPage(db, storage, orderId, cp, pageNumber);
+    const pageHold = !saved && hold?.pageNumber === pageNumber ? hold : undefined;
     const chosenName = saved?.chosen?.candidate.imageName ?? null;
     const attempts: QaAttempt[] = [];
     for (const { step, attempt } of byPage.get(pageNumber)!.sort((a, b) => a.attempt - b.attempt)) {
       const record = saved?.attempts.find(a => a.candidate?.imageName === `${step}.png`);
+      const bytes = await settledImageBytes(db, storage, orderId, cp, step).catch(() => null);
+      const draw = !cp.calls[step]?.settled ? 'drawing' as const : bytes ? 'drawn' as const : 'unavailable' as const;
       const review = (await Promise.all([`${step}_qa`, `${step}_qa2`].map(s => readReview(db, storage, orderId, cp, s))))
         .filter((r): r is NonNullable<typeof r> => r !== null);
       const identity = record?.identity ? { status: record.identity.status, score: record.identity.resemblanceScore ?? null,
         threshold: record.identity.threshold ?? null, reason: record.identity.reasonCode ?? null }
         : await readIdentity(db, storage, orderId, cp, `${step}_identity`);
-      attempts.push({ step, attempt, imageUrl: cp.calls[step]?.settled ? `${QA_ATTEMPTS_API}/${encodeURIComponent(orderId)}/image/${step}` : null,
-        review, status: record?.status ?? null, error: record?.error ?? null,
+      attempts.push({ step, attempt, draw, imageUrl: draw === 'drawn' ? `${QA_ATTEMPTS_API}/${encodeURIComponent(orderId)}/image/${step}` : null,
+        heldCandidate: !!(bytes && pageHold?.candidateSha && assetBytesSha256(bytes) === pageHold.candidateSha),
+        review, status: record?.status ?? null, error: record?.error ?? (draw === 'unavailable' ? 'image_unavailable' : null),
         findings: record?.assessment ? record.assessment.findings.map(f => ({ category: f.category, verdict: f.verdict, impact: f.impact,
           requirement: f.requirement, note: f.note })) : null,
         identity, chosen: chosenName === `${step}.png` });
     }
-    pages.push({ pageNumber, complete: !!saved, status: saved?.status ?? null, attempts });
+    pages.push({ pageNumber, state: saved ? 'complete' : pageHold ? 'stopped' : 'in_progress', complete: !!saved,
+      status: saved?.status ?? (pageHold ? 'held' : null), hold: pageHold ? holdView(pageHold) : null, attempts });
   }
-  return { orderId, orderStatus, phase: String(cp.phase), pages };
+  return { orderId, orderStatus, phase: String(cp.phase), drawing: cp.phase === 'story' || cp.phase === 'native', pages };
 }
 
 /** One page drawing's exact bytes, re-verified from its bound receipt (and, for a finished page, its recorded candidate hash). */
 export async function readQaAttemptImage(db: PrismaClient, storage: () => EnginePrivateStorage, orderId: string, cp: Checkpoint, step: string) {
   const m = PAGE_STEP.exec(step);
-  if (!m || !cp.calls[step]?.settled) return null;
-  const result = await readQaSettledResult(db, storage, orderId, cp, step);
-  const raw = result?.raw as { data?: { b64_json?: unknown }[] } | undefined, output = result?.output as { b64?: unknown } | undefined;
-  if (!result?.usable || typeof output?.b64 !== 'string' || raw?.data?.length !== 1 || raw.data[0].b64_json !== output.b64) return null;
-  const bytes = Buffer.from(output.b64, 'base64');
+  if (!m) return null;
+  const bytes = await settledImageBytes(db, storage, orderId, cp, step);
+  if (!bytes) return null;
   const saved = await readSavedPage(db, storage, orderId, cp, Number(m[1]));
   const record = saved?.attempts.find(a => a.candidate?.imageName === `${step}.png`);
   if (record?.candidate && assetBytesSha256(bytes) !== record.candidate.imageSha) return null;
@@ -160,7 +200,7 @@ export async function handleQaAttempts(req: NextRequest, orderId: string, ports:
   const gate = await qaAttemptsGate(req, orderId, ports);
   if (!gate.ok) return NextResponse.json({ error: gate.error }, { status: gate.status, headers });
   try {
-    const payload = await readQaAttempts(ports.db, ports.storage, orderId, gate.checkpoint, gate.orderStatus);
+    const payload = await readQaAttempts(ports.db, ports.storage, orderId, gate.checkpoint, gate.orderStatus, gate.pageHeld);
     console.info(JSON.stringify({ event: 'engine_qa_attempts', outcome: 'ok', pages: payload.pages.length }));
     return NextResponse.json(payload, { headers });
   } catch {

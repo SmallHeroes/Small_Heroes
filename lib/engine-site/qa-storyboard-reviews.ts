@@ -61,13 +61,21 @@ export async function qaHeldOperatorCheckpoint(db: PrismaClient, orderId: string
   const qa = engineQaScope();
   if (qa?.payment !== 'fake' || qa.parentId !== actorId || qa.origin !== origin) return;
   const order = await db.order.findUnique({ where: { id: orderId }, include: { wizardSession: true, generationJob: true } });
-  if (order?.status !== 'needs_human_qa' || order.deliveryHoldReason !== 'engine_site_hold:infrastructure' ||
-      !order.lastError || !holds.includes(order.lastError) ||
-      order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER ||
+  if (!order || order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER ||
       !engineOrderPaymentAccepted(order, order.wizardSession?.sessionId) || !order.generationJob) return;
   const cp = parseEngineCheckpoint(order.generationJob.pipelineCache);
-  if (cp.phase !== 'operator' || cp.authority.orderId !== orderId || cp.ownerId !== actorId) return;
+  if (!qaHeldOrderState(order, cp, orderId, holds) || cp.ownerId !== actorId) return;
   return cp;
+}
+
+/**
+ * The order-level half of qaHeldOperatorCheckpoint, shared with read-only QA views that gate the actor themselves: the order is parked
+ * for the operator under one of the named quality holds, and its checkpoint is the matching operator checkpoint of this order.
+ */
+export function qaHeldOrderState(order: { status: unknown; deliveryHoldReason: string | null; lastError: string | null },
+  cp: ReturnType<typeof parseEngineCheckpoint>, orderId: string, holds: readonly string[]) {
+  return order.status === 'needs_human_qa' && order.deliveryHoldReason === 'engine_site_hold:infrastructure' &&
+    !!order.lastError && holds.includes(order.lastError) && cp.phase === 'operator' && cp.authority.orderId === orderId;
 }
 
 /** The saved provider output of one settled step, bound to its meter row, asset, receipt hash, wire and cost; otherwise null. */
