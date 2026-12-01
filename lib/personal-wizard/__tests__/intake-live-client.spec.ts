@@ -194,7 +194,9 @@ describe('shared availability focus lifecycle', () => {
   it('wires both actual UI effects to the guarded focus watcher', () => {
     const wizard = readFileSync('app/dev/personal-wizard/PersonalWizard.tsx', 'utf8');
     const book = readFileSync('app/dev/personal-wizard/StoryPreview.tsx', 'utf8');
-    expect(wizard).toContain('useEffect(() => watchAvailability(window, fetchLiveIntakeAvailability');
+    // The order Wizard watches its own QA intake routes (voice only when configured); the dev preview its dev routes.
+    expect(wizard).toContain('return watchAvailability(window, () => fetchLiveIntakeAvailability(fetch, intakeBase)');
+    expect(wizard).toContain('if (launchOrder && !orderVoice) return;');
     expect(book).toContain('useEffect(() => watchAvailability(window, fetchTextBookAvailability, setAvailability), [])');
     // Retain withdrawal on a real revocation; do not "fix" availability by bypassing it.
     expect(wizard).toContain('!liveIntake && sendRequested');

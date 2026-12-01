@@ -40,6 +40,13 @@ describe('general server package contract', () => {
       for (const file of required) expect(excluded(route, file), file).toBe(false);
       if (route.includes('/intake/')) expect(policy.needsMedia(route)).toBe(true);
     });
+  it.each(['/api/engine-site/v1/qa/intake/audio', '/api/engine-site/v1/qa/intake/text', '/api/engine-site/v1/qa/intake/status'])(
+    '%s (QA voice intake in the order Wizard) keeps the native audio probe', route => {
+      expect(policy.needsMedia(route)).toBe(true);
+      for (const file of ['node_modules/@ffmpeg-installer/linux-x64/ffmpeg', 'node_modules/@ffprobe-installer/linux-x64/ffprobe'])
+        expect(excluded(route, file), `${route}: ${file}`).toBe(false);
+      for (const file of ['node_modules/any/.env', '.git/config']) expect(excluded(route, file), `${route}: ${file}`).toBe(true);
+    });
   it('forbids environment/credential trace paths on engine and legacy routes', () => {
     for (const route of ['/api/engine-site/v1/orders', '/api/generate/worker', '/api/payme/return'])
       for (const file of ['node_modules/any/.env', 'nested/.env.local', 'nested/.npmrc', '.git/config'])

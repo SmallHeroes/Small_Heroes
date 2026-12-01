@@ -22,9 +22,12 @@ import {
 } from '@/lib/personal-wizard/draft';
 import { runFixtureIntake, type FixtureExampleId } from '@/lib/personal-wizard/intake-fixture';
 import {
+  DEV_INTAKE_BASE,
+  ENGINE_QA_INTAKE_BASE,
   fetchLiveIntakeAvailability,
   submitAudioIntake,
   submitTextIntake,
+  type IntakeBase,
   type LiveIntakeResponse,
 } from '@/lib/personal-wizard/intake-live-client';
 import type { RecordedClip } from '@/lib/personal-wizard/recorder';
@@ -64,7 +67,11 @@ type Props = {
   nativeBookPreview?: boolean;
   simpleBookPreview?: boolean;
   momentumBookPreview?: boolean;
-  launchOrder?: { optionsFingerprint: string; checkoutEnabled: boolean; fictionalQa?: boolean; qaFakePayment?: boolean };
+  /**
+   * `voiceIntake`: the server configured voice intake for the real order Wizard (protected QA Preview only). It only
+   * shapes the UI; the QA intake routes enforce authority on every request.
+   */
+  launchOrder?: { optionsFingerprint: string; checkoutEnabled: boolean; fictionalQa?: boolean; qaFakePayment?: boolean; voiceIntake?: boolean };
 };
 
 export function PersonalWizard({ options, nativeBookPreview = false, simpleBookPreview = false, momentumBookPreview = false, launchOrder }: Props) {
@@ -97,7 +104,10 @@ export function PersonalWizard({ options, nativeBookPreview = false, simpleBookP
   const [returnToSummary, setReturnToSummary] = useState(false);
   const [showErrors, setShowErrors] = useState({ tell: false, companion: false });
   const [manualOpen, setManualOpen] = useState(false);
-  const [tellMode, setTellMode] = useState<TellMode>(launchOrder ? 'chips' : 'voice');
+  // The order Wizard starts with the form unless the server configured voice intake for it (QA Preview only).
+  const orderVoice = launchOrder?.voiceIntake === true;
+  const intakeBase: IntakeBase = orderVoice ? ENGINE_QA_INTAKE_BASE : DEV_INTAKE_BASE;
+  const [tellMode, setTellMode] = useState<TellMode>(launchOrder && !orderVoice ? 'chips' : 'voice');
   const [cardOpened, setCardOpened] = useState(false);
   const [intakeNotice, setIntakeNotice] = useState<IntakeNotice | null>(null);
   const [lateIgnored, setLateIgnored] = useState(false);
@@ -127,12 +137,13 @@ export function PersonalWizard({ options, nativeBookPreview = false, simpleBookP
   const [liveIntake, setLiveIntake] = useState<boolean | 'audio'>(false);
   const [intakeSignInRequired, setIntakeSignInRequired] = useState(false);
   useEffect(() => {
-    if (launchOrder) return;
-    return watchAvailability(window, fetchLiveIntakeAvailability, status => {
-    setLiveIntake(status.live ? status.audioOnly ? 'audio' : true : false);
+    if (launchOrder && !orderVoice) return;
+    return watchAvailability(window, () => fetchLiveIntakeAvailability(fetch, intakeBase), status => {
+    // The order Wizard never uses the local audio-only path: only full live intake on its own QA routes.
+    setLiveIntake(status.live ? status.audioOnly ? (orderVoice ? false : 'audio') : true : false);
     setIntakeSignInRequired(status.signInRequired);
     });
-  }, [launchOrder]);
+  }, [launchOrder, orderVoice, intakeBase]);
   const pendingLive = useRef<{ jobId: string; controller: AbortController } | null>(null);
   const [sentClip, setSentClip] = useState<Blob | null>(null);
   useEffect(() => () => pendingLive.current?.controller.abort(), []);
@@ -261,7 +272,7 @@ export function PersonalWizard({ options, nativeBookPreview = false, simpleBookP
       return;
     }
     const started = runLiveJob((jobId, signal) =>
-      submitAudioIntake({ jobId, draftId: read().draftId, audio: clip.blob, mimeType: clip.mimeType, signal }),
+      submitAudioIntake({ jobId, draftId: read().draftId, audio: clip.blob, mimeType: clip.mimeType, signal, base: intakeBase }),
     );
     // Only a clip that really left is marked sent; a refused start leaves "send" available.
     if (started) setSentClip(clip.blob);
@@ -269,7 +280,7 @@ export function PersonalWizard({ options, nativeBookPreview = false, simpleBookP
 
   // A corrected transcript replaces the one it corrects: its stale proposals are retired, not kept.
   const reorganizeTranscript = (text: string) => {
-    runLiveJob((jobId, signal) => submitTextIntake({ jobId, draftId: read().draftId, text, signal }), {
+    runLiveJob((jobId, signal) => submitTextIntake({ jobId, draftId: read().draftId, text, signal, base: intakeBase }), {
       supersedesJobId: read().transcript?.jobId,
       medium: read().transcript?.medium ?? 'voice',
     });
@@ -277,7 +288,7 @@ export function PersonalWizard({ options, nativeBookPreview = false, simpleBookP
 
   // Writing instead of talking: the same extraction, one job, the same card.
   const submitWritten = (text: string) => {
-    runLiveJob((jobId, signal) => submitTextIntake({ jobId, draftId: read().draftId, text, signal }), {
+    runLiveJob((jobId, signal) => submitTextIntake({ jobId, draftId: read().draftId, text, signal, base: intakeBase }), {
       medium: 'written',
     });
   };

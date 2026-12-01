@@ -90,32 +90,34 @@ export function resolveLiveIntakeSettings(
       .filter((entry) => EMAIL.test(entry)),
   );
   if (operators.size === 0) return { enabled: false, reason: 'no_operators' };
-  const transcribeModel = (env.PERSONAL_WIZARD_TRANSCRIBE_MODEL ?? '').trim();
-  if (!hasPrice(PERSONAL_INTAKE_PRICE_ASSUMPTIONS.transcription, transcribeModel)) {
-    return { enabled: false, reason: 'transcribe_model_unpriced' };
-  }
-  const extractModel = (env.PERSONAL_WIZARD_EXTRACT_MODEL ?? '').trim();
-  if (!hasPrice(PERSONAL_INTAKE_PRICE_ASSUMPTIONS.extraction, extractModel)) {
-    return { enabled: false, reason: 'extract_model_unpriced' };
-  }
-  const budgetUsd = Number(env.PERSONAL_WIZARD_INTAKE_BUDGET_USD);
-  if (!Number.isFinite(budgetUsd) || budgetUsd <= 0 || budgetUsd > INTAKE_HARD_LIMITS.maxBudgetUsd) {
-    return { enabled: false, reason: 'budget_invalid' };
-  }
-  const maxJobs = Number(env.PERSONAL_WIZARD_INTAKE_MAX_JOBS);
-  if (!Number.isInteger(maxJobs) || maxJobs < 1 || maxJobs > INTAKE_HARD_LIMITS.maxJobs) {
-    return { enabled: false, reason: 'max_jobs_invalid' };
-  }
-  return {
-    enabled: true,
-    settings: {
-      transcribeModel: transcribeModel as TranscribeModel,
-      extractModel: extractModel as ExtractModel,
-      budgetUsd,
-      maxJobs,
-      operators,
-    },
-  };
+  const limits = resolveIntakeModelLimits({
+    transcribeModel: env.PERSONAL_WIZARD_TRANSCRIBE_MODEL,
+    extractModel: env.PERSONAL_WIZARD_EXTRACT_MODEL,
+    budgetUsd: env.PERSONAL_WIZARD_INTAKE_BUDGET_USD,
+    maxJobs: env.PERSONAL_WIZARD_INTAKE_MAX_JOBS,
+  });
+  if (!limits.ok) return { enabled: false, reason: limits.reason };
+  return { enabled: true, settings: { ...limits.settings, operators } };
+}
+
+export type IntakeModelLimits = Omit<LiveIntakeSettings, 'operators'>;
+/**
+ * The priced models and per-process ceilings, shared by every live intake surface (the dev preview and the protected
+ * engine QA Preview): the model ids must have a listed price, the budget is > 0 and <= the hard ceiling, the job count
+ * is an integer within the hard ceiling.
+ */
+export function resolveIntakeModelLimits(raw: { transcribeModel?: string; extractModel?: string; budgetUsd?: string; maxJobs?: string }):
+  | { ok: true; settings: IntakeModelLimits }
+  | { ok: false; reason: 'transcribe_model_unpriced' | 'extract_model_unpriced' | 'budget_invalid' | 'max_jobs_invalid' } {
+  const transcribeModel = (raw.transcribeModel ?? '').trim();
+  if (!hasPrice(PERSONAL_INTAKE_PRICE_ASSUMPTIONS.transcription, transcribeModel)) return { ok: false, reason: 'transcribe_model_unpriced' };
+  const extractModel = (raw.extractModel ?? '').trim();
+  if (!hasPrice(PERSONAL_INTAKE_PRICE_ASSUMPTIONS.extraction, extractModel)) return { ok: false, reason: 'extract_model_unpriced' };
+  const budgetUsd = Number(raw.budgetUsd);
+  if (!Number.isFinite(budgetUsd) || budgetUsd <= 0 || budgetUsd > INTAKE_HARD_LIMITS.maxBudgetUsd) return { ok: false, reason: 'budget_invalid' };
+  const maxJobs = Number(raw.maxJobs);
+  if (!Number.isInteger(maxJobs) || maxJobs < 1 || maxJobs > INTAKE_HARD_LIMITS.maxJobs) return { ok: false, reason: 'max_jobs_invalid' };
+  return { ok: true, settings: { transcribeModel: transcribeModel as TranscribeModel, extractModel: extractModel as ExtractModel, budgetUsd, maxJobs } };
 }
 
 /** The provider credential. Call only after the caller is an authorised operator. */

@@ -23,6 +23,11 @@ export type LiveIntakeResponse = { ok: true; result: IntakeResult } | { ok: fals
 
 type FetchLike = AvailabilityFetch;
 
+/** Where live intake is served: the dev preview, or the real order Wizard on the protected QA Preview. */
+export const DEV_INTAKE_BASE = '/api/dev/personal-wizard/intake';
+export const ENGINE_QA_INTAKE_BASE = '/api/engine-site/v1/qa/intake';
+export type IntakeBase = typeof DEV_INTAKE_BASE | typeof ENGINE_QA_INTAKE_BASE;
+
 const REJECTED_AUDIO = new Set([
   'unsupported_format',
   'format_mismatch',
@@ -37,7 +42,7 @@ const REJECTED_AUDIO = new Set([
 
 export function mapIntakeError(status: number, code: string | undefined): LiveIntakeError {
   if (status === 401) return 'not_signed_in';
-  if (status === 403 && code === 'not_operator') return 'not_operator';
+  if (status === 403 && (code === 'not_operator' || code === 'not_qa_parent')) return 'not_operator';
   if (status === 404 || code === 'live_unavailable') return 'disabled';
   if (status === 402) return 'budget';
   if (status === 409) return 'busy';
@@ -67,10 +72,10 @@ async function send(run: () => Promise<Response>, jobId: string, signal: AbortSi
   }
 }
 
-export async function fetchLiveIntakeAvailability(fetchImpl: FetchLike = fetch): Promise<{ live: boolean; signInRequired: boolean; audioOnly?: boolean } | undefined> {
+export async function fetchLiveIntakeAvailability(fetchImpl: FetchLike = fetch, base: IntakeBase = DEV_INTAKE_BASE): Promise<{ live: boolean; signInRequired: boolean; audioOnly?: boolean } | undefined> {
   const unavailable = { live: false, signInRequired: false };
   try {
-    const response = await fetchImpl('/api/dev/personal-wizard/intake/status', { cache: 'no-store' });
+    const response = await fetchImpl(`${base}/status`,{ cache: 'no-store' });
     if ([401, 403, 404].includes(response.status)) return unavailable;
     if (!response.ok) return undefined;
     const body: unknown = await response.json();
@@ -96,11 +101,12 @@ export function submitAudioIntake(input: {
   mimeType: string;
   signal: AbortSignal;
   fetchImpl?: FetchLike;
+  base?: IntakeBase;
 }): Promise<LiveIntakeResponse> {
   const fetchImpl = input.fetchImpl ?? fetch;
   return send(
     () =>
-      fetchImpl('/api/dev/personal-wizard/intake/audio', {
+      fetchImpl(`${input.base ?? DEV_INTAKE_BASE}/audio`, {
         method: 'POST',
         body: input.audio,
         headers: { 'Content-Type': input.mimeType, 'x-pw-job-id': input.jobId, 'x-pw-draft-id': input.draftId },
@@ -118,11 +124,12 @@ export function submitTextIntake(input: {
   text: string;
   signal: AbortSignal;
   fetchImpl?: FetchLike;
+  base?: IntakeBase;
 }): Promise<LiveIntakeResponse> {
   const fetchImpl = input.fetchImpl ?? fetch;
   return send(
     () =>
-      fetchImpl('/api/dev/personal-wizard/intake/text', {
+      fetchImpl(`${input.base ?? DEV_INTAKE_BASE}/text`, {
         method: 'POST',
         body: JSON.stringify({ jobId: input.jobId, draftId: input.draftId, text: input.text }),
         headers: { 'Content-Type': 'application/json' },

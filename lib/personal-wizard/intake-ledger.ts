@@ -52,9 +52,13 @@ export class IntakeLedger {
 
 const GLOBAL_KEY = '__smallHeroesPersonalIntakeLedger';
 
-/** One ledger per server process (survives dev hot reloads, like the rate-limit store). */
-export function getIntakeLedger(): IntakeLedger {
+/**
+ * One ledger per server process and surface (survives dev hot reloads, like the rate-limit store). The dev preview and
+ * the engine QA Preview never share a budget or job count.
+ */
+export function getIntakeLedger(surface: 'dev' | 'engine_qa' = 'dev'): IntakeLedger {
   const holder = globalThis as unknown as Record<string, IntakeLedger | undefined>;
-  if (!holder[GLOBAL_KEY]) holder[GLOBAL_KEY] = new IntakeLedger();
-  return holder[GLOBAL_KEY] as IntakeLedger;
+  const key = surface === 'dev' ? GLOBAL_KEY : `${GLOBAL_KEY}:${surface}`;
+  if (!holder[key]) holder[key] = new IntakeLedger();
+  return holder[key] as IntakeLedger;
 }
