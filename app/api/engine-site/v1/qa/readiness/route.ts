@@ -69,6 +69,9 @@ export async function GET() {
       ...(policy.engineProfile?.storyboardRefusalRepairPolicy ? {
         storyboardRefusalRepairPolicy: policy.engineProfile.storyboardRefusalRepairPolicy,
       } : {}),
+      ...(policy.engineProfile?.storyboardRefusalRecoveryPolicy ? {
+        storyboardRefusalRecoveryPolicy: policy.engineProfile.storyboardRefusalRecoveryPolicy,
+      } : {}),
       ...(policy.engineProfile?.storyboardAppearanceSource ? { storyboardAppearanceSource: policy.engineProfile.storyboardAppearanceSource } : {}),
       ...(policy.engineProfile?.landmarkReviewCatalogue ? { landmarkReviewCatalogue: policy.engineProfile.landmarkReviewCatalogue } : {}),
       ...(policy.engineProfile?.frameReviewMateriality ? { frameReviewMateriality: policy.engineProfile.frameReviewMateriality } : {}),

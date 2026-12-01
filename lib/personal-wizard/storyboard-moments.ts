@@ -46,6 +46,15 @@ type Sequence = z.infer<typeof bookSequenceSchema>;
 type State = Sequence['pages'][number]['states'][number];
 const fail = (code: string): never => { throw Error(`storyboard_moments_${code}`); };
 const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+/**
+ * Exactly the validator's no-op rule below (depicted_noop): frame n's relation override of an entity whose value equals that entity's
+ * end-of-page ledger value on the same page. Frame 0 (the cover) has no ledger page and never matches.
+ */
+export function isNoopRelationOverride(sequence: Sequence, n: number, entityId: string, value: unknown) {
+  if (n < 1 || !sequence.pages[n - 1]) return false;
+  const ledger = new Map(sequence.pages[n - 1].states.map(s => [s.entityId, s.value]));
+  return ledger.has(entityId) && equal(ledger.get(entityId), value);
+}
 
 export const MOMENT_STORYBOARD_ADDENDUM = `DRAWN INSTANT AND PAGE MEANING (moments contract):
 sequence states/transitions stay the END-of-page continuity ledger used by later pages. A picture is not obliged to show the end of its page.

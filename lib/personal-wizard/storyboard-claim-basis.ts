@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { PreviewPlan } from '../local-story-preview';
 import { BOOK_SEQUENCE_ROLES, type bookSequenceSchema } from '../local-book-sequence';
 import { wholeBookDraftSchema, ownedWholeBookDraftSchema } from '../local-book-planning';
-import { momentRequirementSchema, drawnInstantDepictedSchema, STORYBOARD_MOMENTS_VERSION, type MomentsPolicy, type StoryboardMoments } from './storyboard-moments';
+import { momentRequirementSchema, drawnInstantDepictedSchema, STORYBOARD_MOMENTS_VERSION, isNoopRelationOverride, type MomentsPolicy, type StoryboardMoments } from './storyboard-moments';
 import { storyboardReviewIssueSchema } from './storyboard-review-impact';
 
 /**
@@ -106,17 +106,22 @@ export const frameVisible = (plan: PreviewPlan, sequence: Sequence, n: number) =
  * Drops every drawn-instant override of an entity that its frame does not show (it cannot change the picture), recording each dropped one.
  * Deterministic and general: the frame's own visible ids decide, never a name or a page. Returns a new moments object; the raw draft is kept.
  */
-export function dropHiddenOverrides(moments: StoryboardMoments, plan: PreviewPlan, sequence: Sequence) {
-  const dropped: HiddenOverride[] = [];
+export function dropHiddenOverrides(moments: StoryboardMoments, plan: PreviewPlan, sequence: Sequence, noop?: true) {
+  if (noop !== undefined && noop !== true) fail('noop_override_policy');
+  const dropped: HiddenOverride[] = [], noopDropped: HiddenOverride[] = [];
   const frames = moments.frames.map((frame, n) => {
     const d = frame.depicted;
     if (n === 0 || !d) return frame;
     const visible = frameVisible(plan, sequence, n);
-    const relations = d.relations.filter(o => visible.has(o.entityId) || (dropped.push({ pageNumber: n, kind: 'relation', entityId: o.entityId }), false));
+    const shown = d.relations.filter(o => visible.has(o.entityId) || (dropped.push({ pageNumber: n, kind: 'relation', entityId: o.entityId }), false));
     const attributes = d.attributes.filter(a => visible.has(a.entityId) || (dropped.push({ pageNumber: n, kind: 'attribute', entityId: a.entityId, attribute: a.attribute }), false));
+    // storyboard-refusal-recovery/v1: a shown entity's only relation override that restates its own end-of-page ledger value is dropped and
+    // recorded (it cannot change the picture). Duplicate overrides of one entity are left for the validator to refuse.
+    const relations = noop ? shown.filter(o => shown.filter(x => x.entityId === o.entityId).length !== 1 ||
+      !isNoopRelationOverride(sequence, n, o.entityId, o.value) || (noopDropped.push({ pageNumber: n, kind: 'relation', entityId: o.entityId }), false)) : shown;
     return { ...frame, depicted: { ...d, relations, attributes } };
   });
-  return { moments: { ...moments, frames } as StoryboardMoments, dropped };
+  return { moments: { ...moments, frames } as StoryboardMoments, dropped, ...(noop ? { noopDropped } : {}) };
 }
 
 /**

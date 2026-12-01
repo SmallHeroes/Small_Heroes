@@ -103,7 +103,7 @@ type BookData = {
   /** Compile-only source interval correction; participates in the book digest, review input and every frame context. */
   selfCheckSourceSpans?: typeof STORYBOARD_SELF_CHECK_SOURCE_SPANS_VERSION;
   /** Present only under the opt-in claim-basis contract: its marker and every hidden-entity override the compiler dropped. */
-  claimBasis?: { version: typeof CLAIM_BASIS_CONTRACT_VERSION; hiddenOverridesDropped: HiddenOverride[] };
+  claimBasis?: { version: typeof CLAIM_BASIS_CONTRACT_VERSION; hiddenOverridesDropped: HiddenOverride[]; noopOverridesDropped?: HiddenOverride[] };
   /** Present only when compiled under the opt-in claim-basis staging-fields correction (storyboard-claim-basis-staging-fields/v1). */
   stagingFields?: typeof CLAIM_BASIS_STAGING_FIELDS_VERSION;
   /** Present only under the opt-in calibration contract: its marker, its components and the planner's validated visual-state map. */
@@ -147,7 +147,7 @@ const contractVersions = (f: ContractFlags) => [f.actorOwnedAppearance && 'actor
   f.presenceContract && STORYBOARD_PRESENCE_VERSION, f.stateParityContract && STORYBOARD_STATE_PARITY_VERSION,
   f.instanceDistinctionContract && INSTANCE_DISTINCTION_VERSION, f.engineContinuity?.materialFunction && (f.engineContinuity.materialFunctionPolicy ?? ENTITY_MATERIAL_FUNCTION_VERSION), f.engineContinuity?.companionScale && COMPANION_SCALE_VERSION,
   f.engineContinuity?.sourceConcurrency && SOURCE_CONCURRENCY_VERSION, f.engineContinuity?.sceneRelations && sceneRelationsVersion(f.engineContinuity.workpieceEdges),
-  f.engineContinuity?.requirementShape]
+  f.engineContinuity?.requirementShape, f.engineContinuity?.refusalRecovery]
   .filter((v): v is string => typeof v === 'string').sort();
 /** An attempt's context: its contracts, the held candidate and review it corrects (none for a first plan) and the diagnosis it consumes. */
 const contextDigestOf = (contracts: string[], target: { parentStoryboardDigest: string; review: unknown } | undefined, diagnosis: string | null) =>
@@ -171,6 +171,8 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
       !reviewImpactPolicy || !calibrationContract)) fail('scene_relations_policy');
   // The requirement shape is the claim basis's requirement made explicit on the wire, so it needs that contract.
   if (engineContinuity?.requirementShape && claimBasisContract !== true) fail('requirement_shape_policy');
+  // The no-op override drop is a step of the claim basis's own override drop, so it needs that contract.
+  if (engineContinuity?.refusalRecovery && claimBasisContract !== true) fail('refusal_recovery_policy');
   if (actorOwnedAppearance !== undefined && actorOwnedAppearance !== true) fail('appearance_policy');
   // Instance distinction keys entities by the landmark-kind syntax and extends kinds to props, so it needs that contract.
   if (instanceDistinctionContract !== undefined && (instanceDistinctionContract !== true || landmarkKindContract !== true)) fail('instance_distinction_policy');
@@ -598,9 +600,12 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
   // Claim basis: an override of an entity its frame does not show is dropped first (recorded; it cannot change the picture), then the contract's
   // moments are validated with visible-only completeness and its requirement pages, then its own fields (staging, withhold) structurally.
   // Presence: the contract's frames also list depicted.presence, validated after the claim basis's own fields.
+  // storyboard-refusal-recovery/v1 (engineContinuity.refusalRecovery): the same step also drops a restated end-of-page relation (recorded).
+  const noopDrop = source.engineContinuity?.refusalRecovery ? true as const : undefined;
   const basis = source.claimBasisContract
     ? dropHiddenOverrides((source.presenceContract ? presenceMomentsSchema : claimBasisMomentsSchema).parse(rawMoments) as unknown as StoryboardMoments,
-      compiled.plan, compiled.sequence) : null;
+      compiled.plan, compiled.sequence, noopDrop) : null;
+  const ignoredDrops = basis ? [...basis.dropped, ...(basis.noopDropped ?? [])] : [];
   const concurrency=source.engineContinuity?.sourceConcurrency
     ?validateSourceConcurrency(rawConcurrency,basis!.moments,compiled.plan,compiled.sequence,texts):undefined;
   const originalMomentPolicy=basis?(source.presenceContract?presenceMomentsPolicy:claimBasisMomentsPolicy):undefined;
@@ -614,7 +619,7 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
   if (source.presenceContract) validatePresence(moments!.frames as unknown as Parameters<typeof validatePresence>[0], compiled.plan, compiled.sequence, texts);
   // Self-check: bound to this plan, these page texts and (for a diagnosed repair) the diagnosis and what this draft changed from its parent.
   const checkOptions = options?.selfCheckNames || options?.selfCheckSourceSpans || basis
-    ? { ...(options?.selfCheckNames ? { sectionNames: true as const } : {}), ...(options?.selfCheckSourceSpans ? { sourceSpans: true as const } : {}), ...(basis ? { ignoredRefs: droppedRefs(basis.dropped),
+    ? { ...(options?.selfCheckNames ? { sectionNames: true as const } : {}), ...(options?.selfCheckSourceSpans ? { sourceSpans: true as const } : {}), ...(basis ? { ignoredRefs: droppedRefs(ignoredDrops),
       ...(source.repair ? { alsoChanged: changedSections(source.repair.draft, rawDraft) } : {}) } : {}) } : undefined;
   // Under the claim basis what a candidate changed is measured on the contract's neutral view of both drafts (adopting its shape or dropping
   // a hidden annotation is never a change); otherwise on the raw drafts, exactly as before.
@@ -643,7 +648,8 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
     visualStates: validateVisualStates(rawVisualStates, compiled.plan, compiled.sequence, n => storyboardFrameClaims({ plan: compiled.plan,
       sequence: compiled.sequence, moments: moments! }, n).map(c => c.ref).filter(ref => /^p\d+:change:/.test(ref))) } : undefined;
   // Claim basis: the marker and every dropped hidden-entity override, bound in the digest.
-  const claimBasis = basis ? { version: CLAIM_BASIS_CONTRACT_VERSION, hiddenOverridesDropped: basis.dropped } : undefined;
+  const claimBasis = basis ? { version: CLAIM_BASIS_CONTRACT_VERSION, hiddenOverridesDropped: basis.dropped,
+    ...(basis.noopDropped ? { noopOverridesDropped: basis.noopDropped } : {}) } : undefined;
   // Typed review materiality: a policy marker only (the disposition reads it); the review schema and input follow it.
   const reviewImpact = source.reviewImpactPolicy ? STORYBOARD_REVIEW_IMPACT_VERSION : undefined;
   // Landmark kinds: syntax checked here; their meaning is the semantic review's (KIND_REVIEW_ADDENDUM).

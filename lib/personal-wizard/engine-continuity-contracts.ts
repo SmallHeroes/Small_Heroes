@@ -9,9 +9,18 @@ export type MaterialFunctionPolicy = typeof ENTITY_MATERIAL_FUNCTION_V2;
  */
 export const STORYBOARD_REQUIREMENT_SHAPE_V1 = 'storyboard-requirement-shape/v1' as const;
 export type RequirementShapePolicy = typeof STORYBOARD_REQUIREMENT_SHAPE_V1;
+/**
+ * Prospective only (storyboard-refusal-recovery/v1, needs the claim basis): a drawn-instant relation override that restates the page's own
+ * end-of-page ledger value (the frame's only relation override of that entity) cannot change the picture, so the compiler drops and records it
+ * like an override of a hidden entity instead of refusing the whole storyboard (storyboard_moments_depicted_noop). Absent, every source, digest,
+ * compile and refusal is the existing one.
+ */
+export const STORYBOARD_REFUSAL_RECOVERY_V1 = 'storyboard-refusal-recovery/v1' as const;
+export type RefusalRecoveryPolicy = typeof STORYBOARD_REFUSAL_RECOVERY_V1;
 /** Prospective engine contracts only; existing sources/grants have no such field. */
 export const engineContinuityOptionsSchema = z.object({ materialFunction: z.literal(true).optional(), companionScale: z.literal(true).optional(),
   materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(), requirementShape: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
+  refusalRecovery: z.literal(STORYBOARD_REFUSAL_RECOVERY_V1).optional(),
   sourceConcurrency:z.literal(true).optional(), sceneRelations:z.literal(true).optional(), workpieceEdges:z.literal(true).optional() })
   .strict().refine(v => Object.keys(v).length > 0 && (!v.materialFunctionPolicy || v.materialFunction === true) && (!v.workpieceEdges || v.sceneRelations === true && v.sourceConcurrency === true));
 export type EngineContinuityOptions = z.infer<typeof engineContinuityOptionsSchema>;
