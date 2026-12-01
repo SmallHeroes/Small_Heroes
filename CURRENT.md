@@ -8,6 +8,7 @@
   - A definite finding without an eligible edit target keeps its redraw (Codex PE-F2).
   - Uncertain delivery-condition findings get the same recheck before any redraw.
   - The identity correction follows the evaluator's reason code. Only `mismatch` features are named as wrong. `unclear` features ask for a readable face and are not redesigned (Codex PE-F1).
+  - A measured page-side visibility gap: a valid reference and one visible child whose face is not assessable. It now takes the ordinary identity redraw in slot 1, so the reserved safe redraw is still available in slot 2. Every new image gets the full review and the 0.70 check. Reference and service faults keep the historical path (Codex adjacent visibility).
   - The safe redraw requires a readable face.
   - An unreadable reference portrait buys no redraw.
 - **Status.** The attempts view `83eaeb01` passed independent QA. The engine change is `168d2551` plus the PE-F1/PE-F2 fix, and its independent re-gate is pending.

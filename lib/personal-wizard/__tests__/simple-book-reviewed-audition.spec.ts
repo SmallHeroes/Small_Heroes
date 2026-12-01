@@ -59,7 +59,7 @@ import { AUDITION_ANATOMY_VERSION, AUDITION_LOCAL_ANATOMY_REPAIR_VERSION } from 
 import { auditionLocalAnatomyRepairPlan, repairReviewedAuditionPage } from '../simple-book-reviewed-audition';
 import { pageDeliverable, pageOnlyDoubt, pageResidualReport, PAGE_LADDER_SAFE_REDRAW_RULES } from '../simple-book-reviewed-audition';
 import { PAGE_DELIVERY_LADDER } from '../saved-page-recovery-policy';
-import { PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE } from '../page-evidence-recovery-policy';
+import { candidateVisualIdentityGap, PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE } from '../page-evidence-recovery-policy';
 import { planGPTImageRequest } from '../../generate-image';
 import { sceneRepairStops } from '../../../scripts/personal-fresh-book-scene-repair';
 import { assertAnatomyClarityRawPrior } from '../../../scripts/personal-fresh-book-anatomy-clarity';
@@ -4195,11 +4195,61 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         expect(y.error).toBeNull();
         const next = y.h.prompts.get('page_2_1')!;
         expect(next).toContain('could not be checked because the face was not readable');
-        expect(next).toContain(PAGE_EVIDENCE_SAFE_REDRAW_RULE.trim());
+        // Adjacent-visibility: slot 1 is the ordinary reason-specific redraw; the ladder's safe redraw stays in reserve for slot 2.
+        expect(next).not.toContain(PAGE_LADDER_SAFE_REDRAW_RULES);
         expect(next).not.toContain('the measured resemblance was below 0.70 or missing');
+        expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', ...rest]);
+        expect(y.page2!.chosen.attempt).toBe(1);
         const old = await run(identityAt(/^page_2_0_identity$/, unreadable));
         expect(old.h.prompts.get('page_2_1')).toContain('the measured resemblance was below 0.70 or missing');
         expect(old.h.prompts.get('page_2_1')).not.toContain(PAGE_EVIDENCE_SAFE_REDRAW_RULE.trim());
+      });
+
+      // Codex adjacent-visibility: an image-side visibility gap must not leave the reserved third drawing unused.
+      const unreadableFace = () => measured({ status: 'evidence_unknown', subjectVisible: true, sameChild: null, reasonCode: 'subject_not_assessable', resemblanceScore: .4 });
+      it('a face unreadable on two drawings: the reserved third (safe) drawing runs, fully reviewed and identity-checked, and ships', async () => {
+        const y = await run(identityAt(/^page_2_[01]_identity$/, unreadableFace()), evidenceOptions);
+        expect(y.error).toBeNull();
+        expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', 'page_2_2', ...rest]);
+        expect(y.judged).toContain('page_2_2_qa');
+        expect(y.h.args.identity.mock.calls.map(([s]: [string]) => s)).toContain('page_2_2_identity');
+        expect(y.page2!.chosen.attempt).toBe(2);
+        expect(y.page2!.delivery).toEqual({ version: PAGE_DELIVERY_LADDER, reason: 'identity', ladderAttempt: 2 });
+        expect(y.page2!.attempts.slice(0, 2).map(a => [a.status, pageDeliverable(a)])).toEqual([['identity_unusable', false], ['identity_unusable', false]]);
+        expect(y.h.prompts.get('page_2_2')).toContain(PAGE_LADDER_SAFE_REDRAW_RULES);
+        expect(y.h.prompts.get('page_2_2')).toContain(PAGE_EVIDENCE_SAFE_REDRAW_RULE.trim());
+        // Re-entry re-derives the identical pages from the same answers.
+        const replay = await run(identityAt(/^page_2_[01]_identity$/, unreadableFace()), evidenceOptions);
+        for (const n of BOOK) expect(replay.h.saved.get(`page_${n}`)).toEqual(y.h.saved.get(`page_${n}`));
+        // Without the policy: the safe redraw takes slot 1 and the order parks after two drawings (historical behaviour).
+        const old = await run(identityAt(/^page_2_[01]_identity$/, unreadableFace()));
+        expect(old.error).toBe('audition_saved_page_held');
+        expect(old.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1']);
+        expect(old.hold).toMatchObject({ pageNumber: 2, attempts: 2, reason: 'identity' });
+      });
+
+      it('a face unreadable on all three drawings never ships: the floor parks with three attempts', async () => {
+        const y = await run(identityAt(/^page_2_[012]_identity$/, unreadableFace()), evidenceOptions);
+        expect(y.error).toBe('audition_saved_page_held');
+        expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', 'page_2_2']);
+        expect(y.hold).toMatchObject({ pageNumber: 2, attempts: 3, reason: 'identity', candidateSha: image('page_2_2').imageSha });
+      });
+
+      it('a service fault in the measurement is not a visual gap: no ordinary redraw, the historical ladder path', async () => {
+        const fault = measured({ status: 'evidence_unknown', subjectVisible: null, sameChild: null, reasonCode: 'transport_error', resemblanceScore: null });
+        const y = await run(identityAt(/^page_2_[01]_identity$/, fault), evidenceOptions);
+        const old = await run(identityAt(/^page_2_[01]_identity$/, fault));
+        expect(y.drawn).toEqual(old.drawn);
+        expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1']);
+        expect(y.hold).toMatchObject({ pageNumber: 2, attempts: 2, reason: 'identity' });
+        expect(y.h.prompts.get('page_2_1')).toContain(PAGE_LADDER_SAFE_REDRAW_RULES);
+        // The gap predicate itself: only a visible, single, page-side unreadable face.
+        expect(candidateVisualIdentityGap(unreadableFace())).toBe(true);
+        expect(candidateVisualIdentityGap(measured({ status: 'evidence_unknown', subjectVisible: true, sameChild: null, reasonCode: 'uncertain' }))).toBe(true);
+        for (const reasonCode of ['reference_not_assessable', 'transport_error', 'malformed', 'credential_missing'] as const)
+          expect(candidateVisualIdentityGap(measured({ status: 'evidence_unknown', subjectVisible: null, sameChild: null, reasonCode, resemblanceScore: null }))).toBe(false);
+        expect(candidateVisualIdentityGap(measured({ reasonCode: 'multiple_children', sameChild: false }))).toBe(false);
+        expect(candidateVisualIdentityGap(null)).toBe(false);
       });
 
       it('a different-looking child: the correction names the features that did not match', async () => {

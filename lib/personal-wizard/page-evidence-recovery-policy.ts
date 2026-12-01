@@ -52,6 +52,15 @@ export function identityCorrectionLine(identity: PageChildResemblanceVisionResul
 /** Appended to the ladder's safe redraw rules: identity is a delivery condition, so its last drawing must make the face checkable. */
 export const PAGE_EVIDENCE_SAFE_REDRAW_RULE = `\nThe reference child's face must be clearly visible and readable: front or three-quarter view, large enough to recognise, never turned away, hidden or tiny.`;
 
+/**
+ * Codex adjacent-visibility: the measurement read the reference and found exactly one visible child in the PAGE image, but could not
+ * judge the face (subject_not_assessable) or could not decide (uncertain). That is an image-side visibility gap a new drawing can answer.
+ * An unreadable reference, a missing child, several children and any service fault (no result, transport, malformed, ...) are not.
+ */
+export const candidateVisualIdentityGap = (identity: PageChildResemblanceVisionResult | null | undefined) =>
+  identity?.status === 'evidence_unknown' && identity.subjectVisible === true &&
+  (identity.reasonCode === 'subject_not_assessable' || identity.reasonCode === 'uncertain');
+
 /** A comparison that could not read the reference portrait is not answered by drawing the page again. */
 export const referenceNotAssessable = (identity: PageChildResemblanceVisionResult | null | undefined) =>
   identity?.reasonCode === 'reference_not_assessable';

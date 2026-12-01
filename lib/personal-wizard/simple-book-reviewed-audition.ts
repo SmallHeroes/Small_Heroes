@@ -32,7 +32,7 @@ import { AUDITION_FRAME_SWEEP_REVIEW_FILTERED, FRAME_ART_LETTERING, frameDrawing
 import { FRAME_CONTINUITY_DRAW, frameContinuityDraw, type ContinuityCandidate } from './frame-continuity-draw';
 import { frameContinuityCorrections } from './frame-continuity';
 import { CALIBRATED_SCALE_REVIEW_RULES, COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
-import { identityCorrectionLine, PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE, referenceNotAssessable } from './page-evidence-recovery-policy';
+import { candidateVisualIdentityGap, identityCorrectionLine, PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE, referenceNotAssessable } from './page-evidence-recovery-policy';
 import { LANDMARK_CONSISTENCY_ERRORS, REVIEW_ERROR_RECOVERY, reviewErrorRecoveryFromContext, unverifiedLandmarkNote } from './review-error-recovery-policy';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
 import type { BookDesignReferenceRole } from '../generate-image';
@@ -2484,10 +2484,16 @@ export async function illustrateReviewedAudition(args: {
       attempts.push(first); report('page', String(pageNumber), first);
       if (args.savedPageRecovery && (first.status === 'review_unusable' || first.status === 'unavailable'))
         await park(first, 'unusable_evidence');
-      if (args.savedPageRecovery && first.status === 'identity_unusable') await park(first, 'identity');
-      finish('page', String(pageNumber), attempts);
+      // page-evidence-recovery/v1 (Codex adjacent-visibility): a measured image-side visibility gap (valid reference, one visible child,
+      // face not assessable) takes the ordinary identity redraw in slot 1, leaving the ladder's safe redraw for slot 2, instead of
+      // jumping straight to the ladder. A reference or service fault still parks/climbs exactly as before; the gap never ships.
+      const visualGap = !!evidence && first.status === 'identity_unusable' && !!first.candidate && !!first.assessment &&
+        candidateVisualIdentityGap(first.identity);
+      if (args.savedPageRecovery && first.status === 'identity_unusable' && !visualGap) await park(first, 'identity');
+      if (!visualGap) finish('page', String(pageNumber), attempts);
       if (first.status === 'unavailable') fail(first.error ?? 'audition_page_unavailable');
-      const plan = planBoundPageCorrection(first, context, contextSha, canonical, args.savedPageRecovery?.version);
+      const plan: ReturnType<typeof planBoundPageCorrection> = visualGap ? { decision: { action: 'hold', reason: 'identity' }, render: null }
+        : planBoundPageCorrection(first, context, contextSha, canonical, args.savedPageRecovery?.version);
       const cameraRedraw = !!args.coverCameraRecovery && !args.coverContinuation && pageNumber === 0 &&
         plan.decision.action === 'edit_once' && plan.decision.requirements.includes('scene_plan');
       // page-redraw-recovery/v1: a frame the edit may not fix gets one fresh drawing in its existing second slot, from the same
