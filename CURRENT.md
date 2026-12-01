@@ -1,5 +1,22 @@
 # SmallHeroes — Current Technical State
 
+## 2026-12-02 — Page evidence recovery (doubt is rechecked or reported, never redrawn)
+
+- **Why.** The held QA book `cmx4mzj8d` redrew 7 of its 9 frames and held at page 8 after three drawings. Guy found the judging too strict and the retries illogical.
+- **What `page-evidence-recovery/v1` changes.** It is opt-in on `page-delivery-ladder/v1` and adds no call slot. It does not change the 0.70 identity threshold or the safety, anatomy and cast delivery floor. Only the ladder's recovery decisions change:
+  - A frame whose material findings are all doubts, still unresolved after the existing focused same-image recheck, ships with its doubts in the private residual report.
+  - A definite finding without an eligible edit target keeps its redraw (Codex PE-F2).
+  - Uncertain delivery-condition findings get the same recheck before any redraw.
+  - The identity correction follows the evaluator's reason code. Only `mismatch` features are named as wrong. `unclear` features ask for a readable face and are not redesigned (Codex PE-F1).
+  - The safe redraw requires a readable face.
+  - An unreadable reference portrait buys no redraw.
+- **Status.** The attempts view `83eaeb01` passed independent QA. The engine change is `168d2551` plus the PE-F1/PE-F2 fix, and its independent re-gate is pending.
+- **Evidence.**
+  - The four independent probes pass on the fix.
+  - 690 tests pass across 8 suites.
+  - TypeScript passes.
+  - Evidence: [Decision gate, disposition and evidence](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/book-defects-resilience-20261130/codex-qa>)
+
 ## 2026-11-30 — U1/U3 frame continuity and scale corrections
 
 - Guy authorized the three corrections from the independent review of `6f3b1ae6`. The work is on `codex/book-defects-u1-u3-fixes-20261130`, based on that exact head.

@@ -33,8 +33,18 @@ export function identityCorrectionLine(identity: PageChildResemblanceVisionResul
   if (reason === 'multiple_children')
     return '- [identity] cast:child: exactly one child may appear: the reference child. No other child, child-like figure, reflection or duplicate of the child.';
   if (reason === 'different_child' || reason === 'below_threshold') {
-    const features = Object.entries(identity?.featureAssessments ?? {}).filter(([, v]) => v !== 'match').map(([k]) => FEATURE_WORDS[k]).filter(Boolean);
-    return `- [identity] cast:child: the child did not read as the reference child${features.length ? ` (${features.join('; ')} did not match)` : ''}. Match the child reference exactly in ${features.length ? features.join(', ') : 'face, hair, skin tone and proportions'}, with ${FACE_VISIBLE}.`;
+    // Codex PE-F1: the evaluator has three values. Only a measured `mismatch` is named as wrong; an `unclear` feature was never
+    // verified either way, so it asks for legibility (framing, angle, visibility), never for a change; matching features are kept.
+    const named = (value: string) => Object.entries(identity?.featureAssessments ?? {}).filter(([, v]) => v === value)
+      .map(([k]) => FEATURE_WORDS[k]).filter(Boolean);
+    const [mismatched, unclear, matched] = [named('mismatch'), named('unclear'), named('match')];
+    const keep = matched.length ? ` Keep what already matches the reference (${matched.join('; ')}).` : '';
+    if (!mismatched.length && unclear.length)
+      return `- [identity] cast:child: the child's likeness could not be confirmed because ${unclear.join('; ')} could not be read clearly. Draw the reference child with ${FACE_VISIBLE} so those features are readable; do not redesign them.${keep}`;
+    if (!mismatched.length)
+      return `- [identity] cast:child: the child did not read as the reference child. Match the child reference exactly in face, hair, skin tone and proportions, with ${FACE_VISIBLE}.`;
+    return `- [identity] cast:child: the child did not read as the reference child (${mismatched.join('; ')} did not match). Match the child reference exactly in ${mismatched.join(', ')}, with ${FACE_VISIBLE}.` +
+      (unclear.length ? ` Make ${unclear.join('; ')} readable without redesigning them.` : '') + keep;
   }
   return `- [identity] cast:child: the child must be the reference child (same face, hair, skin tone and proportions), with ${FACE_VISIBLE}.`;
 }

@@ -826,6 +826,12 @@ export function pageDeliverable(attempt: AuditionAttempt): attempt is Chosen {
     !a.findings.some(f => f.impact === 'safety' || f.impact === 'identity' || f.impact !== 'detail' &&
       (f.category === 'anatomy' || f.category === 'identity' || f.category === 'safety' || /^(?:cast:child|anatomy:)/.test(f.requirement)));
 }
+/**
+ * page-evidence-recovery/v1 (Codex PE-F2): the attempt's normalized material findings (every non-detail finding, model-cited and derived)
+ * are all doubts. A single definite one, even without an eligible edit target, means it is not "only doubt".
+ */
+export const pageOnlyDoubt = (attempt: AuditionAttempt) => !!attempt.assessment &&
+  attempt.assessment.findings.every(f => f.impact === 'detail' || f.verdict === 'uncertain');
 /** The ladder's selection: the existing order (story, identity, continuity, detail, earliest) among deliverable attempts only. */
 export const selectDeliverableAttempt = (attempts: readonly AuditionAttempt[]) => selectAuditionAttempt('page', attempts.filter(pageDeliverable));
 /** An ordinary page park under page-delivery-ladder/v1: control passes to the ladder with the hold it would have saved. */
@@ -2489,9 +2495,12 @@ export async function illustrateReviewedAudition(args: {
       // frame whose focused recheck the budget refused: its saved hold names that reason, and no further render or review is bought.
       // page-evidence-recovery/v1: doubt alone (no_confirmed_defect: a verified child, no protected finding, nothing confirmed after the
       // focused recheck) buys no redraw. The frame climbs the ladder as its own deliverable best attempt, its doubts kept as residuals.
+      // Codex PE-F2: no_confirmed_defect also covers a DEFINITE material finding that has no eligible edit target (e.g. a cited scene
+      // relation whose typed evidence is unreadable). Only a frame whose material findings are ALL doubts skips the redraw; a definite
+      // finding without a target keeps the existing redraw, with its verdict and finding unchanged.
       const redraw = args.savedPageRecovery?.redraw === PAGE_REDRAW_RECOVERY && plan.decision.action === 'hold' &&
         (PAGE_REDRAW_REASONS as readonly string[]).includes(plan.decision.reason) && !!first.candidate && !!first.assessment &&
-        !stoppedBeforeReviewRecheck(first) && !(evidence && plan.decision.reason === 'no_confirmed_defect')
+        !stoppedBeforeReviewRecheck(first) && !(evidence && plan.decision.reason === 'no_confirmed_defect' && pageOnlyDoubt(first))
         ? plan.decision.reason : null;
       await args.save('page_retry_' + pageNumber, { version: BOUND_PAGE_RETRY_POLICY, contextSha,
         parentImageSha: first.candidate?.imageSha ?? null, decision: plan.decision,
