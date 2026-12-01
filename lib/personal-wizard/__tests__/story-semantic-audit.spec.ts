@@ -7,7 +7,7 @@ import { resolvePersonalWizardOptions } from '../options';
 import { prepareStoryEdit, compileStoryEdit, editorNeedsWork, assertStoryEditBinding, admitCurrentStoryEdit } from '../story-editor';
 import { editedStoryResultSchema } from '../story-editor-contract';
 import { assertSemanticEditEvidence, SEMANTIC_EDIT_CATEGORIES } from '../story-semantic-audit';
-import { prepareStoryTextReview } from '../story-text-review';
+import { prepareOriginalStoryTextReview, prepareStoryTextReview } from '../story-text-review';
 import { readTextBookPreview, readBookPreview, readBookPartialPreview } from '../book-preview';
 import { prepareCurrentPersonalStoryboard, preparePersonalStoryboard, compilePersonalStoryboard, currentPersonalStoryboardFrame, authorPersonalStoryboard } from '../storyboard';
 const options = resolvePersonalWizardOptions();
@@ -152,6 +152,29 @@ describe('semantic edit accountability, not semantic truth', () => {
     if (side === 'original') original.characterDigest = 'f'.repeat(64);
     else revised.characterDigest = 'f'.repeat(64);
     expect(() => prepareStoryTextReview(p, original, revised)).toThrow('source_binding');
+  });
+  // Order cmx5bnkqc (12/02): the author's draft cited a fact id with a stray space, the draft check flagged unknown_fact, the editor
+  // corrected it, and building the review packets then threw on the DRAFT's plan ids (an "infrastructure" stop, three retries).
+  it('the author draft may cite an unapproved fact id the editor corrected; the edited document must cite approved facts', async () => {
+    const { f, p } = await setup();
+    const reDigest = (doc: any) => { doc.manuscript.planDigest = createHash('sha256').update(canonicalJson(doc.plan)).digest('hex'); return doc; };
+    const withSlip = (doc: any) => {
+      const beat = doc.plan.beats.find((b: any) => b.factIds.length) ?? doc.plan.beats[0];
+      const real = p.brief.facts[0].id;
+      beat.factIds = [real.slice(0, 5) + ' ' + real.slice(5)];
+      return reDigest(doc);
+    };
+    const draft = withSlip(structuredClone(f.result.editing.original));
+    const edited = { plan: f.result.plan, manuscript: f.result.manuscript, characterDigest: f.result.characterDigest };
+    const packets = prepareStoryTextReview(p, draft, edited);
+    expect(JSON.stringify(packets)).not.toContain(p.brief.facts[0].id.slice(0, 5) + ' ');
+    expect(prepareOriginalStoryTextReview(p, draft).version).toBe('personal-story-text-review/original-v1');
+    // The same slip in the EDITED document is still refused, and every other draft binding still holds.
+    expect(() => prepareStoryTextReview(p, draft, withSlip(structuredClone(edited)))).toThrow('story_text_review_source_binding');
+    const foreign = structuredClone(draft); foreign.plan.requestId = 'other'; reDigest(foreign);
+    expect(() => prepareStoryTextReview(p, foreign, edited)).toThrow('story_text_review_source_binding');
+    const stale = structuredClone(draft); stale.manuscript.planDigest = 'a'.repeat(64);
+    expect(() => prepareStoryTextReview(p, stale, edited)).toThrow('story_text_review_source_binding');
   });
   it('retains archived v2 without inventing an audit', async () => {
     const { f } = await setup(); const archived = structuredClone(f.result);
