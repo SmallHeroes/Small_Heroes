@@ -33,6 +33,7 @@ import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinu
 import { QA_FRAME_SWEEP_COMPLETE, qaFrameSweepAllowsStep, qaFrameSweepAuthoritySchema } from './qa-frame-sweep-policy';
 import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-draw-policy';
 import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-policy';
+import { PAGE_EVIDENCE_RECOVERY } from '@/lib/personal-wizard/page-evidence-recovery-policy';
 import { REVIEW_ERROR_RECOVERY } from '@/lib/personal-wizard/review-error-recovery-policy';
 import { QA_FRAME_REPAIR_COMPLETE, qaFrameRepairAllowsStep, qaFrameRepairAuthoritySchema, qaFrameRepairTargetSteps } from './qa-frame-repair-policy';
 
@@ -131,6 +132,8 @@ export const engineOrderAuthoritySchema = z.object({
   reviewErrorRecoveryPolicy: z.literal(REVIEW_ERROR_RECOVERY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on page redraw only. Absent: a held page parks the order. */
   pageDeliveryPolicy: z.literal(PAGE_DELIVERY_LADDER).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation, on the delivery ladder only. Absent: doubt can buy a redraw. */
+  pageEvidenceRecoveryPolicy: z.literal(PAGE_EVIDENCE_RECOVERY).optional(),
   frameReviewContinuation: frameReviewContinuationAuthoritySchema.optional(),
   qaFrameSweep: qaFrameSweepAuthoritySchema.optional(),
   qaFrameRepair: qaFrameRepairAuthoritySchema.optional(),
@@ -236,6 +239,9 @@ export const engineOrderAuthoritySchema = z.object({
       [0, 1, 2, 3, 4, 5, 6, 7, 8].some(page => ['', '_qa', '_qa2', '_identity'].some(suffix => !value.budget.steps.some(slot => slot.id === `page_${page}_2${suffix}`))) ||
       value.budget.maximumCalls < value.budget.steps.length))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['pageDeliveryPolicy'], message: 'page_delivery_bundle_incomplete' });
+  // page-evidence-recovery/v1 changes only the ladder's recovery decisions: it adds no slot and needs the ladder's own bundle.
+  if (value.pageEvidenceRecoveryPolicy && value.pageDeliveryPolicy !== PAGE_DELIVERY_LADDER)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['pageEvidenceRecoveryPolicy'], message: 'page_evidence_recovery_bundle_incomplete' });
   const frameReviewSlots = value.budget.steps.filter(slot => isFrameReviewSuccessorStep(slot.id));
   if (value.frameReviewContinuation) {
     const { pageNumber, historicalSteps, originalPaymentSha256 } = value.frameReviewContinuation;

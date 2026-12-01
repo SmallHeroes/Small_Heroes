@@ -25,6 +25,7 @@ import { EngineSiteError } from '../contract';
 import { NARRATION_RETRY_POLICY } from '../narration-retry-policy';
 import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-draw-policy';
 import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-policy';
+import { PAGE_EVIDENCE_RECOVERY } from '@/lib/personal-wizard/page-evidence-recovery-policy';
 import { REVIEW_ERROR_RECOVERY } from '@/lib/personal-wizard/review-error-recovery-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { hash } from './fixtures';
@@ -393,6 +394,23 @@ describe('page delivery ladder opt-in reaches the native page runner', () => {
       const f = await fixture('pass', 'pass', { policy: chosen });
       await expect(f.run()).rejects.toBe(handoffBoundary);
       expect(stages.pages.mock.calls.slice(-1)[0][0].pageDelivery).toBe(expected);
+    }
+  });
+  it('page-evidence-recovery/v1 rides only on the ladder, adds no slot, and reaches the page runner', async () => {
+    const ladder = withLadder();
+    const policy = engineSpendPolicySchema.parse({ ...ladder, engineProfile: { ...ladder.engineProfile, pageEvidenceRecoveryPolicy: PAGE_EVIDENCE_RECOVERY } });
+    expect(engineOrderSteps(policy)).toEqual(engineOrderSteps(ladder));
+    const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
+    expect(a).toMatchObject({ pageDeliveryPolicy: PAGE_DELIVERY_LADDER, pageEvidenceRecoveryPolicy: PAGE_EVIDENCE_RECOVERY });
+    expect(engineOrderAuthoritySchema.safeParse(a).success).toBe(true);
+    expect(engineOrderAuthoritySchema.safeParse({ ...a, pageDeliveryPolicy: undefined }).success).toBe(false);
+    expect(configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(policy) })).toEqual(policy);
+    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...policy,
+      engineProfile: { ...policy.engineProfile, pageDeliveryPolicy: undefined } }) })).toThrow('engine_page_evidence_scope_required');
+    for (const [chosen, expected] of [[policy, PAGE_EVIDENCE_RECOVERY], [ladder, undefined]] as const) {
+      const f = await fixture('pass', 'pass', { policy: chosen });
+      await expect(f.run()).rejects.toBe(handoffBoundary);
+      expect(stages.pages.mock.calls.slice(-1)[0][0].pageEvidence).toBe(expected);
     }
   });
   it('Codex F10: under the policy no saved page record is resumed; every page is re-derived from its receipts', async () => {

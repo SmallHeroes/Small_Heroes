@@ -32,6 +32,7 @@ import { AUDITION_FRAME_SWEEP_REVIEW_FILTERED, FRAME_ART_LETTERING, frameDrawing
 import { FRAME_CONTINUITY_DRAW, frameContinuityDraw, type ContinuityCandidate } from './frame-continuity-draw';
 import { frameContinuityCorrections } from './frame-continuity';
 import { CALIBRATED_SCALE_REVIEW_RULES, COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
+import { identityCorrectionLine, PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE, referenceNotAssessable } from './page-evidence-recovery-policy';
 import { LANDMARK_CONSISTENCY_ERRORS, REVIEW_ERROR_RECOVERY, reviewErrorRecoveryFromContext, unverifiedLandmarkNote } from './review-error-recovery-policy';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
 import type { BookDesignReferenceRole } from '../generate-image';
@@ -890,14 +891,18 @@ const typedPageCorrection = (f: { impact: string; requirement: string; bound?: b
   : f.requirement === 'cast:companion' ? `- [${f.impact}] cast:companion: the companion exactly as its reference and written design.`
   : `- [${f.impact}] ${f.requirement}: satisfy this written requirement exactly as the page description and checks above state it.`;
 /** Only bound findings that change meaning are forwarded; detail notes never drive a regeneration. */
-export function auditionCorrections(attempt: AuditionAttempt | undefined, phase: 'sheet' | 'page', typed?: typeof TYPED_PAGE_CORRECTION_VERSION) {
+export function auditionCorrections(attempt: AuditionAttempt | undefined, phase: 'sheet' | 'page', typed?: typeof TYPED_PAGE_CORRECTION_VERSION,
+  /** page-evidence-recovery/v1 (typed only): the identity line names the measured cause instead of the generic sentence. */
+  evidence?: typeof PAGE_EVIDENCE_RECOVERY) {
+  if (evidence !== undefined && (evidence !== PAGE_EVIDENCE_RECOVERY || typed === undefined)) fail('audition_page_evidence_scope');
   if (!attempt?.assessment) return '';
   if (typed !== undefined) {
     if (typed !== TYPED_PAGE_CORRECTION_VERSION || phase !== 'page') fail('audition_typed_corrections_scope');
     const material = attempt.assessment.findings.filter(f => f.impact !== 'detail' && (f.bound || f.impact === 'safety'));
     if (material.some(f => f.bound && !/^[a-z][a-z0-9_]*(?::[A-Za-z0-9_.-]+)*$/.test(f.requirement))) fail('audition_typed_corrections_scope');
     const lines = [...new Set(material.map(typedPageCorrection))];
-    if (attempt.candidate && !identityPassed(attempt.identity)) lines.push('- [identity] cast:child: the child must be the reference child (the measured resemblance was below 0.70 or missing).');
+    if (attempt.candidate && !identityPassed(attempt.identity)) lines.push(evidence ? identityCorrectionLine(attempt.identity)
+      : '- [identity] cast:child: the child must be the reference child (the measured resemblance was below 0.70 or missing).');
     return lines.length ? `\nTYPED CORRECTIONS FROM THE PREVIOUS ATTEMPT'S REVIEW (canonical wording; resolve each against the written requirements and references, and keep everything that was already correct):\n${[...new Set(lines)].join('\n')}` : '';
   }
   const notes = attempt.assessment.findings.filter(f => f.impact !== 'detail' && (f.bound || f.impact === 'safety'))
@@ -1311,8 +1316,12 @@ export async function judgeReviewedAuditionCandidate(a: { phase: 'sheet' | 'page
   context: unknown; contextSha: string; requirementIds: string[]; judgeRefs: AuditionImage[]; predecessor: AuditionImage | null;
   landmarks?: readonly AuditionLandmark[]; child: AuditionImage; judge: Judge; qualityOnly?: true;
   identity: (step: string, child: AuditionImage, candidate: AuditionImage) => Promise<PageChildResemblanceVisionResult>; check: () => void;
-  reaskUnusable?: true; savedReviewRecheck?: true; pictureBookReview?: PictureBookReview; savedPageRecovery?: SavedPageRecovery }): Promise<AuditionAttempt> {
+  reaskUnusable?: true; savedReviewRecheck?: true; pictureBookReview?: PictureBookReview; savedPageRecovery?: SavedPageRecovery;
+  /** page-evidence-recovery/v1: an uncertain delivery-condition finding (anatomy, cast, scale, identity impact; never safety) also earns the recheck. */
+  pageEvidence?: typeof PAGE_EVIDENCE_RECOVERY }): Promise<AuditionAttempt> {
   const { attempt, candidate } = a;
+  if (a.pageEvidence !== undefined && (a.pageEvidence !== PAGE_EVIDENCE_RECOVERY || a.phase !== 'page' || !a.savedPageRecovery))
+    fail('audition_page_evidence_scope');
   const sceneRelations = a.phase === 'page' ? sceneRelationsFromContext(a.context) : undefined;
   const assertSceneBinding = () => {
     if (sceneRelations && previewQualityContextSha(a.context) !== a.contextSha) fail('audition_scene_relation_binding');
@@ -1375,8 +1384,10 @@ export async function judgeReviewedAuditionCandidate(a: { phase: 'sheet' | 'page
       !a.savedPageRecovery.canReask()) return first;
 
   const material = assessment.findings.filter(f => f.impact !== 'detail');
+  // page-evidence-recovery/v1: doubt about a delivery condition is checked on the SAME image before anything is redrawn; safety never.
+  const recheckable = (f: AuditionFinding) => a.pageEvidence === PAGE_EVIDENCE_RECOVERY ? f.impact !== 'safety' && f.category !== 'safety' : !retryHardFinding(f);
   if (!material.length || material.some(f => f.verdict !== 'uncertain' || !f.bound ||
-      retryHardFinding(f) || !FRAME_REQUIREMENT_ID.test(f.requirement))) return first;
+      !recheckable(f) || !FRAME_REQUIREMENT_ID.test(f.requirement))) return first;
 
   const focus = [...new Set(material.map(f => f.requirement))].sort();
   const reconsidered = await ask(a.step + '_qa2', focus);
@@ -1803,6 +1814,8 @@ export async function illustrateReviewedAudition(args: {
   reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
   /** Opt-in (hosted QA spend policy): a page that would park ships its best deliverable attempt, after one safe redraw when it has none. */
   pageDelivery?: typeof PAGE_DELIVERY_LADDER;
+  /** Opt-in (hosted QA spend policy, on the ladder): doubt is rechecked or reported, never redrawn; identity corrections name the cause. */
+  pageEvidence?: typeof PAGE_EVIDENCE_RECOVERY;
   landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
@@ -1878,7 +1891,10 @@ export async function illustrateReviewedAudition(args: {
       args.coverContinuation || args.landmarkReviewContinuation || args.frameReviewContinuation || args.resume ||
       sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
     fail('audition_page_delivery_scope');
-  if (freshCohort && (freshCohort !== AUDITION_FRESH_COHORT_VERSION || args.resume || args.sample || diagnostic || calibration ||
+  const evidence = args.pageEvidence;
+  if (evidence !== undefined && (evidence !== PAGE_EVIDENCE_RECOVERY || !ladder || args.reviewReask !== true))
+    fail('audition_page_evidence_scope');
+  if (freshCohort &&(freshCohort !== AUDITION_FRESH_COHORT_VERSION || args.resume || args.sample || diagnostic || calibration ||
       args.anatomyRecovery || args.pageAttempts !== 1 || !args.structuralAnatomy || args.localAnatomyRepair)) fail('audition_fresh_cohort_scope');
   if (args.referenceQualification !== undefined && args.referenceQualification !== REFERENCE_QUALIFICATION_VERSION) fail('audition_reference_contract');
   if (diagnostic && (diagnostic.version !== AUDITION_FULL_BOOK_DIAGNOSTIC_VERSION || !args.structuralAnatomy ||
@@ -2012,6 +2028,7 @@ export async function illustrateReviewedAudition(args: {
       requirementIds, judgeRefs, predecessor, landmarks, child: args.child, judge: args.judge, identity: args.identity, check: args.check,
       pictureBookReview: args.pictureBookReview, ...(phase === 'page' && args.savedPageRecovery ? {
         savedPageRecovery: recovering || singleSurvey ? { ...args.savedPageRecovery, canReask: () => false } : args.savedPageRecovery } : {}),
+      ...(phase === 'page' && args.pageEvidence ? { pageEvidence: args.pageEvidence } : {}),
       ...(args.reviewReask === true && !(args.coverContinuation && name === '0' && attempt === 2) &&
         !recovering && !singleSurvey && !(args.exhaustedFrameEdit?.page === Number(name) && attempt >= pageAttempts) ? { reaskUnusable: true as const } : {}) });
   };
@@ -2470,9 +2487,11 @@ export async function illustrateReviewedAudition(args: {
       // page-redraw-recovery/v1: a frame the edit may not fix gets one fresh drawing in its existing second slot, from the same
       // references, with the canonical typed corrections. Safety, invalid citations and unusable evidence still park, and so does a
       // frame whose focused recheck the budget refused: its saved hold names that reason, and no further render or review is bought.
+      // page-evidence-recovery/v1: doubt alone (no_confirmed_defect: a verified child, no protected finding, nothing confirmed after the
+      // focused recheck) buys no redraw. The frame climbs the ladder as its own deliverable best attempt, its doubts kept as residuals.
       const redraw = args.savedPageRecovery?.redraw === PAGE_REDRAW_RECOVERY && plan.decision.action === 'hold' &&
         (PAGE_REDRAW_REASONS as readonly string[]).includes(plan.decision.reason) && !!first.candidate && !!first.assessment &&
-        !stoppedBeforeReviewRecheck(first)
+        !stoppedBeforeReviewRecheck(first) && !(evidence && plan.decision.reason === 'no_confirmed_defect')
         ? plan.decision.reason : null;
       await args.save('page_retry_' + pageNumber, { version: BOUND_PAGE_RETRY_POLICY, contextSha,
         parentImageSha: first.candidate?.imageSha ?? null, decision: plan.decision,
@@ -2481,7 +2500,7 @@ export async function illustrateReviewedAudition(args: {
       if (args.savedPageRecovery && plan.decision.action === 'hold' && !redraw) await park(first, plan.decision.reason);
       const correction = cameraRedraw ? { mode: 'book_identity' as const,
         prompt: coverCameraRedrawPrompt(base, first), references: canonical, roles: undefined } : plan.render ?? (redraw ? { mode: pageMode,
-        prompt: base + auditionCorrections(first, 'page', TYPED_PAGE_CORRECTION_VERSION), references: pageRefs, roles: undefined } : null);
+        prompt: base + auditionCorrections(first, 'page', TYPED_PAGE_CORRECTION_VERSION, evidence), references: pageRefs, roles: undefined } : null);
       if (correction) {
         const edit = correction;
         const corrected = await attemptOnce('page', String(pageNumber), 1, edit.prompt, edit.references, edit.mode, edit.roles,
@@ -2546,7 +2565,9 @@ export async function illustrateReviewedAudition(args: {
         // Rung 3: no deliverable attempt yet, so one safe redraw from the canonical references only (never bytes already drawn here),
         // judged by the complete review and identity measurement. A refused correction drawing buys nothing more.
         let ladderAttempt: number | null = null, refused = stopped.correctionBudgetExhausted;
-        if (!selectDeliverableAttempt(attempts) && !refused && attempts.length <= pageAttempts) {
+        // page-evidence-recovery/v1: an unreadable REFERENCE portrait is not answered by another drawing against the same reference.
+        const referenceBlocked = !!evidence && referenceNotAssessable(attempts[attempts.length - 1]?.identity);
+        if (!selectDeliverableAttempt(attempts) && !refused && !referenceBlocked && attempts.length <= pageAttempts) {
           const index = attempts.length;
           const parent = [...attempts].reverse().find(a => a.assessment);
           const drawn = [...attempts.flatMap(a => a.candidate ? [a.candidate.imageSha] : []), ...canonical.map(ref => ref.imageSha)];
@@ -2554,7 +2575,8 @@ export async function illustrateReviewedAudition(args: {
           const canonicalBase = continuity?.reference ? `${packet.render.prompt}${suffix}\n${pageChecksPrompt(renderChecks, refs)}` +
             `${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}\n${frameContinuityCorrections(framed.context, [], null)}` : base;
           const safe = await attemptOnce('page', String(pageNumber), index,
-            canonicalBase + auditionCorrections(parent, 'page', TYPED_PAGE_CORRECTION_VERSION) + PAGE_LADDER_SAFE_REDRAW_RULES, canonical, 'book_identity',
+            canonicalBase + auditionCorrections(parent, 'page', TYPED_PAGE_CORRECTION_VERSION, evidence) + PAGE_LADDER_SAFE_REDRAW_RULES +
+              (evidence ? PAGE_EVIDENCE_SAFE_REDRAW_RULE : ''), canonical, 'book_identity',
             undefined, context, contextSha, checks.requirementIds, canonical, predecessor, checks.uniqueLandmarks, drawn, AUDITION_PAGE_LADDER_UNCHANGED);
           // The meter refused the drawing before dispatch: nothing new exists, so the page keeps its own evidence and reason.
           if (safe.status === 'unavailable' && !safe.candidate && safe.error === AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED) refused = true;

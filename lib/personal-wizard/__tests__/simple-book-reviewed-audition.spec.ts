@@ -59,6 +59,7 @@ import { AUDITION_ANATOMY_VERSION, AUDITION_LOCAL_ANATOMY_REPAIR_VERSION } from 
 import { auditionLocalAnatomyRepairPlan, repairReviewedAuditionPage } from '../simple-book-reviewed-audition';
 import { pageDeliverable, pageResidualReport, PAGE_LADDER_SAFE_REDRAW_RULES } from '../simple-book-reviewed-audition';
 import { PAGE_DELIVERY_LADDER } from '../saved-page-recovery-policy';
+import { PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE } from '../page-evidence-recovery-policy';
 import { planGPTImageRequest } from '../../generate-image';
 import { sceneRepairStops } from '../../../scripts/personal-fresh-book-scene-repair';
 import { assertAnatomyClarityRawPrior } from '../../../scripts/personal-fresh-book-anatomy-clarity';
@@ -4129,6 +4130,105 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         expect(y.error).toBe('page_proof_scope');
         expect(y.drawn).toEqual([]);
       }
+    });
+
+    describe('page-evidence-recovery/v1 (Guy 12/01: doubt is not a defect; a redraw targets its measured cause)', () => {
+      const evidenceOptions = { ...ladderOptions, pageEvidence: PAGE_EVIDENCE_RECOVERY };
+      const measured = (over: Partial<PageChildResemblanceVisionResult>) => ({ ...identity(.5), ...over }) as PageChildResemblanceVisionResult;
+      const identityAt = (steps: RegExp, result: PageChildResemblanceVisionResult) => (input: Input) => ({
+        identity: async (...a: Parameters<Input['identity']>) => steps.test(a[0]) ? result : input.identity(...a) });
+      const doubtful = (steps: RegExp) => (input: Input) => ({ judge: async (...a: Parameters<Input['judge']>) => {
+        const reply = await input.judge(...a);
+        return steps.test(a[0]) ? findingReply(reply, 'uncertain') : reply;
+      } });
+      const doubtfulAnatomy = (steps: RegExp) => (input: Input) => ({ judge: async (...a: Parameters<Input['judge']>) => {
+        const reply = await input.judge(...a);
+        if (!steps.test(a[0])) return reply;
+        const requirement = (a[2] as { requirementIds: string[] }).requirementIds.find(id => id.startsWith('anatomy:'))!;
+        return { ...reply, checks: reply.checks.map((c: any) => c.category === 'anatomy' ? { ...c, verdict: 'uncertain',
+          observation: 'Hard to tell if the hand is complete.', correction: '', issues: [issue('continuity', requirement)] } : c) };
+      } });
+
+      it('doubt that survives the focused recheck is reported, not redrawn: the verified first drawing ships', async () => {
+        const y = await run(doubtful(/^page_2_0_qa2?$/), evidenceOptions);
+        expect(y.error).toBeNull();
+        expect(y.judged).toContain('page_2_0_qa2');
+        expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', ...rest]);
+        expect(y.page2!.delivery).toEqual({ version: PAGE_DELIVERY_LADDER, reason: 'no_confirmed_defect', ladderAttempt: null });
+        expect(y.page2!.chosen.attempt).toBe(0);
+        expect(y.model.pageDelivery.residualReport.find((r: any) => r.pageNumber === 2).residuals)
+          .toContainEqual(expect.objectContaining({ requirement: 'scene_plan', verdict: 'uncertain' }));
+        // Without the policy the same doubt buys a fresh redraw.
+        const old = await run(doubtful(/^page_2_0_qa2?$/));
+        expect(old.drawn).toContain('page_2_1');
+      });
+
+      it('a confirmed story defect still gets its one edit (only doubt changed)', async () => {
+        const y = await run(story, evidenceOptions);
+        expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', ...rest]);
+        expect(y.page2!.delivery).toMatchObject({ reason: 'edit_exhausted', ladderAttempt: null });
+      });
+
+      it('doubt on a delivery condition (anatomy) is rechecked on the same image first; a clean recheck ships with no redraw', async () => {
+        const y = await run(doubtfulAnatomy(/^page_2_0_qa$/), evidenceOptions);
+        expect(y.error).toBeNull();
+        expect(y.judged).toContain('page_2_0_qa2');
+        expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', ...rest]);
+        expect(y.page2!.status).toBe('qa_supported');
+        expect(y.page2!.attempts[0].reviewReask).toMatchObject({ firstError: 'audition_review_uncertain' });
+        // Without the policy: no recheck of a protected doubt, a redraw instead.
+        const old = await run(doubtfulAnatomy(/^page_2_0_qa$/));
+        expect(old.judged).not.toContain('page_2_0_qa2');
+        expect(old.drawn).toContain('page_2_1');
+      });
+
+      it('anatomy doubt the recheck keeps is still never shipped: it follows the protected path', async () => {
+        const y = await run(doubtfulAnatomy(/^page_2_0_qa2?$/), evidenceOptions);
+        expect(y.judged).toContain('page_2_0_qa2');
+        expect(y.drawn).toContain('page_2_1');
+        expect(pageDeliverable(y.page2?.attempts[0] ?? ({} as any))).toBe(false);
+      });
+
+      it('a face that could not be assessed: the next drawing is told to show the face, not only "be the reference child"', async () => {
+        const unreadable = measured({ status: 'evidence_unknown', subjectVisible: true, sameChild: null, reasonCode: 'subject_not_assessable', resemblanceScore: .4 });
+        const y = await run(identityAt(/^page_2_0_identity$/, unreadable), evidenceOptions);
+        expect(y.error).toBeNull();
+        const next = y.h.prompts.get('page_2_1')!;
+        expect(next).toContain('could not be checked because the face was not readable');
+        expect(next).toContain(PAGE_EVIDENCE_SAFE_REDRAW_RULE.trim());
+        expect(next).not.toContain('the measured resemblance was below 0.70 or missing');
+        const old = await run(identityAt(/^page_2_0_identity$/, unreadable));
+        expect(old.h.prompts.get('page_2_1')).toContain('the measured resemblance was below 0.70 or missing');
+        expect(old.h.prompts.get('page_2_1')).not.toContain(PAGE_EVIDENCE_SAFE_REDRAW_RULE.trim());
+      });
+
+      it('a different-looking child: the correction names the features that did not match', async () => {
+        const hair = measured({ reasonCode: 'below_threshold', sameChild: true, resemblanceScore: .6, featureAssessments: {
+          faceStructure: 'match', eyesBrows: 'match', noseMouth: 'unclear', hairIdentity: 'mismatch', distinctiveFeatures: 'match' } as any });
+        const y = await run(identityAt(/^page_2_0_identity$/, hair), evidenceOptions);
+        expect(y.h.prompts.get('page_2_1')).toContain('(nose and mouth; hair colour, length and style did not match)');
+        const two = measured({ reasonCode: 'multiple_children', sameChild: false, resemblanceScore: 0 });
+        const z = await run(identityAt(/^page_2_0_identity$/, two), evidenceOptions);
+        expect(z.h.prompts.get('page_2_1')).toContain('exactly one child may appear');
+      });
+
+      it('an unreadable REFERENCE portrait buys no further drawing: the page parks on identity at once', async () => {
+        const reference = measured({ status: 'evidence_unknown', subjectVisible: null, sameChild: null, reasonCode: 'reference_not_assessable', resemblanceScore: null });
+        const y = await run(identityAt(/^page_2_0_identity$/, reference), evidenceOptions);
+        expect(y.error).toBe('audition_saved_page_held');
+        expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0']);
+        expect(y.hold).toMatchObject({ pageNumber: 2, attempts: 1, reason: 'identity' });
+        const old = await run(identityAt(/^page_2_0_identity$/, reference));
+        expect(old.drawn).toContain('page_2_1');
+      });
+
+      it('composes only with the ladder', async () => {
+        for (const options of [{ ...evidenceOptions, pageDelivery: undefined }, { ...evidenceOptions, pageEvidence: 'page-evidence-recovery/v0' }]) {
+          const y = await run(() => ({}), options);
+          expect(y.error).toBe('page_proof_scope');
+          expect(y.drawn).toEqual([]);
+        }
+      });
     });
 
     it('the deliverable rule and the residual report read typed evidence only', () => {

@@ -12,6 +12,7 @@ import { nativePageProofSteps, NATIVE_BOOK_FRAMES, NATIVE_BOOK_PAGE_ATTEMPTS, NA
 import { FRAME_CONTINUITY_DRAW } from './frame-continuity-draw-policy';
 import { REVIEW_CALIBRATION } from './review-calibration-policy';
 import { REVIEW_ERROR_RECOVERY } from './review-error-recovery-policy';
+import { PAGE_EVIDENCE_RECOVERY } from './page-evidence-recovery-policy';
 type Input=Pick<Parameters<typeof illustrateReviewedAudition>[0],
   'book'|'rawReview'|'texts'|'current'|'child'|'companion'|'companionDescription'|'render'|'judge'|'identity'|'check'|'save'|'progress'|'reuseSheets'|'typedCorrections'>&{pages:readonly number[]};
 const fail=(code:string):never=>{throw Object.assign(new Error(code),{code});};
@@ -30,7 +31,7 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
   frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
-  pageDelivery?: typeof PAGE_DELIVERY_LADDER;
+  pageDelivery?: typeof PAGE_DELIVERY_LADDER; pageEvidence?: typeof PAGE_EVIDENCE_RECOVERY;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold},
   terminalRender=false,resumePages?:Partial<Record<number,SavedPage>>,spentReviewReasks=0){
   const pages=[...args.pages],allowed=new Set(nativePageProofSteps(pages,attempts,options.reviewReask===true)),used=new Set<string>();
@@ -95,10 +96,13 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   frameSweep?: FrameSweepControl;
   frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
   pageDelivery?: typeof PAGE_DELIVERY_LADDER;
+  /** page-evidence-recovery/v1: on the ladder only (doubt is rechecked or reported; identity corrections name the measured cause). */
+  pageEvidence?: typeof PAGE_EVIDENCE_RECOVERY;
   replayLandmarkFrames?: true;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold }){
   if(!args)fail('page_proof_scope');
-  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,pageDelivery,replayLandmarkFrames,...base}=args;
+  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,pageDelivery,pageEvidence,replayLandmarkFrames,...base}=args;
+  if (pageEvidence !== undefined && (pageEvidence !== PAGE_EVIDENCE_RECOVERY || pageDelivery !== PAGE_DELIVERY_LADDER)) fail('page_proof_scope');
   if (pageDelivery !== undefined && (pageDelivery !== PAGE_DELIVERY_LADDER || pageRedraw !== PAGE_REDRAW_RECOVERY || frameSweep || coverContinuation ||
       landmarkReviewContinuation || frameReviewContinuation || replayLandmarkFrames || resumePages))
     fail('page_proof_scope');
@@ -147,7 +151,7 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   return fencedFrames(base,pageRetryPolicy ? 2 : NATIVE_BOOK_PAGE_ATTEMPTS,{reviewReask:true,pictureBookReview,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,
     ...(pageRedraw?{pageRedraw}:{}), coverCameraRecovery, coverContinuation, landmarkReviewCatalogue, landmarkReviewContinuation, frameReviewContinuation, frameSweep,
     ...(frameContinuityDraw?{frameContinuityDraw}:{}), ...(reviewCalibration?{reviewCalibration}:{}), ...(reviewErrorRecovery?{reviewErrorRecovery}:{}),
-    ...(pageDelivery?{pageDelivery}:{})},true,
+    ...(pageDelivery?{pageDelivery}:{}), ...(pageEvidence?{pageEvidence}:{})},true,
     resumePages,spentReviewReasks);
 }
 /**

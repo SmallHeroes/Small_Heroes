@@ -614,6 +614,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(authority.reviewCalibrationPolicy ? { reviewCalibration: authority.reviewCalibrationPolicy } : {}),
         ...(authority.reviewErrorRecoveryPolicy ? { reviewErrorRecovery: authority.reviewErrorRecoveryPolicy } : {}),
         ...(authority.pageDeliveryPolicy ? { pageDelivery: authority.pageDeliveryPolicy } : {}),
+        ...(authority.pageEvidenceRecoveryPolicy ? { pageEvidence: authority.pageEvidenceRecoveryPolicy } : {}),
         ...(landmarkReview ? { landmarkReviewContinuation: { pageNumber: landmarkReview.pageNumber, candidateSha: landmarkReview.candidateSha } } : {}),
         ...(frameReview ? { frameReviewContinuation: { pageNumber: frameReview.pageNumber, candidateSha: frameReview.candidateSha } } : {}),
         ...(sweepHold ? { frameSweep: { held: sweepHold, load: runtime.load, async restore(candidate) {
