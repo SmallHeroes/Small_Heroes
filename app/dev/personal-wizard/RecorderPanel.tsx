@@ -38,6 +38,12 @@ type Props = {
    * offered for sending only as an explicit choice, with the external-processing notice right beside the button.
    */
   sendOffer?: boolean;
+  /**
+   * Codex VOICE-F2: whether a recording started NOW would be processed live (the Wizard's availability, not the current clip's
+   * route). Every control that starts a recording shows the external-processing notice beside it when this is true. Defaults to
+   * `liveIntake`.
+   */
+  nextRecordingLive?: boolean;
 };
 
 const RETRYABLE = new Set(['permission_denied', 'no_device', 'device_busy', 'empty', 'failed']);
@@ -56,7 +62,9 @@ export function RecorderPanel({
   clipSent,
   onSend,
   sendOffer = false,
+  nextRecordingLive,
 }: Props) {
+  const nextLive = nextRecordingLive ?? liveIntake;
   const level = useLevelMeter(stream);
   const clipUrl = useObjectUrl(snapshot.clip?.blob ?? null);
   const { phase, clip, error } = snapshot;
@@ -113,6 +121,9 @@ export function RecorderPanel({
               {RECORDER.sendLocalClip}
             </button>
           </div>
+        ) : nextLive ? (
+          // The row below can start a NEW recording that would be processed live: the notice comes before it (Codex VOICE-F2).
+          <p className={styles.privacyLine} data-notice="next-recording">{RECORDER.privacyLive}</p>
         ) : null}
         <div className={styles.actionsRow}>
           {liveIntake && clip.sendable && !clipSent ? (
@@ -163,7 +174,7 @@ export function RecorderPanel({
           </button>
         )}
         {/* A live "add by voice" from the card: the external-processing notice is visible before recording starts. */}
-        {liveIntake && !clipControls ? <p className={styles.privacyLine}>{RECORDER.privacyLive}</p> : null}
+        {nextLive && !clipControls ? <p className={styles.privacyLine}>{RECORDER.privacyLive}</p> : null}
       </div>
     );
   }
@@ -225,6 +236,8 @@ export function RecorderPanel({
           </button>
         </div>
       ) : null}
+      {/* A live recording, however it was started: the notice is on screen before "done, organise the details" can send it. */}
+      {listening && liveIntake ? <p className={styles.privacyLine} data-notice="live-recording">{RECORDER.privacyLive}</p> : null}
       {clipControls}
     </div>
   );

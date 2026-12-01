@@ -109,6 +109,7 @@ export function StepTell(props: Props) {
     playback,
     liveIntake: props.recorderLive ?? liveIntake,
     sendOffer: props.offerLocalSend === true,
+    nextRecordingLive: liveIntake,
     voiceCta: copy.voiceCta,
     cuesTitle: copy.cuesTitle,
     cues: MUST_HAVE_CUES,

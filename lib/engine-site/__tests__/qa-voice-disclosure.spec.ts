@@ -51,13 +51,13 @@ const WEBM = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(
 const clip = { blob: new Blob([WEBM]), mimeType: 'audio/webm;codecs=opus', durationMs: 9000, reason: 'user_done', sendable: true } as never;
 const noop = () => {};
 /** The real StepTell (and its RecorderPanel) for a phase, the Wizard's live flag, and the started recording's route. */
-function tell(phase: Phase, liveIntake: boolean, startedLive: boolean | null) {
+function tell(phase: Phase, liveIntake: boolean, startedLive: boolean | null, opts: { view?: 'card'; clip?: unknown } = {}) {
   const route = recordingRoute(liveIntake, startedLive);
   const props: ComponentProps<typeof StepTell> = {
-    customerMode: true, view: phase === 'idle' ? 'start' : 'recording', mode: 'voice', onMode: noop,
+    customerMode: true, view: opts.view ?? (phase === 'idle' ? 'start' : 'recording'), mode: opts.view === 'card' ? 'chips' : 'voice', onMode: noop,
     draft: createDraft('d_000000000001'), update: noop, titleRef: { current: null },
     recorder: { snapshot: { phase, elapsedMs: phase === 'idle' ? 0 : 9000, warned: false, bytes: 0, error: null,
-      clip: phase === 'recorded' ? clip : null, sendRequested: false, abandonedPermission: false }, stream: null, controller: () => null },
+      clip: phase === 'recorded' ? (opts.clip ?? clip) : null, sendRequested: false, abandonedPermission: false }, stream: null, controller: () => null } as never,
     playback: { playingId: null, play: noop, stop: noop },
     liveIntake, recorderLive: route.recorderLive, offerLocalSend: route.offerLocalSend, signInRequired: false, intakeNotice: null,
     lateIgnored: false, onStartFixture: noop, onCancelIntake: noop, onSendClip: noop, clipSent: false,
@@ -106,6 +106,25 @@ describe('a recording keeps the route it started under (Codex VOICE-F1)', () => 
     expect(drive([['requesting', true], ['recording', true], ['recorded', false], ['requesting', false]])).toBe(false);
     expect(drive([['requesting', false], ['error', true]])).toBeNull();
     expect(drive([['requesting', false], ['idle', true]])).toBeNull();
+  });
+  // Codex VOICE-F2: a replacement recording started from a card that still holds an unsendable local clip.
+  const unsendable = { ...(clip as object), sendable: false };
+  it('VOICE-F2: the card with an unsendable local clip shows the notice before its "record again" control once live is available', () => {
+    const live = tell('recorded', true, false, { view: 'card', clip: unsendable });
+    expect(live).toContain('data-notice="next-recording"');
+    expect(live).toContain(RECORDER.privacyLive);
+    expect(live).not.toContain(RECORDER.sendLocalClip);
+    // Still local: no external notice is needed before a local re-recording.
+    expect(tell('recorded', false, false, { view: 'card', clip: unsendable })).not.toContain(RECORDER.privacyLive);
+  });
+  it('VOICE-F2: the replacement recording, captured live, shows the notice beside its live finish however it was started', () => {
+    const started = drive([['requesting', false], ['recording', false], ['recorded', false], ['recorded', true], ['requesting', true], ['recording', true]]);
+    expect(started).toBe(true);
+    const html = tell('recording', true, started);
+    expect(html).toContain(RECORDER.finishLive);
+    expect(html).toContain('data-notice="live-recording"');
+    // A local recording shows no external notice while recording.
+    expect(tell('recording', false, false)).not.toContain('data-notice="live-recording"');
   });
   it('the upload boundary: nothing reaches the QA audio route without the explicit choice; the explicit send is processed', async () => {
     // Without the explicit choice, a local recording never produces a send (no live finish, no auto send, no button).
