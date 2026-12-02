@@ -8,12 +8,12 @@ import { prepareCurrentPersonalStoryboard } from '../storyboard';
 import { runSimpleStoryboardDiagnostic, type SimpleStoryboardDiagnosticCall } from '../simple-storyboard-diagnostic';
 import { textCanonOptions } from '../../../scripts/personal-simple-story';
 import { describe, expect, it } from 'vitest';
-import { ENTITY_MATERIAL_FUNCTION_VERSION, builtFromSchema, compileMaterialFunction, splitMaterialFunction, materialRenderAppendix } from '../storyboard-material-function';
+import { ENTITY_MATERIAL_FUNCTION_VERSION, MATERIAL_EVIDENCE_SPAN_RANGE, builtFromSchema, compileMaterialFunction, evidenceSpanRange, splitMaterialFunction, materialRenderAppendix } from '../storyboard-material-function';
 import { INSTANCE_DISTINCTION_VERSION } from '../storyboard-instance-distinction';
 import { personalStoryboardFixture } from './personal-storyboard-fixture';
 import { resolvePersonalWizardOptions } from '../options';
 import { preparePersonalStoryboard, compilePersonalStoryboard, personalStoryboardReviewInput, storyboardDraftSchema, personalStoryboardFrame, storyboardReviewDisposition } from '../storyboard';
-import { sourceSpans } from '../storyboard-claim-basis';
+import { sentenceOffsets, sourceSpans } from '../storyboard-claim-basis';
 import { simpleReferenceDesigns } from '../simple-reference-designs';
 import { auditionSheetContext, auditionPageChecks, auditionJudgeInstruction } from '../simple-book-reviewed-audition';
 
@@ -264,5 +264,67 @@ describe('entity-material-function/v2, source-unspecified construction', () => {
     const hidden = auditionPageChecks(book, 2, 'synthetic companion');
     expect(hidden.materialFunction).toEqual({ ...packet, unspecified: [] });
     expect(hidden.requirementIds).not.toContain('material:ribbon');
+  });
+});
+
+describe('material-evidence-span-range/v1: an exact same-page anchor-to-full-span-end evidence range (compile only)', () => {
+  const page = 'They built the court.  From the blue blocks! And the red ones? Then they played… All day. Until dark. The end.';
+  const T = ['A court', page, 'Another page. Here.'];
+  const s = sourceSpans(T).p1.map(x => x.text), quote = (a: number, b: number) => page.slice(page.indexOf(s[a]), page.indexOf(s[b]) + s[b].length);
+  it('keeps sourceSpans serialized bytes unchanged on the shared segmentation helper', () => {
+    expect(JSON.stringify(sourceSpans(['A court', ' One. Two!  Three?\nFour… "Five." Six', '']))).toBe(JSON.stringify({ p0: [{ id: 'p0:s1', text: 'A court' }],
+      p1: [{ id: 'p1:s1', text: 'One.' }, { id: 'p1:s2', text: 'Two!' }, { id: 'p1:s3', text: 'Three?' }, { id: 'p1:s4', text: 'Four…' }, { id: 'p1:s5', text: '"Five."' }, { id: 'p1:s6', text: 'Six' }], p2: [] }));
+    const text = ' One. Two!  Three?\nFour… "Five." Six';
+    expect(sentenceOffsets(text).map(o => text.slice(o.start, o.end))).toEqual(sourceSpans(['', text]).p1.map(x => x.text));
+  });
+  it('accepts only the exact anchor start through a later full sentence end, original whitespace included, at most six sentences', () => {
+    expect(evidenceSpanRange(T, 'p1:s2', quote(1, 3))).toEqual({ from: 'p1:s2', to: 'p1:s4' });
+    expect(evidenceSpanRange(T, 'p1:s1', quote(0, 1))).toEqual({ from: 'p1:s1', to: 'p1:s2' });
+    expect(evidenceSpanRange(T, 'p1:s1', quote(0, 5))).toEqual({ from: 'p1:s1', to: 'p1:s6' });
+    expect(evidenceSpanRange(T, 'p1:s1', quote(0, 6))).toBeUndefined(); // seven sentences
+    expect(evidenceSpanRange(T, 'p1:s2', s[1])).toBeUndefined(); // a single sentence is the strict path, not a range
+  });
+  it('refuses a non-canonical citation, another page, a partial end, a moved anchor and skipped text', () => {
+    for (const c of ['p01:s2', 'p1:s02', 'p1:s0', 'p+1:s2', 'P1:s2', 'p1:s2 ', 'p9:s1', 'p1:s99']) expect(evidenceSpanRange(T, c, quote(1, 3))).toBeUndefined();
+    expect(evidenceSpanRange(T, 'p2:s1', quote(1, 3))).toBeUndefined();
+    expect(evidenceSpanRange(T, 'p1:s2', quote(1, 3).slice(0, -1))).toBeUndefined();
+    expect(evidenceSpanRange(T, 'p1:s2', quote(1, 3).slice(1))).toBeUndefined();
+    expect(evidenceSpanRange(T, 'p1:s1', quote(1, 3))).toBeUndefined();
+    expect(evidenceSpanRange(T, 'p1:s2', `${s[1]} ${s[3]}`)).toBeUndefined();
+    expect(evidenceSpanRange(T, 'p1:s1', quote(0, 1).replace('  ', ' '))).toBeUndefined();
+  });
+  it('the compiler records a used range only when asked; strict otherwise; a bad quote still refuses with the option', () => {
+    const lin = (citation: string, q: string) => [{ id: 'court', builtFrom: { sources: [{ entityId: 'block' }], evidence: { citation, quote: q } } }, { id: 'block', builtFrom: null }];
+    expect(() => compileMaterialFunction(plan, instances, T, lin('p1:s2', quote(1, 3)))).toThrow(E);
+    const used: unknown[] = [];
+    expect(compileMaterialFunction(plan, instances, T, lin('p1:s2', quote(1, 3)), undefined, { record: r => used.push(r) }).entities[0].id).toBe('court');
+    expect(used).toEqual([{ id: 'court', from: 'p1:s2', to: 'p1:s4' }]);
+    const none: unknown[] = [];
+    compileMaterialFunction(plan, instances, T, lin('p1:s2', s[1]), undefined, { record: r => none.push(r) });
+    expect(none).toEqual([]);
+    for (const [c, q] of [['p01:s2', quote(1, 3)], ['p1:s1', quote(1, 3)], ['p1:s2', quote(1, 3).slice(0, -1)]])
+      expect(() => compileMaterialFunction(plan, instances, T, lin(c, q), undefined, { record: () => undefined })).toThrow(E);
+  });
+  it('the board option needs the source material policy, and a board that uses no range is byte-identical with no marker', async () => {
+    const f = await personalStoryboardFixture(), options = resolvePersonalWizardOptions();
+    const prepare = (policy: object) => { const args: Parameters<typeof preparePersonalStoryboard> = [f.request, f.result, options];
+      args[5] = true; args[18] = true; args[19] = policy as never; return preparePersonalStoryboard(...args); };
+    const source = prepare({ materialFunction: true, materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2 }), v1Source = prepare({ materialFunction: true });
+    const draft = structuredClone(f.draft) as any;
+    for (const location of draft.plan.locations) location.population = [];
+    draft.plan.recurringProps[0].design = 'one red ribbon';
+    for (const e of draft.plan.continuity.entities) {
+      e.invariants.push({ attribute: 'kind', value: e.id === 'hut' ? 'hut' : 'ribbon' });
+      e.construction = { kind: e.id === 'ribbon' ? 'source_unspecified' : 'no_component_claim' };
+    }
+    const strict = compilePersonalStoryboard(source, structuredClone(draft)), ranged = compilePersonalStoryboard(source, structuredClone(draft), { materialEvidenceSpans: true });
+    expect(JSON.stringify(ranged)).toBe(JSON.stringify(strict));
+    expect('materialEvidenceSpans' in ranged).toBe(false);
+    expect('materialEvidenceSpans' in personalStoryboardReviewInput(ranged)).toBe(false);
+    const oldDraft = structuredClone(splitMaterialFunction(draft, ENTITY_MATERIAL_FUNCTION_V2).draft) as any;
+    for (const e of oldDraft.plan.continuity.entities) e.builtFrom = null;
+    expect(() => compilePersonalStoryboard(v1Source, oldDraft, { materialEvidenceSpans: true })).toThrow('personal_storyboard_material_evidence_spans_policy');
+    expect(() => compilePersonalStoryboard(source, structuredClone(draft), { materialEvidenceSpans: 1 as never })).toThrow('personal_storyboard_material_evidence_spans_policy');
+    expect(MATERIAL_EVIDENCE_SPAN_RANGE).toBe('material-evidence-span-range/v1');
   });
 });

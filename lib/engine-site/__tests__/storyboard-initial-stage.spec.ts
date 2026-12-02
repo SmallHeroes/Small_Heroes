@@ -19,7 +19,8 @@ const slots = [{ id: 'initial_storyboard_repair_1', maximumMicroUsd: LOCAL_INITI
 const authority = (extra: Record<string, unknown> = {}) => ({ purpose: 'customer', currentEngine: ENGINE_CURRENT_CUSTOMER_V11,
   storyboardRefusalRepairPolicy: STORYBOARD_REFUSAL_REPAIR_VERSION, budget: { steps: slots }, ...extra });
 const runtime = (a = authority()) => ({ checkpoint: { authority: a } }) as never;
-const board = (status: string, n: number) => ({ diagnostic: { status, storyboardDigest: `${n}`.repeat(64), rawReview: { review: n } }, draft: { draft: n } });
+const board = (status: string, n: number, ranged = false) => ({ diagnostic: { status, storyboardDigest: `${n}`.repeat(64), rawReview: { review: n },
+  storyboard: ranged ? { materialEvidenceSpans: { version: 'material-evidence-span-range/v1', ranges: [{ id: 'kite', from: 'p4:s2', to: 'p4:s5' }] } } : {} }, draft: { draft: n } });
 const refused = Object.assign(Error('engine_storyboard_preparation_refused'), { marker: 'refused' });
 const refusal = { draft: { refusedDraft: true }, sourceDigest: 'a'.repeat(64), code: 'storyboard_claim_basis_requirement_shape' };
 const refusalInput = { refusal: STORYBOARD_REFUSAL_REPAIR_VERSION, parentSourceDigest: refusal.sourceDigest, draft: refusal.draft, code: refusal.code, parentCompile: COMPILE };
@@ -75,6 +76,13 @@ describe('the current engine base storyboard stage with the bounded compile-refu
     expect(prefixes()).toEqual(['initial']);
   });
 
+  it('a held parent board that used a material evidence range is recompiled under that marker in the next repair; an unranged one is not', async () => {
+    stage.prepare.mockResolvedValueOnce(board('review_held', 0, true)).mockResolvedValueOnce(board('review_held', 1)).mockResolvedValueOnce(board('review_supported', 2));
+    await prepareEngineInitialStoryboards(runtime(authority({ storyboardRefusalRepairPolicy: undefined })), {} as never, {} as never, {} as never);
+    const first = { parentStoryboardDigest: '0'.repeat(64), draft: { draft: 0 }, review: { review: 0 }, parentCompile: { ...COMPILE, materialEvidenceSpans: true } };
+    expect(stage.prepare.mock.calls[1][6]).toEqual(first);
+    expect(stage.prepare.mock.calls[2][6]).toEqual({ parentStoryboardDigest: '1'.repeat(64), draft: { draft: 1 }, review: { review: 1 }, parentRepair: first, parentCompile: COMPILE });
+  });
   it('without a refusal: exactly the existing calls in the existing order (held plans get the two chained base repairs)', async () => {
     stage.prepare.mockResolvedValueOnce(board('review_held', 0)).mockResolvedValueOnce(board('review_held', 1)).mockResolvedValueOnce(board('review_supported', 2));
     const out = await prepareEngineInitialStoryboards(runtime(authority({ storyboardRefusalRepairPolicy: undefined })), {} as never, {} as never, {} as never);

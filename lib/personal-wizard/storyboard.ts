@@ -3,7 +3,8 @@ import { COMPANION_SCALE_VERSION, SCALE_STORYBOARD_ADDENDUM, validateCompanionSc
 import { assertEngineContinuityOptions, type EngineContinuityOptions } from './engine-continuity-contracts';
 import { SOURCE_CONCURRENCY_VERSION, SOURCE_CONCURRENCY_PLANNER_ADDENDUM, SOURCE_CONCURRENCY_DRAWN_RULE, withSourceConcurrency, validateSourceConcurrency,
   concurrencyKeys, concurrencyClaimRef, sourceConcurrencyRender, type SourceConcurrency } from './storyboard-source-concurrency';
-import { ENTITY_MATERIAL_FUNCTION_VERSION, materialStoryboardInstruction, withMaterialFunction, splitMaterialFunction, compileMaterialFunction, type EntityMaterialFunction } from './storyboard-material-function';
+import { ENTITY_MATERIAL_FUNCTION_VERSION, materialStoryboardInstruction, withMaterialFunction, splitMaterialFunction, compileMaterialFunction, type EntityMaterialFunction,
+  MATERIAL_EVIDENCE_SPAN_RANGE, type MaterialEvidenceRange } from './storyboard-material-function';
 import 'server-only';
 import { resolveSourceQuotes } from './source-quote-resolution';
 import { compileSceneRelations, sceneRelationPacket, sceneRelationRef, sceneRelationsPlannerInstructions,
@@ -106,6 +107,11 @@ type BookData = {
   claimBasis?: { version: typeof CLAIM_BASIS_CONTRACT_VERSION; hiddenOverridesDropped: HiddenOverride[]; noopOverridesDropped?: HiddenOverride[] };
   /** Present only when compiled under the opt-in claim-basis staging-fields correction (storyboard-claim-basis-staging-fields/v1). */
   stagingFields?: typeof CLAIM_BASIS_STAGING_FIELDS_VERSION;
+  /**
+   * Present only when a material evidence quote was accepted as an exact same-page sentence range (material-evidence-span-range/v1): the
+   * ranges used, typed. Absent whenever every quote is one sentence, so such a board's digest and review bytes are exactly as before.
+   */
+  materialEvidenceSpans?: { version: typeof MATERIAL_EVIDENCE_SPAN_RANGE; ranges: MaterialEvidenceRange[] };
   /** Present only under the opt-in calibration contract: its marker, its components and the planner's validated visual-state map. */
   calibration?: { version: typeof STORYBOARD_CALIBRATION_VERSION; components: string[]; visualStates: VisualStates };
   /** Present only under the opt-in presence contract: its marker and its components. */
@@ -548,7 +554,8 @@ These roles are distinct from supporting cast and scene props. Preserve the supp
  * sources only) lets a frame's staging name its own plan direction fields (storyboard-claim-basis-staging-fields/v1), likewise compile-level
  * and marked. Absent: exactly the existing compile.
  */
-export function compilePersonalStoryboard(source: Source, rawDraft: unknown, options?: { selfCheckNames?: true; stagingFields?: true; selfCheckSourceSpans?: true }): PersonalStoryboard {
+export function compilePersonalStoryboard(source: Source, rawDraft: unknown, options?: { selfCheckNames?: true; stagingFields?: true; selfCheckSourceSpans?: true;
+  materialEvidenceSpans?: true }): PersonalStoryboard {
   assertSource(source);
   if(source.existingChildAppearance)assertExistingChildClothing(source.existingChildAppearance,rawDraft);
   // Whitespace-only quote variants resolve to the page's exact span before every quote gate; exact drafts pass through unchanged.
@@ -561,7 +568,8 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
   if(source.boundRepairScope)assertBoundRepairScope(source.boundRepairScope,canonical(source.repair!.draft),rawDraft);
   if (options !== undefined) {
     const keys = Object.keys(options);
-    if (!keys.length || keys.some(k => k !== 'selfCheckNames' && k !== 'stagingFields' && k !== 'selfCheckSourceSpans') ||
+    if ('materialEvidenceSpans' in options && (options.materialEvidenceSpans !== true || !source.engineContinuity?.materialFunctionPolicy)) fail('material_evidence_spans_policy');
+    if (!keys.length || keys.some(k => k !== 'selfCheckNames' && k !== 'stagingFields' && k !== 'selfCheckSourceSpans' && k !== 'materialEvidenceSpans') ||
         ('selfCheckNames' in options && (options.selfCheckNames !== true || !source.selfCheckContract))) fail('self_check_names_policy');
     if ('stagingFields' in options && (options.stagingFields !== true || !source.claimBasisContract)) fail('staging_fields_policy');
     if ('selfCheckSourceSpans' in options && (options.selfCheckSourceSpans !== true || !source.selfCheckContract)) fail('self_check_source_spans_policy');
@@ -657,7 +665,11 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
   const landmarkKind = source.landmarkKindContract ? LANDMARK_KIND_CONTRACT_VERSION : undefined;
   // Instance distinction: structure checked here (populations, kinds, distinctions); completeness is the semantic review's (INSTANCE_REVIEW_ADDENDUM).
   const instances = located ? instanceDistinction(compiled.plan, compiled.sequence.mutableAttributes, located.populations) : undefined;
-  const materialFunction = materialDraft ? compileMaterialFunction(compiled.plan, instances!, texts, materialDraft.annotations, source.engineContinuity?.materialFunctionPolicy) : undefined;
+  const evidenceRanges: MaterialEvidenceRange[] = [];
+  const materialFunction = materialDraft ? compileMaterialFunction(compiled.plan, instances!, texts, materialDraft.annotations, source.engineContinuity?.materialFunctionPolicy,
+    options?.materialEvidenceSpans ? { record: range => evidenceRanges.push(range) } : undefined) : undefined;
+  // Only a range actually used marks the board (digest, book, review input); otherwise the board is byte-identical to a strict compile.
+  const materialEvidenceSpans = evidenceRanges.length ? { version: MATERIAL_EVIDENCE_SPAN_RANGE, ranges: evidenceRanges } : undefined;
   // Scene-location: an instruction contract only (the sequence compiler above already enforces the rule); the marker records it.
   const sceneLocation = source.sceneLocationContract ? SCENE_LOCATION_CONTRACT_VERSION : undefined;
   // Compiler rules: an instruction contract only (the compilers above already enforce every rule it states); the marker records it.
@@ -676,7 +688,8 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
     ...(selfCheckSourceSpans ? { selfCheckSourceSpans } : {}),
     ...(claimBasis ? { claimBasis } : {}), ...(stagingFields ? { stagingFields } : {}), ...(calibration ? { calibration } : {}),
     ...(presence ? { presence } : {}), ...(stateParity ? { stateParity } : {}), ...(concurrency?{sourceConcurrency:concurrency}:{}), ...(instances ? { instanceDistinction: instances } : {}), ...(materialFunction ? { materialFunction } : {}), ...(companionScale ? { companionScale } : {}),
-    ...(sceneRelations ? { sceneRelations } : {}), ...(existingChildAppearance ? {existingChildAppearance:existingChildAppearanceData(existingChildAppearance)} : {}) });
+    ...(sceneRelations ? { sceneRelations } : {}), ...(existingChildAppearance ? {existingChildAppearance:existingChildAppearanceData(existingChildAppearance)} : {}),
+    ...(materialEvidenceSpans ? { materialEvidenceSpans } : {}) });
   const book = { version: PERSONAL_STORYBOARD_VERSION, sourceDigest: source.sourceDigest,
     storyboardDigest, requestId: source.result.requestId, narrativeSpreads: source.story.pages.length,
     displayPages: source.result.displayPages, status: 'pending_semantic_review', runtimeEligible: false,
@@ -686,7 +699,8 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
     ...(selfCheckNames ? { selfCheckNames } : {}), ...(selfCheckSourceSpans ? { selfCheckSourceSpans } : {}), ...(claimBasis ? { claimBasis } : {}), ...(stagingFields ? { stagingFields } : {}),
     ...(calibration ? { calibration } : {}), ...(presence ? { presence } : {}), ...(stateParity ? { stateParity } : {}), ...(concurrency?{sourceConcurrency:concurrency}:{}),
     ...(instances ? { instanceDistinction: instances } : {}), ...(materialFunction ? { materialFunction } : {}), ...(companionScale ? { companionScale } : {}),
-    ...(sceneRelations ? { sceneRelations } : {}), ...(existingChildAppearance ? {existingChildAppearance:existingChildAppearanceData(existingChildAppearance)} : {}) } as PersonalStoryboard;
+    ...(sceneRelations ? { sceneRelations } : {}), ...(existingChildAppearance ? {existingChildAppearance:existingChildAppearanceData(existingChildAppearance)} : {}),
+    ...(materialEvidenceSpans ? { materialEvidenceSpans } : {}) } as PersonalStoryboard;
   books.set(book, { serialized: canonicalJson(book), source });
   return book;
 }
@@ -727,6 +741,8 @@ export function personalStoryboardReviewInput(book: PersonalStoryboard) {
     ...(book.landmarkKind ? { landmarkKindContract: { version: book.landmarkKind, landmarks: landmarkKinds(book.plan.continuity!, book.sequence.mutableAttributes) } } : {}),
     ...(book.instanceDistinction ? { instanceDistinctionContract: book.instanceDistinction } : {}),
     ...(book.materialFunction ? { materialFunction: book.materialFunction } : {}),
+    // A material quote accepted as a sentence range: the typed range, for the reviewer to judge with the quote (absent: exactly as before).
+    ...(book.materialEvidenceSpans ? { materialEvidenceSpans: book.materialEvidenceSpans } : {}),
     ...(book.companionScale ? { companionScale: book.companionScale } : {}),
     ...(book.selfCheck ? { selfCheck: book.selfCheck } : {}), ...(book.selfCheckSourceSpans ? { selfCheckSourceSpans: book.selfCheckSourceSpans } : {}),
     ...(book.reviewImpact ? { reviewImpact: { version: book.reviewImpact, reviewRefs: storyboardReviewRefs(book, reviewPlanFields(book)) } } : {}),
@@ -1031,7 +1047,7 @@ function drawnSequenceState(book: PersonalStoryboard, pageNumber: number, ledger
 export async function authorPersonalStoryboard(source: Source, author: (call: {
   instructions: string; input: Source['planningInput'];
   schema: ReturnType<typeof storyboardDraftSchema>; signal: AbortSignal;
-}) => Promise<unknown>, signal: AbortSignal, compile?: { selfCheckNames?: true; stagingFields?: true; selfCheckSourceSpans?: true }) {
+}) => Promise<unknown>, signal: AbortSignal, compile?: { selfCheckNames?: true; stagingFields?: true; selfCheckSourceSpans?: true; materialEvidenceSpans?: true }) {
   assertSource(source);
   if (signal.aborted) fail('cancelled');
   let raw: unknown;

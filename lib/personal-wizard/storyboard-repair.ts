@@ -34,7 +34,7 @@ export type StoryboardAttemptExtension = { version: typeof STORYBOARD_ATTEMPT_EX
  * them); `extension` an owner's bounded attempt extension. All absent: exactly the original shape.
  */
 export type StoryboardRepair = { parentStoryboardDigest: string; draft: unknown; review: unknown; parentRepair?: StoryboardRepair | StoryboardRefusalRepair;
-  addedContracts?: (typeof REPAIR_ADDABLE_CONTRACTS)[number][]; parentCompile?: { selfCheckNames: true; stagingFields?: true; selfCheckSourceSpans?: true };
+  addedContracts?: (typeof REPAIR_ADDABLE_CONTRACTS)[number][]; parentCompile?: { selfCheckNames: true; stagingFields?: true; selfCheckSourceSpans?: true; materialEvidenceSpans?: true };
   extension?: StoryboardAttemptExtension; binding?: typeof STORYBOARD_BOUND_REPAIR_VERSION };
 /**
  * Opt-in COMPILE-REFUSAL repair (storyboard-compile-refusal-repair/v1): one focused re-plan of the stage's FIRST planner answer when the
@@ -112,7 +112,7 @@ export function assertStoryboardRepair(repair: unknown, depth = 0, ancestorExten
         typeof r.parentSourceDigest !== 'string' || !HASH.test(r.parentSourceDigest) || !isCompileRefusalCode(r.code) ||
         !r.draft || typeof r.draft !== 'object' || Array.isArray(r.draft)) fail('repair_policy');
     if ('parentCompile' in r && (!r.parentCompile || r.parentCompile.selfCheckNames !== true ||
-        Object.entries(r.parentCompile).some(([k, v]) => !['selfCheckNames', 'stagingFields', 'selfCheckSourceSpans'].includes(k) || v !== true))) fail('repair_policy');
+        Object.entries(r.parentCompile).some(([k, v]) => !['selfCheckNames', 'stagingFields', 'selfCheckSourceSpans', 'materialEvidenceSpans'].includes(k) || v !== true))) fail('repair_policy');
     return;
   }
   const r = repair as Partial<StoryboardRepair> | null;
@@ -127,7 +127,7 @@ export function assertStoryboardRepair(repair: unknown, depth = 0, ancestorExten
   if ('addedContracts' in r! && (!Array.isArray(r!.addedContracts) || !r!.addedContracts.length ||
       new Set(r!.addedContracts).size !== r!.addedContracts.length || r!.addedContracts.some(c => !(REPAIR_ADDABLE_CONTRACTS as readonly string[]).includes(c)))) fail('repair_policy');
   if ('parentCompile' in r! && (!r!.parentCompile || r!.parentCompile.selfCheckNames !== true ||
-      Object.entries(r!.parentCompile).some(([k, v]) => !['selfCheckNames', 'stagingFields', 'selfCheckSourceSpans'].includes(k) || v !== true))) fail('repair_policy');
+      Object.entries(r!.parentCompile).some(([k, v]) => !['selfCheckNames', 'stagingFields', 'selfCheckSourceSpans', 'materialEvidenceSpans'].includes(k) || v !== true))) fail('repair_policy');
   // A bound repair is outermost and alone: its parent is the unchanged bound board, compiled with no repair of its own.
   if ('binding' in r! && (r!.binding !== STORYBOARD_BOUND_REPAIR_VERSION || depth !== 0 || 'parentRepair' in r! || 'addedContracts' in r! ||
       'extension' in r!)) fail('repair_policy');

@@ -31,7 +31,8 @@ export function configuredSameOrderContinuationGrant(orderId: string) {
 
 /**
  * The successor: the parent's exact authority (profile, offer, budget slots and caps, every fixed continuation and the earlier chain, all
- * unchanged) on the new source/policy, appending exactly one binding; it takes the deployed profile's opt-in storyboard span capacity.
+ * unchanged) on the new source/policy, appending exactly one binding; it takes the deployed profile's opt-in storyboard span capacity and
+ * material evidence span ranges.
  */
 export function buildSameOrderContinuationAuthority(parent: EngineOrderAuthority, grant: SameOrderContinuationGrant,
   dispatch: EngineQaQueueBinding, activatedAt: number, profile: Readonly<Record<string, unknown>>) {
@@ -46,6 +47,8 @@ export function buildSameOrderContinuationAuthority(parent: EngineOrderAuthority
     engineSiteFail('engine_same_order_continuation_parent_changed');
   return engineOrderAuthoritySchema.parse({ ...parent, sourceRevision, policySha256: dispatch.policySha256,
     ...(profile.storyboardSpanCapacityPolicy ? { storyboardSpanCapacityPolicy: profile.storyboardSpanCapacityPolicy } : {}),
+    // material-evidence-span-range/v1: a compile-only option of the successor's own claims (carried calls keep their buyers' wires).
+    ...(profile.materialEvidenceSpanPolicy ? { materialEvidenceSpanPolicy: profile.materialEvidenceSpanPolicy } : {}),
     sameOrderContinuations: [...chain, { ...binding, version: SAME_ORDER_CONTINUATION, activatedAt }] });
 }
 

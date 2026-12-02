@@ -26,6 +26,7 @@ export async function prepareEngineInitialStoryboards(runtime: EngineRuntime, sn
     const refused = engineRefusalRepairAvailable(runtime.checkpoint.authority) ? engineStoryboardRefusal(error) : undefined;
     if (!refused) throw error;
     const repair: StoryboardRefusalRepair = { refusal: STORYBOARD_REFUSAL_REPAIR_VERSION, parentSourceDigest: refused.sourceDigest,
+      // A refused draft has no board, so no range marker: its recheck is the strict compile (a range-dependent refusal fails closed at binding).
       draft: refused.draft, code: refused.code, parentCompile: { ...PARENT_COMPILE } };
     initialRepair = repair;
     initial = await prepareEngineStoryboard(runtime, snapshot, source, ports, 'initial_repair_1', undefined, repair);
@@ -33,7 +34,9 @@ export async function prepareEngineInitialStoryboards(runtime: EngineRuntime, sn
   for (const prefix of initialRepair ? ['initial_repair_2'] as const : ['initial_repair_1', 'initial_repair_2'] as const) {
     if (engineStoryboardSupported(initial.diagnostic.status)) break;
     initialRepair = { parentStoryboardDigest: initial.diagnostic.storyboardDigest, draft: initial.draft, review: initial.diagnostic.rawReview,
-      ...(initialRepair ? { parentRepair: initialRepair } : {}), parentCompile: { ...PARENT_COMPILE } };
+      ...(initialRepair ? { parentRepair: initialRepair } : {}),
+      // material-evidence-span-range/v1: the parent board recompiles under the marker only if it actually used a range (else byte-identical).
+      parentCompile: { ...PARENT_COMPILE, ...(initial.diagnostic.storyboard.materialEvidenceSpans ? { materialEvidenceSpans: true as const } : {}) } };
     initial = await prepareEngineStoryboard(runtime, snapshot, source, ports, prefix, undefined, initialRepair);
   }
   return { initial, initialRepair };

@@ -191,18 +191,27 @@ export function validateClaimBasis(frames: readonly { requirements: ClaimBasisRe
 }
 
 /**
+ * The ONE deterministic sentence segmentation of a frozen page: each non-empty sentence's trimmed [start, end) offsets in the page text.
+ * sourceSpans and the material evidence range check both use it, so a span id always means the same text.
+ */
+export function sentenceOffsets(text: string): { start: number; end: number }[] {
+  const spans: { start: number; end: number }[] = [], ends = /([.!?…]+["'”’׳״)\]]*)\s+/g;
+  let start = 0, m: RegExpExecArray | null;
+  const push = (end: number) => {
+    const raw = text.slice(start, end), body = raw.trim();
+    if (body) { const lead = raw.length - raw.trimStart().length; spans.push({ start: start + lead, end: start + lead + body.length }); }
+  };
+  while ((m = ends.exec(text))) { push(m.index + m[1].length); start = m.index + m[0].length; }
+  push(text.length);
+  return spans;
+}
+/**
  * Stable source spans of the frozen page texts (texts[0] is the cover title): each page split after sentence-ending punctuation (with any
  * closing quote or bracket) followed by whitespace, every span an exact substring of its page. Deterministic; ids `p{n}:s{k}` from 1.
  */
 export function sourceSpans(texts: readonly string[]) {
-  return Object.fromEntries(texts.map((text, n) => {
-    const spans: { id: string; text: string }[] = [], ends = /([.!?…]+["'”’׳״)\]]*)\s+/g;
-    let start = 0, m: RegExpExecArray | null;
-    const push = (end: number) => { const s = text.slice(start, end).trim(); if (s) spans.push({ id: `p${n}:s${spans.length + 1}`, text: s }); };
-    while ((m = ends.exec(text))) { push(m.index + m[1].length); start = m.index + m[0].length; }
-    push(text.length);
-    return [`p${n}`, spans];
-  })) as Record<string, { id: string; text: string }[]>;
+  return Object.fromEntries(texts.map((text, n) =>
+    [`p${n}`, sentenceOffsets(text).map((o, i) => ({ id: `p${n}:s${i + 1}`, text: text.slice(o.start, o.end) }))])) as Record<string, { id: string; text: string }[]>;
 }
 
 /**

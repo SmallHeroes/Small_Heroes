@@ -32,6 +32,7 @@ import { storyboardContinuationAuthoritySchema } from './storyboard-continuation
 import { storyboardRepairContinuationAuthoritySchema } from './storyboard-repair-continuation-policy';
 import { STORYBOARD_REPAIR_CAPACITY, STORYBOARD_SPAN_CAPACITY } from './local-trial-recovery-policy';
 import { sameOrderContinuationBindingSchema } from './same-order-continuation-policy';
+import { MATERIAL_EVIDENCE_SPAN_RANGE } from '@/lib/personal-wizard/storyboard-material-function';
 import { LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewContinuationAuthoritySchema, landmarkReviewSuccessorStep } from './landmark-review-continuation-policy';
 import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinuationAuthoritySchema,
   frameReviewSuccessorStep, isFrameReviewSuccessorStep } from './frame-review-materiality';
@@ -136,6 +137,8 @@ export const engineOrderAuthoritySchema = z.object({
   storyboardRepairCapacityPolicy: z.literal(STORYBOARD_REPAIR_CAPACITY).optional(),
   /** Opt-in (hosted customer current engine): one capacity for every storyboard-stage request, on the compact transmitted payload (storyboard-span-capacity/v1). */
   storyboardSpanCapacityPolicy: z.literal(STORYBOARD_SPAN_CAPACITY).optional(),
+  /** Opt-in (hosted customer current engine): compile-only material evidence sentence ranges (material-evidence-span-range/v1). */
+  materialEvidenceSpanPolicy: z.literal(MATERIAL_EVIDENCE_SPAN_RANGE).optional(),
   /** Append-only QA same-order successors after the fixed continuations above, one entry per generation (same-order-continuation). */
   sameOrderContinuations: z.array(sameOrderContinuationBindingSchema).min(1).optional(),
   landmarkReviewContinuation: landmarkReviewContinuationAuthoritySchema.optional(),
@@ -331,6 +334,8 @@ export const engineOrderAuthoritySchema = z.object({
   // steps are a subset of its own (those keep their original authority).
   // The span capacity's scope. Its authoritative guards are the size and reserve checks of each actually assembled request; the whole-span
   // preflight (storyboardSpanPreflight) is diagnostic only and never a stop of its own.
+  if (value.materialEvidenceSpanPolicy !== undefined && (!current || value.purpose !== 'customer' || !value.materialFunctionPolicy))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['materialEvidenceSpanPolicy'], message: 'material_evidence_spans_scope' });
   if (value.storyboardSpanCapacityPolicy !== undefined && (!current || !value.responseSchemaPolicy || value.purpose !== 'customer'))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardSpanCapacityPolicy'], message: 'storyboard_span_capacity_scope' });
   // Same-order chain: generations 1..n in order, each owning steps of this order's budget that no other binding carries.

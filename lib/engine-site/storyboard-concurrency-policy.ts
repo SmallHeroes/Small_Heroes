@@ -3,6 +3,7 @@ import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REFUSAL_RECOVERY_V1, STORYBOARD
 import { PREPARATION_CONTRACTS } from '@/lib/personal-wizard/source-preparation-contracts';
 import { SOURCE_CONCURRENCY_VERSION } from '@/lib/personal-wizard/storyboard-source-concurrency';
 import { companionScaleConfigured } from '@/lib/personal-wizard/companion-scale-authority';
+import { MATERIAL_EVIDENCE_SPAN_RANGE } from '@/lib/personal-wizard/storyboard-material-function';
 import { ENGINE_CURRENT_CUSTOMER_V10, ENGINE_CURRENT_CUSTOMER_V11, isCurrentCustomerEngine } from './current-engine-policy';
 
 /**
@@ -13,7 +14,13 @@ import { ENGINE_CURRENT_CUSTOMER_V10, ENGINE_CURRENT_CUSTOMER_V11, isCurrentCust
  * contract, and a companion the menu did not offer keeps failing closed (companion_scale_unavailable). Shared by initial preparation,
  * binding and native re-admission, so every stage compiles the same source.
  */
-export function engineStoryboardContracts(authority: Parameters<typeof enginePreparationContracts>[0],
+export function engineStoryboardContracts(authority: Parameters<typeof enginePreparationContracts>[0] & { materialEvidenceSpanPolicy?: string },
+  snapshot: { request?: { companion?: { id?: string } }; options?: { companions?: readonly { id: string }[] } }) {
+  const contracts = engineStoryboardScaleContracts(authority, snapshot);
+  // material-evidence-span-range/v1: a compile-only option (never a planner input); a board's bytes change only if it actually uses a range.
+  return authority.materialEvidenceSpanPolicy === MATERIAL_EVIDENCE_SPAN_RANGE ? { ...contracts, materialEvidenceSpans: true as const } : contracts;
+}
+function engineStoryboardScaleContracts(authority: Parameters<typeof enginePreparationContracts>[0],
   snapshot: { request?: { companion?: { id?: string } }; options?: { companions?: readonly { id: string }[] } }) {
   const contracts = enginePreparationContracts(authority), id = snapshot.request?.companion?.id;
   // Anything not positively a hosted customer order's offered companion without a range keeps the exact strict contract; local and
@@ -27,7 +34,11 @@ export function engineStoryboardContracts(authority: Parameters<typeof enginePre
 /** Whether this order's quantitative companion scale is unconfigured (see engineStoryboardContracts). */
 export const engineCompanionScaleUnconfigured = (authority: Parameters<typeof enginePreparationContracts>[0],
   snapshot: Parameters<typeof engineStoryboardContracts>[1]) =>
-  'companionScale' in enginePreparationContracts(authority).engineContinuity && !('companionScale' in engineStoryboardContracts(authority, snapshot).engineContinuity);
+  'companionScale' in enginePreparationContracts(authority).engineContinuity && !('companionScale' in engineStoryboardScaleContracts(authority, snapshot).engineContinuity);
+/** The board recompile flags of the hosted engine (binding, native readmission), with the authority's compile-only material evidence ranges. */
+export const engineBoardCompileFlags = (authority: { materialEvidenceSpanPolicy?: string } | undefined) => ({
+  selfCheckNames: true as const, stagingFields: true as const, selfCheckSourceSpans: true as const,
+  ...(authority?.materialEvidenceSpanPolicy === MATERIAL_EVIDENCE_SPAN_RANGE ? { materialEvidenceSpans: true as const } : {}) });
 
 /** Explicit prospective TEST authority only. Old authorities return the exact old recipe object. */
 export const ENGINE_SOURCE_CONCURRENCY_POLICY=SOURCE_CONCURRENCY_VERSION;

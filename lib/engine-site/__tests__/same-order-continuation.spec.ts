@@ -43,6 +43,7 @@ import { readStoryboardRepairContinuationRecord } from '../storyboard-repair-con
 import { STORYBOARD_REPAIR_CAPACITY, STORYBOARD_SPAN_CAPACITY } from '../local-trial-recovery-policy';
 import { activateEngineSameOrderContinuation, sameOrderHoldMatches } from '../same-order-continuation';
 import { SAME_ORDER_CONTINUATION } from '../same-order-continuation-policy';
+import { MATERIAL_EVIDENCE_SPAN_RANGE } from '@/lib/personal-wizard/storyboard-material-function';
 import { latestSameOrderGeneration, readSameOrderContinuationRecord } from '../same-order-continuation-record';
 
 // Provider-free, real durable path (order cmx5bnkqc, 12/02), three authority generations on ONE order: the original authority settles the
@@ -358,6 +359,66 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
     expect(await matchesEngineQaQueuePayment(s.db, orderId, start.dispatch)).toBe(true);
   });
 
+  it('generation 2 continues the observed compiler stop after repair 2 (stop #4): it owns ONLY repair 2; the review is its own claim', async () => {
+    const s = await heldChainParent();
+    await s.activateChain();
+    // Generation 5 rebuilds the seven carried calls under their buyers, buys repair 2 itself, then the compiler refuses its answer before any
+    // review claim (parked as the live hold, engine_storyboard_preparation_refused).
+    const tail = async (runtime: EngineRuntime) => {
+      await runtime.call(prepareEngineResponse(runtime.checkpoint.storyboardRepairParentAuthority!, 'initial_storyboard', BOARD_BODY, x => x, s.ports));
+      for (const step of REPAIR_TAIL) await runtime.call(prepareEngineResponse(runtime.checkpoint.sameOrderParentAuthorities![0], step, BOARD_BODY, x => x, s.ports));
+      await runtime.call(prepareEngineResponse(runtime.checkpoint.authority, 'initial_storyboard_repair_2', BOARD_BODY, x => x, s.ports));
+      throw Error('synthetic_material_function');
+    };
+    await s.drive(tail, () => false);
+    const gen5 = await s.park('engine_storyboard_preparation_refused');
+    const steps = Object.keys(gen5.calls).sort();
+    expect(steps).toEqual([...s.parentSteps, 'initial_storyboard_repair_2'].sort());
+    const ledger5 = storyContinuationLedgerPin(await s.ledger());
+    expect(ledger5).not.toBe(s.chainLedger);
+    const grant2 = { ...s.grant, generation: 2, sourceRevision: '8'.repeat(40), expectedDeliveryFence: await s.fence(), parentSteps: steps,
+      parentHold: 'engine_storyboard_preparation_refused' as const, ownedSteps: ['initial_storyboard_repair_2'],
+      parentAuthoritySha256: authorityDigest(gen5.authority), parentCheckpointSha256: canonicalHash(gen5), parentLedgerSha256: ledger5 };
+    s.deploy({ ...s.spanPolicy, sourceRevision: '8'.repeat(40) }, 'dpl_syntheticGen2');
+    // The grant is specific to this hold: the earlier hold name, a wider owned set or the earlier generation number refuse.
+    for (const change of [{ parentHold: 'engine_storyboard_packet_limit' }, { ownedSteps: [...REPAIR_TAIL, 'initial_storyboard_repair_2'] }, { generation: 1 }]) {
+      s.configureChain({ ...grant2, ...change });
+      await expect(s.activateChain(), JSON.stringify(change)).rejects.toThrow();
+    }
+    // A profile with the range policy for an order whose authority has no material-function policy is out of scope: refused, nothing written.
+    s.deploy({ ...s.spanPolicy, sourceRevision: '8'.repeat(40), engineProfile: { ...s.spanPolicy.engineProfile!, materialEvidenceSpanPolicy: MATERIAL_EVIDENCE_SPAN_RANGE } }, 'dpl_syntheticGen2');
+    s.configureChain(grant2);
+    await expect(s.activateChain()).rejects.toThrow();
+    expect(await readSameOrderContinuationRecord(s.db, orderId, 2)).toBeNull();
+    s.deploy({ ...s.spanPolicy, sourceRevision: '8'.repeat(40) }, 'dpl_syntheticGen2');
+    const posted = { ...s.posts };
+    const start = await s.activateChain();
+    expect(start.dispatch.deploymentId).toBe('dpl_syntheticGen2');
+    const gen6 = await s.checkpoint();
+    expect(gen6.authority.sameOrderContinuations?.map(b => [b.generation, b.parentHold, b.ownedSteps])).toEqual([
+      [1, 'engine_storyboard_packet_limit', [...REPAIR_TAIL]], [2, 'engine_storyboard_preparation_refused', ['initial_storyboard_repair_2']]]);
+    expect(gen6.sameOrderParentAuthorities).toEqual([s.gen4.authority, gen5.authority]);
+    for (const step of steps) expect(engineCallAuthorityDigestOf(gen6.authority, step)).toBe(engineCallAuthorityDigestOf(gen5.authority, step));
+    expect(engineCallAuthorityDigestOf(gen6.authority, 'initial_storyboard_repair_2')).toBe(authorityDigest(gen5.authority));
+    // The real durable path rebuilds all eight under their buyers and buys nothing; then the unused review slot is the successor's own claim.
+    await s.drive(s.reading, () => !!s.admitted());
+    await s.drive(async runtime => {
+      await runtime.call(prepareEngineResponse(runtime.checkpoint.storyboardRepairParentAuthority!, 'initial_storyboard', BOARD_BODY, x => x, s.ports));
+      for (const step of REPAIR_TAIL) await runtime.call(prepareEngineResponse(runtime.checkpoint.sameOrderParentAuthorities![0], step, BOARD_BODY, x => x, s.ports));
+      await runtime.call(prepareEngineResponse(runtime.checkpoint.sameOrderParentAuthorities![1], 'initial_storyboard_repair_2', BOARD_BODY, x => x, s.ports));
+      throw Error('synthetic_stop_after_carried');
+    }, () => false);
+    expect({ ...s.posts }).toEqual(posted);
+    expect(storyContinuationLedgerPin(await s.ledger())).toBe(ledger5);
+    const after = await s.checkpoint();
+    expect(await inspectEngineOrderMeter(s.db, after.authority)).toMatchObject({ logicalCalls: 8, pendingCalls: 0, failedCalls: 0 });
+    const review = after.authority.budget.steps.find(slot => slot.id === 'initial_storyboard_repair_2_review')!;
+    await expect(reserveEngineCall(s.db, { authority: gen5.authority, call: { step: review.id, wireSha256: '3'.repeat(64),
+      maximumMicroUsd: review.maximumMicroUsd } })).rejects.toThrow('engine_same_order_continuation_parent_closed');
+    await reserveEngineCall(s.db, { authority: after.authority, call: { step: review.id, wireSha256: '3'.repeat(64), maximumMicroUsd: review.maximumMicroUsd } });
+    const claim = await s.db.atomicOperationReceipt.findUnique({ where: { operationKey: `engine-site/v1/${orderId}/call/initial_storyboard_repair_2_review/claim` } });
+    expect((claim!.result as { value: { authoritySha256: string } }).value.authoritySha256).toBe(authorityDigest(after.authority));
+  });
   it('two concurrent activations publish exactly one generation; a retry returns the same successor', async () => {
     const s = await heldChainParent();
     const [a, b] = await Promise.allSettled([s.activateChain(), s.activateChain()]);

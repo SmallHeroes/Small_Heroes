@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { sourceSpans } from './storyboard-claim-basis';
+import { sentenceOffsets, sourceSpans } from './storyboard-claim-basis';
 import { isKindPhrase } from './storyboard-landmark-kind';
 import type { InstanceDistinction } from './storyboard-instance-distinction';
 import { ENTITY_MATERIAL_FUNCTION_V2, type MaterialFunctionPolicy } from './engine-continuity-contracts';
@@ -104,9 +104,35 @@ export function splitMaterialFunction(raw: unknown, policy?: MaterialFunctionPol
   return { draft, annotations };
 }
 
+/**
+ * material-evidence-span-range/v1 (opt-in compile option, never a planner input): a source_bound evidence quote may also be ONE verbatim,
+ * contiguous run of the cited page that starts exactly at the cited sentence and ends exactly at the end of a later sentence of the same page
+ * (at most MATERIAL_EVIDENCE_MAX_SPANS sentences; the quote's own 3,000-character cap). No other page, partial end, moved anchor or skipped
+ * text. Meaning stays the independent review's: the board records each range used (typed) and the review reads it with the quote.
+ */
+export const MATERIAL_EVIDENCE_SPAN_RANGE = 'material-evidence-span-range/v1' as const;
+export const MATERIAL_EVIDENCE_MAX_SPANS = 6;
+export type MaterialEvidenceRange = { id: string; from: string; to: string };
+/**
+ * The exact range a quote spans from its cited anchor (same page, anchor start to a later sentence end), or undefined. The citation must be
+ * the anchor's exact canonical id (no leading zeros or other spelling), segmented by the same helper as sourceSpans.
+ */
+export function evidenceSpanRange(texts: readonly string[], citation: string, quote: string): { from: string; to: string } | undefined {
+  const m = /^p(\d{1,2}):s(\d{1,3})$/.exec(citation);
+  if (!m) return undefined;
+  const page = Number(m[1]), anchor = Number(m[2]) - 1, text = texts[page];
+  if (typeof text !== 'string' || citation !== `p${page}:s${anchor + 1}`) return undefined;
+  const spans = sentenceOffsets(text);
+  if (anchor < 0 || anchor >= spans.length) return undefined;
+  for (let last = anchor + 1; last < Math.min(spans.length, anchor + MATERIAL_EVIDENCE_MAX_SPANS); last++)
+    if (text.slice(spans[anchor].start, spans[last].end) === quote) return { from: citation, to: `p${page}:s${last + 1}` };
+  return undefined;
+}
+
 /** Structural/source binding only. Semantic completeness and image material recognition remain independent review duties. */
 export function compileMaterialFunction(plan: { continuity?: { entities: readonly { id: string }[] } }, instances: InstanceDistinction,
-  texts: readonly string[], raw: unknown, policy?: MaterialFunctionPolicy): EntityMaterialFunction {
+  texts: readonly string[], raw: unknown, policy?: MaterialFunctionPolicy,
+  spanRanges?: { record: (range: MaterialEvidenceRange) => void }): EntityMaterialFunction {
   const bad = (): never => { throw Error('personal_storyboard_material_function'); };
   if (!plan.continuity) return bad();
   const ids = plan.continuity.entities.map(e => e.id);
@@ -125,7 +151,12 @@ export function compileMaterialFunction(plan: { continuity?: { entities: readonl
   const entities = rows.flatMap(row => {
     if (row.builtFrom === null) return [];
     const builtFrom = row.builtFrom;
-    if (!spans.some(s => s.id === builtFrom.evidence.citation && s.text === builtFrom.evidence.quote)) bad();
+    if (!spans.some(s => s.id === builtFrom.evidence.citation && s.text === builtFrom.evidence.quote)) {
+      // Only under the opt-in compile option: an exact same-page anchor-to-sentence-end range, recorded (typed) on the board.
+      const range = spanRanges ? evidenceSpanRange(texts, builtFrom.evidence.citation, builtFrom.evidence.quote) : undefined;
+      if (!range) bad();
+      spanRanges!.record({ id: row.id, ...range! });
+    }
     const keys = builtFrom.sources.map(s => 'entityId' in s ? `entity:${s.entityId}` : `location:${s.locationId}:${s.kind}`);
     if (new Set(keys).size !== keys.length) bad();
     for (const source of builtFrom.sources) {
