@@ -541,6 +541,14 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
     }
     expect(await readSameOrderContinuationRecord(s.db, orderId, 2)).toBeNull();
     s.configureChain(grant2);
+    // A late provider id (pending row) or a late result for the unknown review stops activation: polling/settlement must decide instead.
+    for (const part of ['pending', 'result']) {
+      const late = await s.db.atomicOperationReceipt.create({ data: { operationKey: `engine-site/v1/${orderId}/call/${REVIEW}/${part}`, orderId,
+        kind: `engine_site_call_${part}_v1`, payloadHash: '6'.repeat(64), result: { value: { step: REVIEW } } } });
+      await expect(s.activateChain()).rejects.toThrow();
+      await s.pg.query('DELETE FROM "AtomicOperationReceipt" WHERE "operationKey"=$1', [late.operationKey]);
+    }
+    expect(await readSameOrderContinuationRecord(s.db, orderId, 2)).toBeNull();
     await s.activateChain();
     const gen6 = await s.checkpoint(), slot = (id: string) => gen6.authority.budget.steps.find(x => x.id === id)!;
     expect(gen6.authority.sameOrderContinuations?.[1]).toMatchObject({ parentHold: 'engine_worker_dispatch_outcome_unknown', dispatchUnknown: record });
