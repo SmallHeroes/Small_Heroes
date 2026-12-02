@@ -21,7 +21,7 @@ import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orde
 import { syntheticEngineActivationEnv, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
 import { authorityDigest } from '../contract';
 import { prepareEngineStorySource } from '../story-preparation';
-import { engineCallAuthorityDigest as engineCallAuthorityDigestOf, inspectEngineOrderMeter, readEngineCallResult, reserveEngineCall } from '../order-meter';
+import { engineCallAuthorityDigest as engineCallAuthorityDigestOf, inspectEngineOrderMeter, readEngineCallResult, recordEngineCallPending, reserveEngineCall } from '../order-meter';
 import { canonicalHash } from '@/lib/canonical-json';
 import { confirmEngineQaFakePayment, matchesEngineQaQueuePayment } from '../qa-fake-payment';
 import { storyContinuationLedgerPin } from '../story-continuation-record';
@@ -476,7 +476,7 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
     await reserveEngineCall(s.db, { authority: gen6.authority, call: { step: 'prep_child_bound_repair_review', wireSha256: '4'.repeat(64),
       maximumMicroUsd: slot('prep_child_bound_repair_review').maximumMicroUsd } });
   }, 120_000);
-  it('dispatch-unknown-spent/v1 on the durable path: a page review cut between its claim and its provider id carries its reserve once and is repeated once, exactly, under its _qa2', async () => {
+  it.each(['exact_retry', 'late_pending_before_reserve', 'late_pending_before_dispatch'] as const)('dispatch-unknown-spent/v1 on the durable path: a page review cut between its claim and its provider id carries its reserve once and is repeated once, exactly, under its _qa2 (%s)', async mode => {
     const s = await heldChainParent();
     await s.activateChain();
     const carried = async (runtime: EngineRuntime) => {
@@ -573,9 +573,32 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
       await runtime.call(prepareEngineResponse(parent, 'prep_child_bound_review', BOARD_BODY, x => x, s.ports));
       const review = prepareEngineResponse(parent, REVIEW, BOARD_BODY, x => x, s.ports);
       try { await runtime.call(review); } catch (error) { codes = engineErrorChain(error).map(e => (e as { code?: unknown }).code); }
-      await runtime.call({ ...review, call: { ...review.call, step: RETRY, maximumMicroUsd: slot(RETRY).maximumMicroUsd } });
+      const late = () => recordEngineCallPending(s.db, parent, REVIEW, record.wireSha256, 'resp_late_dispatch_review', Date.now() + 60_000);
+      // Codex HOLD on 06f7128c: the old authority records a late provider id after the recheck, before the replacement reserve.
+      if (mode === 'late_pending_before_reserve') await late();
+      const retry = { ...review, call: { ...review.call, step: RETRY, maximumMicroUsd: slot(RETRY).maximumMicroUsd } };
+      if (mode !== 'late_pending_before_dispatch') return void await runtime.call(retry);
+      // ... or after the replacement reserve commits, before the final dispatch confirmation.
+      await runtime.call({ ...retry, async execute(pending: string | undefined, signal: AbortSignal, assertDispatch: () => Promise<void>) {
+        const transact = s.db.$transaction;
+        let injected = false;
+        const retried = async () => !!await s.db.atomicOperationReceipt.findUnique({ where: { operationKey: `engine-site/v1/${orderId}/call/${RETRY}/claim` } });
+        s.db.$transaction = ((...args: unknown[]) => Promise.resolve(Reflect.apply(transact, s.db, args))
+          .then(async value => { if (!injected && await retried()) { injected = true; s.db.$transaction = transact; await late(); } return value; })) as typeof transact;
+        try { await assertDispatch(); } finally { s.db.$transaction = transact; }
+        return retry.execute(pending, signal, async () => {});
+      } });
     }, () => false);
     expect(codes).toEqual(['engine_worker_saved_result_unusable', 'engine_dispatch_outcome_unknown_spent']);
+    if (mode !== 'exact_retry') {
+      // No replacement POST; the late provider id is preserved for reconciliation; the order stops instead of guessing.
+      expect(s.posts.editor - posted).toBe(0);
+      expect(await s.db.atomicOperationReceipt.findUnique({ where: { operationKey: `engine-site/v1/${orderId}/call/${REVIEW}/pending` } })).not.toBeNull();
+      expect(await s.db.atomicOperationReceipt.findUnique({ where: { operationKey: `engine-site/v1/${orderId}/call/${RETRY}/claim` } }) !== null)
+        .toBe(mode === 'late_pending_before_dispatch');
+      expect(await readEngineCallResult(s.db, gen6.authority, RETRY).catch(() => null)).toBeNull();
+      return;
+    }
     expect(s.posts.editor - posted).toBe(1);
     const after = await inspectEngineOrderMeter(s.db, gen6.authority);
     expect(after).toMatchObject({ pendingCalls: 0, blocked: false, logicalCalls: parentSteps.length + 2 });

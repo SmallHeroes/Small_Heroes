@@ -338,8 +338,15 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
     return !!wire && !!r && r.wireSha256 === wire && !r.completed; };
   // dispatch-unknown-spent/v1: the ONE claimed page review a chain record names (exact wire and reserve) with NO result: its outcome is
   // unknowable, so it carries its full reserve once and is neither pending nor settled. A result for it (late or forged) is not this route.
+  // Codex HOLD on 06f7128c: a provider id (pending row) recorded late for that review is evidence its outcome is NOT unknown; read under this
+  // same Order lock, it voids the exemption (the claim is pending again, so a `_qa2` reservation is refused and reconciliation decides).
+  const unknownSteps = [...claims.keys()].filter(step => sameOrderDispatchUnknown(departureChain, step));
+  const latePending = new Set(unknownSteps.length ? (await tx.atomicOperationReceipt.findMany({ where: { orderId: authority.orderId,
+    operationKey: { in: unknownSteps.map(step => callKey(authority.orderId, step, 'pending')) } }, select: { operationKey: true } }))
+    .map(row => row.operationKey) : []);
   const spentUnknown = (step: string) => { const u = sameOrderDispatchUnknown(departureChain, step), c = claims.get(step);
-    return !!u && !!c && c.wireSha256 === u.wireSha256 && c.maximumMicroUsd === u.reserveMicroUsd && !results.has(step); };
+    return !!u && !!c && c.wireSha256 === u.wireSha256 && c.maximumMicroUsd === u.reserveMicroUsd && !results.has(step) &&
+      !latePending.has(callKey(authority.orderId, step, 'pending')); };
   if (carried && (storyContinuationLedgerPin(carriedRows) !== carried.parentLedgerSha256 ||
       carriedSteps.some(step => !spentUnknown(step) && ((!results.get(step)?.completed && !spentCut(step)) || results.get(step)?.estimatedMicroUsd === null ||
         !results.get(step)?.privateResultAssetId))))
@@ -526,6 +533,20 @@ export async function reserveEngineCall(db: PrismaClient, input: {
 }
 
 /** Presence is enough to forbid a second submission, even if checkpoint repair is still outstanding. */
+/**
+ * dispatch-unknown-spent/v1, the final dispatch confirmation of the recorded review's `_qa2` (Codex HOLD on 06f7128c): under the Order lock,
+ * the original claim must still stand alone (no provider id, no result). Late evidence is never touched; it fails closed for reconciliation.
+ */
+export async function assertEngineDispatchUnknownAlone(db: PrismaClient, orderId: string, step: string) {
+  await db.$transaction(async tx => {
+    await lockOrder(tx, orderId);
+    const late = await tx.atomicOperationReceipt.findMany({ where: { orderId,
+      operationKey: { in: [callKey(orderId, step, 'pending'), callKey(orderId, step, 'result')] } }, select: { operationKey: true } });
+    if (late.length || !await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(orderId, step, 'claim') } }))
+      engineSiteFail('engine_same_order_dispatch_unknown_changed');
+  });
+}
+
 export async function hasEngineCallClaim(db: Pick<Tx, 'atomicOperationReceipt'>, orderId: string, step: string) {
   const claim = await db.atomicOperationReceipt.findUnique({
     where: { operationKey: callKey(orderId, step, 'claim') }, select: { operationKey: true },

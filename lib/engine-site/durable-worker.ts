@@ -5,7 +5,7 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
 import { authorityDigest, engineOrderAuthoritySchema, engineQualityHoldDomain, engineSiteFail, EngineSiteError, type EngineOrderAuthority } from './contract';
 import {
-  carriedHistoryError, engineCallAuthorityDigest, hasEngineCallClaim, inspectEngineOrderMeter, isCarriedEngineCall, readEngineCallPending, readEngineCallPendingLocked,
+  assertEngineDispatchUnknownAlone, carriedHistoryError, engineCallAuthorityDigest, hasEngineCallClaim, inspectEngineOrderMeter, isCarriedEngineCall, readEngineCallPending, readEngineCallPendingLocked,
   readEngineCallResult, readEngineCallResultLocked,
   recordEngineCallPending, reserveEngineCall, settleEngineCall, type EngineCall,
 } from './order-meter';
@@ -463,6 +463,13 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
             throw error;
           });
           checkResponseDeadline(); validatePlan();
+        }
+        // dispatch-unknown-spent/v1: the recorded review's `_qa2` opens only while the original claim still stands alone (Order lock).
+        const original = /_qa2$/.test(step) ? step.slice(0, -1) : undefined;
+        const unknown = original ? sameOrderDispatchUnknown(authority.sameOrderContinuations, original) : undefined;
+        if (unknown) {
+          if (unknown.wireSha256 !== wireSha256) engineSiteFail('engine_dispatch_unknown_retry_unbound');
+          await assertEngineDispatchUnknownAlone(db, orderId, unknown.step);
         }
         check();
         if (providerSignal.aborted) engineSiteFail('engine_worker_pre_dispatch_timeout');
