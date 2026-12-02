@@ -10,6 +10,7 @@ import { readStoryContinuationRecord } from './story-continuation-record';
 import { readCoverContinuationRecord } from './cover-continuation-record';
 import { readAppearanceContinuationRecord } from './appearance-continuation-record';
 import { readStoryReviewContinuationRecord } from './story-review-continuation-record';
+import { readStoryboardContinuationRecord } from './storyboard-continuation-record';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
 import { readFrameReviewContinuationRecord } from './frame-review-continuation-record';
 import { readQaFrameSweepRecord } from './qa-frame-sweep-record';
@@ -52,6 +53,13 @@ export async function matchesEngineQaQueuePayment(db: Pick<PrismaClient, 'atomic
     if (!dispatch || canonicalHash(catalogue.dispatch) !== canonicalHash(dispatch)) return false;
     const payment = await originalEngineQaQueuePayment(db, orderId);
     return !!payment && canonicalHash(payment) === catalogue.authority.landmarkReviewContinuation!.originalPaymentSha256;
+  }
+  // storyboard successor (published after any story-review successor): only its own dispatch may run the order, on the original payment.
+  const storyboard = await readStoryboardContinuationRecord(db, orderId);
+  if (storyboard) {
+    if (!dispatch || canonicalHash(storyboard.dispatch) !== canonicalHash(dispatch)) return false;
+    const payment = await originalEngineQaQueuePayment(db, orderId);
+    return !!payment && canonicalHash(payment) === storyboard.authority.storyboardContinuation!.originalPaymentSha256;
   }
   // story-review successor: only the dispatch its receipt names may run the order, on the original queue payment.
   const storyReview = await readStoryReviewContinuationRecord(db, orderId);

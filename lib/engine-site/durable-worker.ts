@@ -43,6 +43,7 @@ const checkpointSchema = z.object({
   coverParentAuthority: engineOrderAuthoritySchema.optional(),
   appearanceParentAuthority: engineOrderAuthoritySchema.optional(),
   storyReviewParentAuthority: engineOrderAuthoritySchema.optional(),
+  storyboardParentAuthority: engineOrderAuthoritySchema.optional(),
   landmarkReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   frameReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   qaFrameSweepParentAuthority: engineOrderAuthoritySchema.optional(),
@@ -61,7 +62,13 @@ const checkpointSchema = z.object({
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
   outputs: z.record(z.string().uuid()), waiting: z.object({ step: z.string(), requiredMs: z.number() }).strict().nullable(),
-}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, storyReviewParentAuthority, landmarkReviewParentAuthority, frameReviewParentAuthority, qaFrameSweepParentAuthority, qaFrameRepairParentAuthority }, ctx) => {
+}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, storyReviewParentAuthority, storyboardParentAuthority, landmarkReviewParentAuthority, frameReviewParentAuthority, qaFrameSweepParentAuthority, qaFrameRepairParentAuthority }, ctx) => {
+  // The storyboard successor's parent is the exact held authority; a story-review binding it carried is kept unchanged by the successor.
+  if (authority.storyboardContinuation ? !storyboardParentAuthority || storyboardParentAuthority.storyboardContinuation ||
+      storyboardParentAuthority.orderId !== authority.orderId ||
+      canonicalHash(storyboardParentAuthority.storyReviewContinuation ?? null) !== canonicalHash(authority.storyReviewContinuation ?? null) ||
+      authorityDigest(storyboardParentAuthority) !== authority.storyboardContinuation.parentAuthoritySha256 : storyboardParentAuthority !== undefined)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardParentAuthority'], message: 'storyboard_continuation_parent_changed' });
   if (authority.storyReviewContinuation ? !storyReviewParentAuthority || storyReviewParentAuthority.storyReviewContinuation ||
       storyReviewParentAuthority.orderId !== authority.orderId ||
       authorityDigest(storyReviewParentAuthority) !== authority.storyReviewContinuation.parentAuthoritySha256 : storyReviewParentAuthority !== undefined)

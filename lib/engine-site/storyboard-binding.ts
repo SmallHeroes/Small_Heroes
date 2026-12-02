@@ -18,7 +18,7 @@ import { engineRefusalOutsideCalls } from './failure-policy';
 import { isCurrentCustomerEngine, usesTypedCustomerCorrections } from './current-engine-policy';
 import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAIR_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP, ENGINE_BOUND_CANDIDATE } from './storyboard-binding-policy';
 import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
-import { enginePreparationContracts } from './storyboard-concurrency-policy';
+import { enginePreparationContracts, engineStoryboardContracts } from './storyboard-concurrency-policy';
 import type { EngineOrderAuthority } from './contract';
 
 export { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP } from './storyboard-binding-policy';
@@ -29,7 +29,7 @@ const freeze = <T>(v:T):T => { if(v&&typeof v==='object'&&!Object.isFrozen(v)){f
 
 function input(snapshot:StorySnapshot, source:unknown, repair?:AnyStoryboardRepair, existing?:ExistingChildAppearance,authority?:EngineOrderAuthority){
  return prepareCurrentPersonalStoryboard(snapshot.request,source,snapshot.options,true,true,true,undefined,true,true,repair,
-  true,true,true,true,true,true,true,true,true,(authority?enginePreparationContracts(authority):PREPARATION_CONTRACTS).engineContinuity,existing);
+  true,true,true,true,true,true,true,true,true,(authority?engineStoryboardContracts(authority,snapshot):PREPARATION_CONTRACTS).engineContinuity,existing);
 }
 function scope(runtime:EngineRuntime){const c=runtime.checkpoint,a=c.authority;return {orderId:a.orderId,requestSha256:a.requestSha256,optionsSha256:a.optionsSha256,ownerId:c.ownerId,draftId:c.draftId,
  ...(a.storyboardConcurrencyPolicy?{storyboardConcurrencyPolicy:a.storyboardConcurrencyPolicy}:{}),
@@ -96,7 +96,7 @@ export async function prepareEngineBoundStoryboard(runtime:EngineRuntime,snapsho
  // at admission (storyboard-bound-candidate/v1) and is the only draft this stage compiles, reviews and returns.
  const bound=compilePersonalStoryboard(input(snapshot,source,undefined,existing,authority),parent.boundDraft,flags);assertEngineBoundWorld(parent,bound);
  const diagnostic=await reviewSimpleStoryboardDraft({request:snapshot.request,writerResult:source,options:snapshot.options,signal:runtime.signal,
-  ...enginePreparationContracts(authority),existingChildAppearance:existing,reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
+  ...engineStoryboardContracts(authority,snapshot),existingChildAppearance:existing,reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
   generate:async call=>{
    check();if(call.stage!=='review'||call.context.sourceDigest!==bound.sourceDigest||call.context.storyboardDigest!==bound.storyboardDigest)engineSiteFail('engine_binding_review_changed');
    const plan=engineStoryboardRequest(()=>prepareEngineResponse(authority,ENGINE_BOUND_REVIEW_STEP,personalBookProviderPayload(call,'gpt-6.1-sol'),x=>decodePersonalBookProviderOutput(call,x),ports));

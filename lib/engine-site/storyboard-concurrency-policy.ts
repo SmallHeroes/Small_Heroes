@@ -2,7 +2,32 @@ import 'server-only';
 import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REFUSAL_RECOVERY_V1, STORYBOARD_REQUIREMENT_SHAPE_V1, type MaterialFunctionPolicy, type RefusalRecoveryPolicy, type RequirementShapePolicy } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { PREPARATION_CONTRACTS } from '@/lib/personal-wizard/source-preparation-contracts';
 import { SOURCE_CONCURRENCY_VERSION } from '@/lib/personal-wizard/storyboard-source-concurrency';
+import { companionScaleConfigured } from '@/lib/personal-wizard/companion-scale-authority';
 import { ENGINE_CURRENT_CUSTOMER_V10, ENGINE_CURRENT_CUSTOMER_V11, isCurrentCustomerEngine } from './current-engine-policy';
+
+/**
+ * The hosted storyboard contracts of ONE order: enginePreparationContracts, with the companion-scale contract recorded as UNCONFIGURED
+ * when the order's companion was offered in the order's own frozen Wizard menu (render-qualified: complete reference sheets and visual
+ * description at order time) but has no approved numeric standing range, on a hosted customer order (purpose=customer). The planner, review and native pages then continue from the
+ * companion's approved visual references with no quantitative scale; no number is invented. An approved range keeps the strict scale
+ * contract, and a companion the menu did not offer keeps failing closed (companion_scale_unavailable). Shared by initial preparation,
+ * binding and native re-admission, so every stage compiles the same source.
+ */
+export function engineStoryboardContracts(authority: Parameters<typeof enginePreparationContracts>[0],
+  snapshot: { request?: { companion?: { id?: string } }; options?: { companions?: readonly { id: string }[] } }) {
+  const contracts = enginePreparationContracts(authority), id = snapshot.request?.companion?.id;
+  // Anything not positively a hosted customer order's offered companion without a range keeps the exact strict contract; local and
+  // explicit test trials (purpose=test) stay strict, so a missing range there still refuses before any paid call.
+  if (authority.purpose !== 'customer' || !('companionScale' in contracts.engineContinuity) || typeof id !== 'string' || companionScaleConfigured(id) ||
+      !snapshot.options?.companions?.some(c => c.id === id))
+    return contracts;
+  const { companionScale: _unconfigured, ...engineContinuity } = contracts.engineContinuity;
+  return { ...contracts, engineContinuity };
+}
+/** Whether this order's quantitative companion scale is unconfigured (see engineStoryboardContracts). */
+export const engineCompanionScaleUnconfigured = (authority: Parameters<typeof enginePreparationContracts>[0],
+  snapshot: Parameters<typeof engineStoryboardContracts>[1]) =>
+  'companionScale' in enginePreparationContracts(authority).engineContinuity && !('companionScale' in engineStoryboardContracts(authority, snapshot).engineContinuity);
 
 /** Explicit prospective TEST authority only. Old authorities return the exact old recipe object. */
 export const ENGINE_SOURCE_CONCURRENCY_POLICY=SOURCE_CONCURRENCY_VERSION;

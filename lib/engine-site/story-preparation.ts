@@ -38,12 +38,13 @@ import { engineRefusalOutsideCalls } from './failure-policy';
 import {compactSchemaDefinitions} from '@/scripts/personal-opus-storyboard-transport';
 import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD} from './local-trial-recovery-policy';
 import type {SimpleStoryboardDiagnosticCall} from '@/lib/personal-wizard/simple-storyboard-diagnostic';
-import { enginePreparationContracts } from './storyboard-concurrency-policy';
+import { enginePreparationContracts, engineStoryboardContracts } from './storyboard-concurrency-policy';
 import { withStoryboardAppearanceSource } from './storyboard-appearance-source';
 import { isCurrentCustomerEngine, usesTypedCustomerCorrections } from './current-engine-policy';
 import { HISTORICAL_STORY_STEPS, STORY_CONTINUATION_EDITOR, STORY_CONTINUATION_READINGS, STORY_CONTINUATION_STEPS } from './story-continuation-policy';
 import { APPEARANCE_PARENT_STEPS } from './appearance-continuation-policy';
 import { STORY_REVIEW_PARENT_STEPS } from './story-review-continuation-policy';
+import { STORYBOARD_PARENT_STEPS } from './storyboard-continuation-policy';
 
 export type StorySnapshot = { request: ReviewedPersonalBookRequest; options: PersonalWizardOptions;
   appearance?: { kind: 'description'; description: string } | { kind: 'private_photo' } };
@@ -127,18 +128,27 @@ export async function readEngineStorySource(runtime:EngineRuntime,snapshot:Story
  // story-review successor: the author and editor are the parent's settled calls. Their exact wires are rebuilt with the parent authority
  // (both bind authority-derived values) and served only from their settled receipts (the meter refuses to reserve them again); the
  // readings and every later call belong to the successor.
+ const carriedFrom=(successor:EngineRuntime,parent:EngineOrderAuthority,steps:readonly string[],error:string):EngineRuntime=>({
+  ...successor,checkpoint:{...successor.checkpoint,authority:parent},call(plan){
+   const saved=successor.checkpoint.calls[plan.call.step];
+   if(!steps.includes(plan.call.step)||!saved?.settled||!saved.resultAssetId)engineSiteFail(error);
+   return successor.call(plan);
+  }});
+ // storyboard successor: the whole story (author, editor, both readings) is the held parent's settled calls. The readings are rebuilt with
+ // the parent authority and served only from their settled receipts; the writer below keeps a story-review binding the parent carried.
+ const boardSuccessor=runtime.checkpoint.authority.storyboardContinuation;
+ let reader=runtime;
+ if(boardSuccessor){
+  const parent=runtime.checkpoint.storyboardParentAuthority;
+  if(!parent||authorityDigest(parent)!==boardSuccessor.parentAuthoritySha256)engineSiteFail('engine_storyboard_continuation_parent_changed');
+  reader=carriedFrom(runtime,parent,STORYBOARD_PARENT_STEPS,'engine_storyboard_continuation_history_changed');
+ }
  const reviewSuccessor=runtime.checkpoint.authority.storyReviewContinuation;
- let writer=runtime;
+ let writer=reader;
  if(reviewSuccessor){
   const parent=runtime.checkpoint.storyReviewParentAuthority;
   if(!parent||authorityDigest(parent)!==reviewSuccessor.parentAuthoritySha256)engineSiteFail('engine_story_review_continuation_parent_changed');
-  const successor=runtime;
-  writer={...successor,checkpoint:{...successor.checkpoint,authority:parent},call(plan){
-   const saved=successor.checkpoint.calls[plan.call.step];
-   if(!(STORY_REVIEW_PARENT_STEPS as readonly string[]).includes(plan.call.step)||!saved?.settled||!saved.resultAssetId)
-    engineSiteFail('engine_story_review_continuation_history_changed');
-   return successor.call(plan);
-  }};
+  writer=carriedFrom(runtime,parent,STORY_REVIEW_PARENT_STEPS,boardSuccessor?'engine_storyboard_continuation_history_changed':'engine_story_review_continuation_history_changed');
  }
  const authority=writer.checkpoint.authority,seed=`engine-site-${authority.orderId}`;
  const simple=prepareSimpleStory(snapshot.request,snapshot.options,seed,SIMPLE_CHILD_MOMENTUM_EXPERIENCE);
@@ -150,7 +160,7 @@ export async function readEngineStorySource(runtime:EngineRuntime,snapshot:Story
   return {output:answer.output,usage:answer.usage,estimatedUsd:answer.estimatedMicroUsd/1e6};
  },{model:SIMPLE_WRITING_ROLES.label,reservedUsd:authority.budget.maximumMicroUsd/1e6});
  const source = createEngineStoryApiSource(authority, snapshot.request, snapshot.options, seed, generated, records);
- return readStoryCandidate(runtime, snapshot, ports, source, ENGINE_STORY_READINGS);
+ return readStoryCandidate(reader, snapshot, ports, source, ENGINE_STORY_READINGS);
 }
 
 async function callStoryReading(runtime: EngineRuntime, step: EngineStoryReadingStep,
@@ -394,7 +404,7 @@ export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:Sto
  return await engineRefusalOutsideCalls(runtime,ENGINE_STORYBOARD_PREPARATION_REFUSED,async runtime=>{
  let draft:unknown=null;
  const diagnostic=await runSimpleStoryboardDiagnostic({request:snapshot.request,writerResult:source,options:snapshot.options,signal:runtime.signal,
-  ...enginePreparationContracts(runtime.checkpoint.authority),existingChildAppearance,...(anyRepair?{repair:anyRepair}:{}),reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
+  ...engineStoryboardContracts(runtime.checkpoint.authority,snapshot),existingChildAppearance,...(anyRepair?{repair:anyRepair}:{}),reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
   generate:async original=>{
    const call = withStoryboardAppearanceSource(original, runtime.checkpoint.authority, snapshot.appearance);
    if(call.stage==='review')planned.reviewed=true;

@@ -27,6 +27,9 @@ import { readAppearanceContinuationRecord } from './appearance-continuation-reco
 import { activateEngineStoryReviewContinuation, configuredStoryReviewContinuationGrant, storyReviewHoldMatches } from './story-review-continuation';
 import { readStoryReviewContinuationRecord } from './story-review-continuation-record';
 import { STORY_REVIEW_PARENT_HOLD } from './story-review-continuation-policy';
+import { activateEngineStoryboardContinuation, configuredStoryboardContinuationGrant, storyboardHoldMatches } from './storyboard-continuation';
+import { readStoryboardContinuationRecord } from './storyboard-continuation-record';
+import { STORYBOARD_PARENT_HOLD } from './storyboard-continuation-policy';
 import { activateEngineLandmarkReviewContinuation, canRecoverLandmarkReview, configuredLandmarkReviewContinuationGrant,
   landmarkReviewHoldMatches } from './landmark-review-continuation';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
@@ -44,12 +47,13 @@ const continuationActions = {
   continue_story: activateEngineStoryContinuation, continue_cover: activateEngineCoverContinuation,
   continue_appearance: activateEngineAppearanceContinuation,
   continue_story_review: activateEngineStoryReviewContinuation,
+  continue_storyboard: activateEngineStoryboardContinuation,
   continue_landmark_review: activateEngineLandmarkReviewContinuation,
   continue_frame_review: activateEngineFrameReviewContinuation,
   collect_illustration_diagnostics: activateQaFrameSweep,
   repair_illustration_targets: activateQaFrameRepair,
 } as const;
-const continuationCommand = z.object({ action: z.enum(['continue_story', 'continue_cover', 'continue_appearance', 'continue_story_review', 'continue_landmark_review', 'continue_frame_review', 'collect_illustration_diagnostics', 'repair_illustration_targets']) }).strict();
+const continuationCommand = z.object({ action: z.enum(['continue_story', 'continue_cover', 'continue_appearance', 'continue_story_review', 'continue_storyboard', 'continue_landmark_review', 'continue_frame_review', 'collect_illustration_diagnostics', 'repair_illustration_targets']) }).strict();
 const decisionSchema = z.object({ expectedBookSha256: digestSchema, expectedPreviousDecisionSha256: digestSchema.nullable(),
   expectedPolicySha256: digestSchema, idempotencyKey: identifierSchema, decision: z.enum(['approve', 'reject']), reason: z.string().trim().min(1).max(500) }).strict();
 const policyCommand = z.object({ idempotencyKey: identifierSchema, expectedPolicySha256: digestSchema, mode: z.enum(['required', 'off']),
@@ -145,6 +149,13 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
         const job = await ports.db.generationJob.findUnique({ where: { orderId } });
         if (job && storyReviewHoldMatches(parseEngineCheckpoint(job.pipelineCache), storyReviewGrant)) storyReviewContinuationAvailable = true;
       }
+      const storyboardGrant = infrastructure.code === STORYBOARD_PARENT_HOLD && actorId === qa?.parentId &&
+        req.nextUrl.origin === qa.origin ? configuredStoryboardContinuationGrant(orderId) : null;
+      let storyboardContinuationAvailable: true | undefined;
+      if (storyboardGrant && !await readStoryboardContinuationRecord(ports.db, orderId)) {
+        const job = await ports.db.generationJob.findUnique({ where: { orderId } });
+        if (job && storyboardHoldMatches(parseEngineCheckpoint(job.pipelineCache), storyboardGrant)) storyboardContinuationAvailable = true;
+      }
       const landmarkGrant = pageHold && infrastructure.code === ENGINE_SAVED_PAGE_HELD && actorId === qa?.parentId && req.nextUrl.origin === qa.origin
         ? configuredLandmarkReviewContinuationGrant(orderId) : null;
       let landmarkReviewContinuationAvailable: true | undefined;
@@ -168,7 +179,7 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
         if (job && qaFrameSweepHoldMatches(parseEngineCheckpoint(job.pipelineCache), sweepGrant)) frameSweepAvailable = true;
       }
       return NextResponse.json({ ...infrastructure, paymentCases, storyboardReviews, storyReadings, pageHold, storyContinuationScope,
-        coverContinuationAvailable, appearanceContinuationAvailable, storyReviewContinuationAvailable, landmarkReviewContinuationAvailable, frameReviewContinuationAvailable, frameSweepAvailable }, { headers });
+        coverContinuationAvailable, appearanceContinuationAvailable, storyReviewContinuationAvailable, storyboardContinuationAvailable, landmarkReviewContinuationAvailable, frameReviewContinuationAvailable, frameSweepAvailable }, { headers });
     }
     let context:Awaited<ReturnType<typeof loadEngineReaderBook>>;
     try{context=await loadEngineReaderBook(ports.db,ports.storage(),orderId);}catch(error){if(paymentCases.length)return NextResponse.json({kind:'payment_proof',orderId,cases:paymentCases},{headers});throw error;}

@@ -28,6 +28,7 @@ import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storybo
 import { appearanceContinuationAuthoritySchema, APPEARANCE_CLOSED_SLOTS, APPEARANCE_PARENT_STEPS,
   APPEARANCE_REPLACEMENTS, APPEARANCE_NEW_STEPS } from './appearance-continuation-policy';
 import { storyReviewContinuationAuthoritySchema } from './story-review-continuation-policy';
+import { storyboardContinuationAuthoritySchema } from './storyboard-continuation-policy';
 import { LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewContinuationAuthoritySchema, landmarkReviewSuccessorStep } from './landmark-review-continuation-policy';
 import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinuationAuthoritySchema,
   frameReviewSuccessorStep, isFrameReviewSuccessorStep } from './frame-review-materiality';
@@ -124,6 +125,8 @@ export const engineOrderAuthoritySchema = z.object({
   appearanceContinuation: appearanceContinuationAuthoritySchema.optional(),
   /** QA same-order successor after a deterministic stop between the settled story editor and the readings (story-review-continuation). */
   storyReviewContinuation: storyReviewContinuationAuthoritySchema.optional(),
+  /** QA same-order successor after a deterministic storyboard-preparation stop that followed a fully settled story (storyboard-continuation). */
+  storyboardContinuation: storyboardContinuationAuthoritySchema.optional(),
   landmarkReviewContinuation: landmarkReviewContinuationAuthoritySchema.optional(),
   landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
   frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
@@ -313,6 +316,14 @@ export const engineOrderAuthoritySchema = z.object({
       value.storyReviewContinuation.historicalSteps.some(step => !value.budget.steps.some(slot => slot.id === step)) ||
       value.budget.maximumCalls < value.budget.steps.length))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyReviewContinuation'], message: 'story_review_continuation_bundle_incomplete' });
+  // The storyboard successor keeps the parent's exact slots; it composes only with the parent's own story-review binding, whose carried
+  // steps are a subset of its own (those keep their original authority).
+  if (value.storyboardContinuation && (!current || value.appearanceContinuation || value.storyContinuation || value.coverContinuation ||
+      value.landmarkReviewContinuation || value.frameReviewContinuation || value.qaFrameSweep || value.qaFrameRepair ||
+      value.storyboardContinuation.historicalSteps.some(step => !value.budget.steps.some(slot => slot.id === step)) ||
+      value.storyReviewContinuation?.historicalSteps.some(step => !(value.storyboardContinuation!.historicalSteps as readonly string[]).includes(step)) ||
+      value.budget.maximumCalls < value.budget.steps.length))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardContinuation'], message: 'storyboard_continuation_bundle_incomplete' });
   if (value.appearanceContinuation) {
     const slots = new Map(value.budget.steps.map(slot => [slot.id, slot.maximumMicroUsd]));
     if (!current || !value.storyboardAppearanceSource || value.storyContinuation || value.coverContinuation ||

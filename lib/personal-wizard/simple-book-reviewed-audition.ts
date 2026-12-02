@@ -1531,7 +1531,9 @@ export function pageRetryDecision(prior: AuditionAttempt, context: unknown, cont
   if (!prior.candidate || !prior.review || !prior.assessment) return stop('unusable_evidence');
   const c = context as { requirementIds: string[]; checks: { uniqueLandmarks: AuditionLandmark[] } };
   if (previewQualityContextSha(context) !== contextSha || !Array.isArray(c?.requirementIds) || !Array.isArray(c.checks?.uniqueLandmarks) ||
-      !auditionAnatomyCast(context) || !companionScaleFromContext(context)) fail('audition_page_retry_binding');
+      // A scale-contracted frame (its companion_scale requirement) must carry its scale authority; a frame whose companion has no approved
+      // range (hosted: engineStoryboardContracts) carries neither, and its quantitative scale stays unconfigured.
+      !auditionAnatomyCast(context) || c.requirementIds.includes('companion_scale') !== !!companionScaleFromContext(context)) fail('audition_page_retry_binding');
   const actual = assessAuditionReview(prior.review, prior.candidate.imageSha, contextSha, c.requirementIds,
     c.checks.uniqueLandmarks, auditionLandmarkTopology(context), auditionAnatomyCast(context), auditionInstanceDistinction(context),
     companionScaleFromContext(context), PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, sceneRelationsFromContext(context), savedPageRecovery,
@@ -1741,6 +1743,8 @@ export async function illustrateReviewedAudition(args: {
   sample?: readonly number[];
   /** New native grant opt-in: sample pages must also establish comparable in-range scale before any remaining frame. */
   sampleScaleGate?: typeof COMPANION_SCALE_SAMPLE_GATE;
+  /** The companion has no approved numeric standing range (hosted whole book only): recorded in the manifest; the book carries no scale. */
+  companionScaleUnconfigured?: true;
   progress?: (event: { phase: 'sheet' | 'page'; name: string; attempt: number; status: AttemptStatus; counts: Record<Impact, number> | null;
     identity?: number | null; error?: string }) => void;
   /**
@@ -1941,6 +1945,8 @@ export async function illustrateReviewedAudition(args: {
   const sample = args.sample ? [...args.sample] : null;
   if (sample && (!sample.length || sample.length > 2 || new Set(sample).size !== sample.length || sample.some(n => n < 1 || !frames.includes(n)) ||
       sample.some((n, i) => i > 0 && n <= sample[i - 1]))) fail('audition_sample_scope');
+  if (args.companionScaleUnconfigured !== undefined && (args.companionScaleUnconfigured !== true || args.book.companionScale ||
+      args.sampleScaleGate !== undefined)) fail('audition_scale_unconfigured_scope');
   if (args.sampleScaleGate !== undefined && (args.sampleScaleGate !== COMPANION_SCALE_SAMPLE_GATE || !sample ||
       !args.book.companionScale || args.resume || calibration || diagnostic || freshCohort || args.anatomyRecovery)) fail('audition_scale_sample_scope');
   if (diagnostic && (frames.length !== args.book.narrativeSpreads + 1 || diagnostic.pages.length !== 2 ||
@@ -2742,6 +2748,7 @@ FROZEN SOURCE AND CANON (data): ${canonicalJson(currentSceneRenderSource(context
     sheets: { entities: summary('sheet', sheets.entities, refs.entities.status), locations: summary('sheet', sheets.locations, refs.locations.status) },
     pageDeferred: designs.pageDeferred,
     ...(scaleVerification ? { scaleVerification } : {}),
+    ...(args.companionScaleUnconfigured ? { quantitativeCompanionScale: 'unconfigured' as const } : {}),
     pages: presented.map(p => ({ pageNumber: p.pageNumber, candidate: p.chosen.candidate, ...summary('page', p),
       ...(p.chosen.assessment.companionScale ? { companionScale: p.chosen.assessment.companionScale } : {}),
       identityScore: p.chosen.identity?.resemblanceScore ?? null, identityPassed: identityPassed(p.chosen.identity),

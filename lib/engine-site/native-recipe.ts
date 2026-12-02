@@ -19,7 +19,7 @@ import { normalizeText, type ReviewedPersonalBookRequest } from '@/lib/personal-
 import type { PersonalWizardOptions } from '@/lib/personal-wizard/options';
 import { prepareCurrentPersonalStoryboard, compilePersonalStoryboard, currentPersonalStoryboardFrame, storyboardReviewDisposition, type PersonalStoryboard } from '@/lib/personal-wizard/storyboard';
 import { PREPARATION_CONTRACTS } from '@/lib/personal-wizard/source-preparation-contracts';
-import { enginePreparationContracts } from './storyboard-concurrency-policy';
+import { engineCompanionScaleUnconfigured, enginePreparationContracts, engineStoryboardContracts } from './storyboard-concurrency-policy';
 import type { EngineOrderAuthority } from './contract';
 import { deriveExistingChildAppearance, admitExistingChildAppearance, existingChildAppearanceData, type ExistingChildAppearance } from '@/lib/personal-wizard/existing-child-appearance';
 import { resolveChildAnchorTechnique, childAnchorPoseDescriptionRequest, CHILD_ANCHOR_POSE_VERSION, CHILD_ANCHOR_POSE_V3,
@@ -86,7 +86,7 @@ type OrderSnapshot = { ownerId: string; request: ReviewedPersonalBookRequest; op
 function restoreBoard(snapshot: OrderSnapshot, sourceResult: unknown, rawDraft: unknown, rawReview: unknown, existing?: ExistingChildAppearance,repair?:AnyStoryboardRepair,authority?:EngineOrderAuthority) {
   const source = prepareCurrentPersonalStoryboard(snapshot.request, sourceResult, snapshot.options,
     true, true, true, undefined, true, true, repair, true, true, true, true, true, true, true, true, true,
-    (authority?enginePreparationContracts(authority):PREPARATION_CONTRACTS).engineContinuity, existing);
+    (authority?engineStoryboardContracts(authority,snapshot):PREPARATION_CONTRACTS).engineContinuity, existing);
   const book = compilePersonalStoryboard(source, rawDraft, { selfCheckNames: true, stagingFields: true, selfCheckSourceSpans: true });
   if (!supported(storyboardReviewDisposition(book, rawReview).disposition)) engineSiteFail(ENGINE_STORYBOARD_HELD);
   return { book, source };
@@ -615,6 +615,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(authority.reviewErrorRecoveryPolicy ? { reviewErrorRecovery: authority.reviewErrorRecoveryPolicy } : {}),
         ...(authority.pageDeliveryPolicy ? { pageDelivery: authority.pageDeliveryPolicy } : {}),
         ...(authority.pageEvidenceRecoveryPolicy ? { pageEvidence: authority.pageEvidenceRecoveryPolicy } : {}),
+        ...(engineCompanionScaleUnconfigured(authority, snapshot) ? { companionScaleUnconfigured: true as const } : {}),
         ...(landmarkReview ? { landmarkReviewContinuation: { pageNumber: landmarkReview.pageNumber, candidateSha: landmarkReview.candidateSha } } : {}),
         ...(frameReview ? { frameReviewContinuation: { pageNumber: frameReview.pageNumber, candidateSha: frameReview.candidateSha } } : {}),
         ...(sweepHold ? { frameSweep: { held: sweepHold, load: runtime.load, async restore(candidate) {

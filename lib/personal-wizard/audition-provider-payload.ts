@@ -40,8 +40,11 @@ export async function auditionJudgePayload(args: { candidate: AuditionImage; can
   // Chosen from the judged context: an entities design carrying the opt-in lineup gets its checks; anything else the existing instruction.
   const instructions = auditionJudgeInstruction(args.kind, args.context) +
     (args.pictureBookReview ? '\n' + PICTURE_BOOK_REVIEW_DIRECTION : '') +
+    // Standing-scale reporting names scaleEvidence, which exists only when the page context carries an approved scale authority; a
+    // companion whose quantitative scale is unconfigured is reviewed without it (its schema has no scaleEvidence).
     (args.kind === 'page' && (args.pictureBookReview === PICTURE_BOOK_SCALE_REVIEW ||
-      args.pictureBookReview === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW) ? '\n' + PICTURE_BOOK_SCALE_REPORTING : '') +
+      args.pictureBookReview === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW) &&
+      !!args.context && typeof args.context === 'object' && 'companionScale' in args.context ? '\n' + PICTURE_BOOK_SCALE_REPORTING : '') +
     (args.kind === 'page' && args.pictureBookReview === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW ?
       '\n' + (args.savedPageRecovery === SAVED_PAGE_RECOVERY ? PICTURE_BOOK_VISIBLE_LANDMARK_REPORTING : PICTURE_BOOK_LANDMARK_REPORTING) : '') +
     (args.focus ? '\nRecheck the same image and its crops for these unresolved requirement IDs (data): ' + JSON.stringify(args.focus) +

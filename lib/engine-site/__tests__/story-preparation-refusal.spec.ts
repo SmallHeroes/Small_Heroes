@@ -6,7 +6,7 @@ vi.mock('@/lib/personal-wizard/simple-storyboard-diagnostic', () => ({ runSimple
 vi.mock('@/scripts/personal-sol-writing-transport', () => ({ prepareSolWritingWire: () => ({ payload: { synthetic: 'planner' } }) }));
 vi.mock('@/lib/personal-wizard/book-openai', async original => ({ BookProviderError: (await original<typeof import('@/lib/personal-wizard/book-openai')>()).BookProviderError,
   personalBookProviderPayload: driver.payload, decodePersonalBookProviderOutput: (_c: unknown, x: unknown) => x }));
-vi.mock('../storyboard-concurrency-policy', () => ({ enginePreparationContracts: () => ({}) }));
+vi.mock('../storyboard-concurrency-policy', () => ({ enginePreparationContracts: () => ({}), engineStoryboardContracts: () => ({}) }));
 vi.mock('../provider-plans', async original => ({ ...(await original<typeof import('../provider-plans')>()),
   prepareEngineResponse: (_a: unknown, step: string, body: unknown) => ({ step, body }) }));
 import { EngineSiteError, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORYBOARD_PACKET_LIMIT, engineQualityHoldDomain } from '../contract';
