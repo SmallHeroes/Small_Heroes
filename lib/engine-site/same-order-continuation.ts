@@ -1,0 +1,157 @@
+import 'server-only';
+import type { Prisma, PrismaClient } from '@prisma/client';
+import { canonicalHash } from '@/lib/canonical-json';
+import { hashOperationPayload } from '@/lib/generation-pipeline/atomic-operation';
+import { executeQaQualityContinuationCas } from '@/lib/generation-pipeline/order-authority';
+import { authorityDigest, engineOrderAuthoritySchema, engineSiteFail, type EngineOrderAuthority } from './contract';
+import { parseEngineCheckpoint, type EngineCheckpoint } from './durable-worker';
+import { ENGINE_INFRA_SCOPE } from './failure-policy';
+import { engineAbsoluteDeadlineExpired } from './execution-deadlines';
+import { engineCallAuthorityDigest, inspectEngineOrderMeter, isCarriedEngineCall, lockEngineOrder, requireRegisteredEngineAuthority } from './order-meter';
+import { loadEngineOrderSnapshot } from './personal-jobs';
+import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineProfileAuthority, engineQaQueueBinding, type EngineQaQueueBinding } from './platform-policy';
+import { originalEngineQaQueuePayment } from './qa-fake-payment';
+import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaFakePaymentId, engineQaScope } from './qa-order-policy';
+import { qaHeldOperatorCheckpoint } from './qa-storyboard-reviews';
+import { storyContinuationLedgerPin } from './story-continuation-record';
+import { SAME_ORDER_CONTINUATION, SAME_ORDER_CONTINUATION_KIND, sameOrderContinuationGrantSchema, sameOrderContinuationKey,
+  type SameOrderContinuationGrant } from './same-order-continuation-policy';
+import { readSameOrderContinuationRecord, sameOrderContinuationRecordSchema } from './same-order-continuation-record';
+
+/** The reviewed grant for one order and one generation, set on the protected QA Preview only (never production, never real payment). */
+export function configuredSameOrderContinuationGrant(orderId: string) {
+  if (process.env.VERCEL_ENV !== 'preview' || engineQaScope()?.payment !== 'fake') return null;
+  const raw = process.env.ENGINE_SITE_QA_SAME_ORDER_CONTINUATION;
+  if (!raw || raw.length > 16384) return null;
+  try {
+    const grant = sameOrderContinuationGrantSchema.parse(JSON.parse(raw));
+    return grant.orderId === orderId && grant.expiresAt > Date.now() ? grant : null;
+  } catch { return null; }
+}
+
+/**
+ * The successor: the parent's exact authority (profile, offer, budget slots and caps, every fixed continuation and the earlier chain, all
+ * unchanged) on the new source/policy, appending exactly one binding; it takes the deployed profile's opt-in storyboard span capacity.
+ */
+export function buildSameOrderContinuationAuthority(parent: EngineOrderAuthority, grant: SameOrderContinuationGrant,
+  dispatch: EngineQaQueueBinding, activatedAt: number, profile: Readonly<Record<string, unknown>>) {
+  const { orderId, sourceRevision, expectedDeliveryFence: _fence, expiresAt: _expiry, parentSteps, ...binding } = grant;
+  const slots = new Set(parent.budget.steps.map(slot => slot.id)), chain = parent.sameOrderContinuations ?? [];
+  if (parent.orderId !== orderId || parent.appearanceContinuation || parent.storyContinuation || parent.coverContinuation ||
+      parent.landmarkReviewContinuation || parent.frameReviewContinuation || parent.qaFrameSweep || parent.qaFrameRepair ||
+      !parent.currentEngine || authorityDigest(parent) !== binding.parentAuthoritySha256 || binding.generation !== chain.length + 1 ||
+      parent.sourceRevision === sourceRevision || parent.policySha256 === dispatch.policySha256 ||
+      binding.ownedSteps.some(step => !slots.has(step) || !parentSteps.includes(step)) ||
+      canonicalHash(parentSteps.filter(step => !isCarriedEngineCall(parent, step))) !== canonicalHash(binding.ownedSteps))
+    engineSiteFail('engine_same_order_continuation_parent_changed');
+  return engineOrderAuthoritySchema.parse({ ...parent, sourceRevision, policySha256: dispatch.policySha256,
+    ...(profile.storyboardSpanCapacityPolicy ? { storyboardSpanCapacityPolicy: profile.storyboardSpanCapacityPolicy } : {}),
+    sameOrderContinuations: [...chain, { ...binding, version: SAME_ORDER_CONTINUATION, activatedAt }] });
+}
+
+/** The exact parked parent: operator phase, no outputs, exactly the grant's settled calls, the grant's checkpoint hash. */
+export function sameOrderHoldMatches(checkpoint: EngineCheckpoint, grant: SameOrderContinuationGrant) {
+  return checkpoint.phase === 'operator' && checkpoint.waiting === null && Object.keys(checkpoint.outputs).length === 0 &&
+    (checkpoint.authority.sameOrderContinuations?.length ?? 0) === grant.generation - 1 &&
+    canonicalHash(Object.keys(checkpoint.calls).sort()) === canonicalHash(grant.parentSteps) &&
+    Object.values(checkpoint.calls).every(call => call.settled && !!call.resultAssetId) &&
+    canonicalHash(checkpoint) === grant.parentCheckpointSha256;
+}
+
+/** Every authority a checkpoint carries (its own and each continuation parent it keeps). */
+export const checkpointAuthorities = (cp: EngineCheckpoint) => [cp.authority, cp.storyReviewParentAuthority, cp.storyboardParentAuthority,
+  cp.storyboardRepairParentAuthority, ...(cp.sameOrderParentAuthorities ?? [])].filter((a): a is EngineOrderAuthority => !!a);
+
+export async function activateEngineSameOrderContinuation(db: PrismaClient, _storage: unknown, orderId: string, actorId: string, origin: string) {
+  const qa = engineQaScope(), grant = configuredSameOrderContinuationGrant(orderId);
+  if (!grant || qa?.payment !== 'fake' || qa.parentId !== actorId || qa.origin !== origin) engineSiteFail('engine_same_order_continuation_unavailable');
+  const policy = configuredEngineSpendPolicy(), dispatch = engineQaQueueBinding(policy), profile = engineProfileAuthority(policy) as Record<string, unknown>;
+  if (!dispatch || grant.sourceRevision !== policy.sourceRevision || policy.maximumCalls !== 157 || policy.maximumMicroUsd !== 12_000_000)
+    engineSiteFail('engine_same_order_continuation_unavailable');
+  const grantSha256 = canonicalHash(grant), operationKey = sameOrderContinuationKey(orderId, grant.generation);
+  const duplicate = async (tx: Pick<Prisma.TransactionClient, 'atomicOperationReceipt' | 'order' | 'generationJob'>) => {
+    const saved = await readSameOrderContinuationRecord(tx, orderId, grant.generation);
+    if (!saved) return null;
+    const order = await tx.order.findUniqueOrThrow({ where: { id: orderId } });
+    const job = await tx.generationJob.findUnique({ where: { orderId } });
+    if (saved.actorId !== actorId || saved.grantSha256 !== grantSha256 || canonicalHash(saved.dispatch) !== canonicalHash(dispatch) ||
+        authorityDigest(parseEngineCheckpoint(job?.pipelineCache).authority) !== authorityDigest(saved.authority))
+      engineSiteFail('engine_same_order_continuation_already_used');
+    return { orderId, dispatch, epoch: saved.authority.sameOrderContinuations![grant.generation - 1].activatedAt,
+      runnable: order.status === 'generating' && order.deliveryHoldReason === null && !order.manualReviewRequired };
+  };
+  const already = await duplicate(db);
+  if (already) return already;
+
+  const held = await qaHeldOperatorCheckpoint(db, orderId, actorId, origin, [grant.parentHold]);
+  if (!held || !sameOrderHoldMatches(held, grant)) engineSiteFail('engine_same_order_continuation_hold_changed');
+  const loaded = await loadEngineOrderSnapshot(db, orderId);
+  if (held.snapshotSha256 !== loaded.inputSha256 || loaded.order.deliveryFenceVersion !== grant.expectedDeliveryFence ||
+      engineAbsoluteDeadlineExpired(loaded.order.createdAt))
+    engineSiteFail('engine_same_order_continuation_hold_changed');
+  const planned = buildSameOrderContinuationAuthority(held.authority, grant, dispatch, Date.now(), profile);
+  assertEnginePolicyCurrent(planned);
+  // Live budget: exactly the parent's settled calls, nothing pending/failed, and room under the same caps.
+  const meter = await inspectEngineOrderMeter(db, held.authority);
+  if (meter.blocked || meter.failedCalls || meter.pendingCalls || meter.unknownCalls || meter.logicalCalls !== grant.parentSteps.length ||
+      meter.accountedMicroUsd >= policy.maximumMicroUsd)
+    engineSiteFail('engine_same_order_continuation_budget');
+
+  return db.$transaction(async tx => {
+    await lockEngineOrder(tx, orderId);
+    const replay = await duplicate(tx);
+    if (replay) return replay;
+    const order = await tx.order.findUniqueOrThrow({ where: { id: orderId }, include: { wizardSession: true } });
+    const job = await tx.generationJob.findUnique({ where: { orderId } });
+    if (!job) engineSiteFail('engine_same_order_continuation_hold_changed');
+    const current = parseEngineCheckpoint(job.pipelineCache), now = Date.now();
+    if (grant.expiresAt <= now || engineAbsoluteDeadlineExpired(order.createdAt, now) ||
+        job.lockedBy && job.leaseExpiresAt && job.leaseExpiresAt.getTime() > now ||
+        job.currentStage !== 'engine_site_operator' || order.status !== 'needs_human_qa' ||
+        order.deliveryHoldReason !== 'engine_site_hold:infrastructure' || order.lastError !== grant.parentHold ||
+        !order.manualReviewRequired || order.deliveryFenceVersion !== grant.expectedDeliveryFence ||
+        order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER || !engineOrderPaymentAccepted(order, order.wizardSession?.sessionId) ||
+        !sameOrderHoldMatches(current, grant) ||
+        canonicalHash(order.wizardSession?.data ?? null) !== canonicalHash(loaded.order.wizardSession?.data ?? null))
+      engineSiteFail('engine_same_order_continuation_hold_changed');
+    await requireRegisteredEngineAuthority(tx, current.authority);
+    // The original queue payment was made under the authority that bought the order's first call (the story author).
+    const payment = await originalEngineQaQueuePayment(tx, orderId), first = engineCallAuthorityDigest(current.authority, 'story_author');
+    const buyer = checkpointAuthorities(current).find(a => authorityDigest(a) === first);
+    if (!payment || !buyer || canonicalHash(payment) !== grant.originalPaymentSha256 || payment.policySha256 !== buyer.policySha256)
+      engineSiteFail('engine_same_order_continuation_parent_changed');
+    // Exactly the claim/settlement rows of the parent's settled calls (no other slot was ever claimed).
+    const rows = await tx.atomicOperationReceipt.findMany({ where: { orderId, kind: { in: ['engine_site_call_claim_v1', 'engine_site_call_result_v1'] } } });
+    if (rows.length !== 2 * grant.parentSteps.length || storyContinuationLedgerPin(rows) !== grant.parentLedgerSha256)
+      engineSiteFail('engine_same_order_continuation_parent_ledger_changed');
+    if (await tx.deliveryOutbox.findFirst({ where: { orderId } }) || await tx.exceptionCase.findFirst({ where: { orderId, status: 'refund_pending' } }))
+      engineSiteFail('engine_same_order_continuation_external_action');
+    const authority = buildSameOrderContinuationAuthority(current.authority, grant, dispatch, now, profile);
+    assertEnginePolicyCurrent(authority);
+    const record = sameOrderContinuationRecordSchema.parse({ authority, parentCheckpoint: current, actorId, grantSha256,
+      deliveryFence: order.deliveryFenceVersion + 1, dispatch });
+    await tx.atomicOperationReceipt.create({ data: { operationKey, orderId, kind: SAME_ORDER_CONTINUATION_KIND,
+      payloadHash: hashOperationPayload(record), result: { value: record } as unknown as Prisma.InputJsonValue } });
+    const exception = await tx.exceptionCase.findUnique({ where: { activeKey: `${orderId}:${ENGINE_INFRA_SCOPE}` } });
+    if (exception) {
+      if (exception.status !== 'open' || exception.actionAttemptedAt) engineSiteFail('engine_same_order_continuation_external_action');
+      const metadata = { operationKey, parentHold: grant.parentHold, continuationSha256: canonicalHash(record), operatorRequired: false };
+      const moved = await tx.exceptionCase.updateMany({ where: { id: exception.id, status: 'open',
+        claimVersion: exception.claimVersion, actionAttemptedAt: null }, data: { status: 'resolved', activeKey: null, nextActionAt: null,
+        leaseExpiresAt: null, claimVersion: { increment: 1 }, resolution: metadata } });
+      if (moved.count !== 1) engineSiteFail('engine_same_order_continuation_external_action');
+      await tx.exceptionCaseAudit.createMany({ data: [{ eventKey: canonicalHash({ operationKey }), caseId: exception.id, fromStatus: 'open',
+        toStatus: 'resolved', actor: actorId, reason: 'same_order_continuation_activated', metadata, createdAt: new Date(now) }] });
+    }
+    // Every parent authority the parent checkpoint carries stays; this generation's parent is appended to the chain's own list.
+    const successor: EngineCheckpoint = { ...current, authority, sameOrderParentAuthorities: [...(current.sameOrderParentAuthorities ?? []), current.authority],
+      phase: 'story', progressAt: now, recovery: undefined, failure: undefined };
+    await tx.generationJob.update({ where: { orderId }, data: { status: 'pending', currentStage: 'engine_site_story',
+      lockedBy: null, leaseExpiresAt: null, retryable: true, lastError: null, failedAt: null,
+      pipelineCache: { engineSite: successor } as unknown as Prisma.InputJsonValue } });
+    if (await executeQaQualityContinuationCas(tx, { orderId, ownerId: actorId, qualityHold: grant.parentHold,
+      deliveryFence: grant.expectedDeliveryFence, inputVersion: order.inputVersion, paymentId: engineQaFakePaymentId(orderId) }) !== 1)
+      engineSiteFail('engine_same_order_continuation_hold_changed');
+    return { orderId, dispatch, epoch: now, runnable: true };
+  });
+}

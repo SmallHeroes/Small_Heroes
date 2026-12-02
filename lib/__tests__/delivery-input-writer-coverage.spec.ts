@@ -360,6 +360,12 @@ const ENGINE_AUTHORITY_WRITERS: Record<string, { signatures: readonly string[]; 
     'order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER', 'storyContinuationLedgerPin(rows) !== grant.parentLedgerSha256',
     'engineAbsoluteDeadlineExpired(order.createdAt, now)', 'await tx.atomicOperationReceipt.create(',
     'await executeQaQualityContinuationCas(tx,', 'qualityHold: STORYBOARD_REPAIR_PARENT_HOLD'] },
+  'lib/engine-site/same-order-continuation.ts': { signatures: [
+    'generationJob.update[currentStage,failedAt,lastError,leaseExpiresAt,lockedBy,pipelineCache,retryable,status]',
+  ], guards: ['await lockEngineOrder(tx, orderId)', 'sameOrderHoldMatches(current, grant)',
+    'order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER', 'storyContinuationLedgerPin(rows) !== grant.parentLedgerSha256',
+    'engineAbsoluteDeadlineExpired(order.createdAt, now)', 'await tx.atomicOperationReceipt.create(',
+    'await executeQaQualityContinuationCas(tx,', 'qualityHold: grant.parentHold'] },
   'lib/engine-site/landmark-review-continuation.ts': { signatures: [
     'generationJob.update[currentStage,failedAt,lastError,leaseExpiresAt,lockedBy,pipelineCache,retryable,status]',
   ], guards: ['await lockEngineOrder(tx, orderId)', 'landmarkReviewHoldMatches(current, grant)',

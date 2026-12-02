@@ -19,6 +19,7 @@ import {responseQueueTiming} from './responses-queue-policy';
 import { isCurrentCustomerEngine, ENGINE_AUTHOR_BATCH } from './current-engine-policy';
 import { HOSTED_LOCATIONS_EDIT, LOCATIONS_SHEET_DIRECTION_V2, LOCATIONS_SHEET_DIRECTION_V3 } from './hosted-locations-policy';
 import { qaFrameSweepFilteredResponse, qaFrameSweepFirstReview } from './qa-frame-sweep-policy';
+import { STORYBOARD_SPAN_WIRE_BYTES, engineStoryboardSpan, isStoryboardStageStep, storyboardRepairReserveMicroUsd } from './local-trial-recovery-policy';
 
 export type EngineProviderPorts = {
   fetch: typeof fetch; openAIKey: () => string; anthropicKey: () => string;
@@ -216,6 +217,14 @@ export function prepareEngineResponse(a: EngineOrderAuthority, step: string, bod
   const ceiling = /^(prep_storyboard_0_review|initial_storyboard_review)$/.test(step) || planRecoveryReview || boundReview || baseRepairReview ? 208_000 : 104_000;
   if (Buffer.byteLength(String(body.instructions) + textParts) > ceiling || Buffer.byteLength(JSON.stringify(body)) > 64 * 1024 * 1024)
     engineSiteFail('engine_responses_input_limit');
+  // storyboard-span-capacity/v1: every storyboard-stage request (planner, repairs, bound repair, reviews) also fits the hosted storyboard
+  // wire capacity and its own slot's reserve, measured on the compact payload transmitted, before anything is reserved.
+  if (engineStoryboardSpan(authority) && isStoryboardStageStep(step)) {
+    const wire = Buffer.byteLength(JSON.stringify({ ...body, background: true, store: false }));
+    const slot = authority.budget.steps.find(s => s.id === step)?.maximumMicroUsd;
+    if (wire > STORYBOARD_SPAN_WIRE_BYTES || slot === undefined || !Number.isSafeInteger(body.max_output_tokens) ||
+        storyboardRepairReserveMicroUsd(wire, body.max_output_tokens) > slot) engineSiteFail('engine_responses_input_limit');
+  }
   const queueTiming=authority.responsesQueuePolicy?responseQueueTiming(generationTimeoutMs(body.max_output_tokens)):undefined;
   const wire = { version: queueTiming?'engine-site-responses/v3':schemaPolicy ? 'engine-site-responses/v2' : 'engine-site-responses/v1',
     ...(queueTiming?{responseQueueTiming:queueTiming}:{}),

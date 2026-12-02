@@ -1,6 +1,7 @@
 /** Versioned mechanical child binding: unchanged admitted world + current child authority + NEW review. */
 import 'server-only';
 import { canonicalHash } from '@/lib/canonical-json';
+import { engineStoryboardSpan } from './local-trial-recovery-policy';
 import { prepareCurrentPersonalStoryboard, compilePersonalStoryboard, storyboardReviewDisposition } from '@/lib/personal-wizard/storyboard';
 import { reviewSimpleStoryboardDraft } from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { existingChildAppearanceData, assertExistingChildAppearance, type ExistingChildAppearance } from '@/lib/personal-wizard/existing-child-appearance';
@@ -99,7 +100,9 @@ export async function prepareEngineBoundStoryboard(runtime:EngineRuntime,snapsho
   ...engineStoryboardContracts(authority,snapshot),existingChildAppearance:existing,reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
   generate:async call=>{
    check();if(call.stage!=='review'||call.context.sourceDigest!==bound.sourceDigest||call.context.storyboardDigest!==bound.storyboardDigest)engineSiteFail('engine_binding_review_changed');
-   const plan=engineStoryboardRequest(()=>prepareEngineResponse(authority,ENGINE_BOUND_REVIEW_STEP,personalBookProviderPayload(call,'gpt-6.1-sol'),x=>decodePersonalBookProviderOutput(call,x),ports));
+   // storyboard-span-capacity/v1: measured once, on the transmitted payload, by prepareEngineResponse (byte-identical wire).
+   const plan=engineStoryboardRequest(()=>prepareEngineResponse(authority,ENGINE_BOUND_REVIEW_STEP,
+    personalBookProviderPayload(call,'gpt-6.1-sol',engineStoryboardSpan(authority)?{measuredByCaller:true}:undefined),x=>decodePersonalBookProviderOutput(call,x),ports));
    const answer=await runtime.call(plan);
    check();return answer.output;
   }},parent.boundDraft);

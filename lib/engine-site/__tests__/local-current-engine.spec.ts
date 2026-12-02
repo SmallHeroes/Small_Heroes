@@ -21,7 +21,7 @@ import {ENGINE_BOUND_REPAIR_STEP,ENGINE_BOUND_REPAIR_REVIEW_STEP} from '../story
 import {engineBoundRepairAvailable} from '../storyboard-binding';
 import {localInitialRepairBody,prepareEngineStoryboard,engineStoryboardRequest} from '../story-preparation';
 import {ENGINE_STORYBOARD_PACKET_LIMIT,engineOrderAuthoritySchema} from '../contract';
-import {STORYBOARD_REPAIR_CAPACITY,HOSTED_STORYBOARD_REPAIR_WIRE_BYTES,storyboardRepairReserveMicroUsd} from '../local-trial-recovery-policy';
+import {STORYBOARD_REPAIR_CAPACITY,HOSTED_STORYBOARD_REPAIR_WIRE_BYTES,STORYBOARD_SPAN_CAPACITY,STORYBOARD_SPAN_WIRE_BYTES,isStoryboardStageStep,storyboardRepairReserveMicroUsd,storyboardSpanPreflight} from '../local-trial-recovery-policy';
 import {engineErrorChain} from '../failure-diagnosis';
 import {personalBookOutputLimits} from '@/lib/personal-wizard/book-config';
 
@@ -135,6 +135,49 @@ describe('local rehearsal of the current customer engine',()=>{
   // The hosted envelope is bounded by the builder's own 128 KB provider-body bound (checked there on the uncompacted body, here on the wire).
   expect(HOSTED_STORYBOARD_REPAIR_WIRE_BYTES).toBe(128_000);
   expect(()=>localInitialRepairBody(withCapacity,call(127_990-overhead),repair,'initial_storyboard_repair_1')).toThrow();
+ });
+ it('storyboard-span-capacity/v1: one authoritative check on the transmitted request for every storyboard-stage request (base and bound repairs, reviews); legacy byte-exact',()=>{
+  const a=currentV2(),span={...a,storyboardSpanCapacityPolicy:STORYBOARD_SPAN_CAPACITY} as typeof a;
+  const p={fetch:vi.fn() as unknown as typeof globalThis.fetch,openAIKey:()=>'unused',anthropicKey:()=>'unused'};
+  const call=(bytes:number):any=>({stage:'storyboard',instructions:'Synthetic planner instructions.',input:'x'.repeat(bytes),schema:z.object({}).strict(),
+   maxOutputTokens:personalBookOutputLimits(8).storyboardOutputTokens,context:{narrativeSpreads:8,sourceDigest:'a'.repeat(64)}});
+  const base={parentStoryboardDigest:'a'.repeat(64),draft:{},review:{}},bound={...base,binding:STORYBOARD_BOUND_REPAIR_VERSION};
+  const wireOf=(b:any)=>Buffer.byteLength(JSON.stringify({...b,background:true,store:false}));
+  for(const [repair,step] of [[base,'initial_storyboard_repair_2'],[bound,ENGINE_BOUND_REPAIR_STEP]] as const){
+   const overhead=wireOf(localInitialRepairBody(a,call(1_000),repair,step))-1_000,big=call(131_000-overhead);
+   // Legacy: the builder's pre-compaction check refuses (byte-exact as before). Span: no intermediate check; the bytes are unchanged.
+   expect(()=>localInitialRepairBody(a,big,repair,step)).toThrow('book_provider_input_limit');
+   const built=localInitialRepairBody(span,big,repair,step);
+   expect(built.input).toBe(big.input);expect(wireOf(built)).toBeGreaterThan(128_000);
+   expect(localInitialRepairBody(span,call(1_000),repair,step)).toEqual(localInitialRepairBody(a,call(1_000),repair,step));
+   // Its text is over the unchanged 104 KB fence, which the one authoritative check enforces (asserted with real-shaped bodies below).
+   expect(Buffer.byteLength(String(built.instructions)+String(built.input))).toBeGreaterThan(104_000);
+  }
+  // Transmitted wire and reserve, after the final normalization: text within its fence, the schema carrying the rest of the wire.
+  const body=(text:number,schemaPad:number,cap:number)=>({model:'gpt-6.1-sol',service_tier:'default',store:false,reasoning:{effort:'medium'},instructions:'',
+   input:'x'.repeat(text),max_output_tokens:cap,text:{format:{type:'json_schema',name:'synthetic',strict:true,schema:{type:'object',
+    properties:{a:{type:'string',description:'d'.repeat(schemaPad)}},required:['a'],additionalProperties:false}}}});
+  const step='initial_storyboard_repair_2';
+  // The live repair-2 shape (95,181 B text, about 128 KB transmitted) passes; over the 240 KB transmitted capacity it is refused; legacy is unchanged.
+  expect(prepareEngineResponse(span,step,body(95_181,32_000,50_000),x=>x,p).call.step).toBe(step);
+  expect(()=>prepareEngineResponse(span,step,body(100_000,141_000,50_000),x=>x,p)).toThrow('engine_responses_input_limit');
+  expect(prepareEngineResponse(a,step,body(100_000,141_000,50_000),x=>x,p).call.step).toBe(step);
+  // Over the slot's own reserve it is refused before any reservation, inside the 240 KB capacity: the first planner's $1.00 slot
+  // admits about 205 KB transmitted at a 50k cap (the $1.20 repair and review slots afford the whole capacity at the 55k plan maximum).
+  expect(prepareEngineResponse(span,'initial_storyboard',body(90_000,100_000,50_000),x=>x,p).call.step).toBe('initial_storyboard');
+  expect(()=>prepareEngineResponse(span,'initial_storyboard',body(90_000,121_000,50_000),x=>x,p)).toThrow('engine_responses_input_limit');
+  expect(prepareEngineResponse(a,'initial_storyboard',body(90_000,121_000,50_000),x=>x,p).call.step).toBe('initial_storyboard');
+  // A review keeps its 208 KB text fence and shares the 240 KB transmitted capacity.
+  expect(prepareEngineResponse(span,'initial_storyboard_repair_2_review',body(200_000,20_000,39_000),x=>x,p).call.step).toBe('initial_storyboard_repair_2_review');
+  expect(()=>prepareEngineResponse(span,'initial_storyboard_repair_2_review',body(200_000,41_000,39_000),x=>x,p)).toThrow('engine_responses_input_limit');
+  // The whole-span preflight is diagnostic: every storyboard slot of this profile affords the worst case its rule admits.
+  const caps=personalBookOutputLimits(8,{selfCheck:true});
+  expect(storyboardSpanPreflight(a.budget.steps,caps)).toEqual([]);
+  expect(storyboardSpanPreflight([{id:'initial_storyboard_repair_2',maximumMicroUsd:900_000}],caps)).toEqual([{id:'initial_storyboard_repair_2',need:1_078_000,slot:900_000}]);
+  expect(isStoryboardStageStep(ENGINE_BOUND_REPAIR_STEP)&&isStoryboardStageStep('initial_storyboard_repair_2_review')&&!isStoryboardStageStep('page_0_0_qa')).toBe(true);
+  // Opt-in scope: hosted customer only; the builder option never changes a byte.
+  expect(engineOrderAuthoritySchema.safeParse({...span,purpose:'test'}).success).toBe(false);
+  expect(STORYBOARD_SPAN_WIRE_BYTES).toBe(240_000);
  });
  it('a storyboard repair request over a real build fence (provider body, route ceiling) is the named packet hold, before any plan or reservation',()=>{
   const a=currentV2(),p={fetch:vi.fn() as unknown as typeof globalThis.fetch,openAIKey:()=>'unused',anthropicKey:()=>'unused'};

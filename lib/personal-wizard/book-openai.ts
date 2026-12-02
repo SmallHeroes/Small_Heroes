@@ -163,7 +163,11 @@ export function decodePersonalBookProviderOutput(call: BookVisualCall, raw: unkn
 }
 
 /** Exact existing SDK wire, shared with the explicit local receipt-recording caller. */
-export function personalBookProviderPayload(call: BookVisualCall, model: StoryModel) {
+/**
+ * `transmitted`: the caller measures the COMPACT payload it actually transmits against its own capacity (storyboard-span-capacity/v1),
+ * so this builder's pre-compaction size check is skipped. Never a payload field: the returned wire is byte-identical either way.
+ */
+export function personalBookProviderPayload(call: BookVisualCall, model: StoryModel, transmitted?: { measuredByCaller: true }) {
     const schema = personalBookProviderSchema(call);
     const limits = personalBookOutputLimits(call.context.narrativeSpreads, call.context.selfCheckContract ? { selfCheck: true } : undefined);
     const expectedTokens = call.stage === 'storyboard' ? limits.storyboardOutputTokens : limits.reviewOutputTokens;
@@ -175,7 +179,8 @@ export function personalBookProviderPayload(call: BookVisualCall, model: StoryMo
           ? call.context.engineContinuity.workpieceEdges ? '_scene_relations_v2' : '_scene_relations_v1' : ''}`) },
       ...(call.context.reviewCapacity ? { metadata: { storyboard_review_capacity: call.context.reviewCapacity } } : {}) };
     const capacity = storyboardReviewCapacity(call.context.reviewCapacity);
-    if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > (capacity?.wireBytes ?? BOOK_LIMITS.inputBytesPerCall)) throw new BookProviderError('book_provider_input_limit');
+    if (transmitted !== undefined && transmitted.measuredByCaller !== true) throw new BookProviderError('book_provider_context');
+    if (!transmitted && Buffer.byteLength(JSON.stringify(payload), 'utf8') > (capacity?.wireBytes ?? BOOK_LIMITS.inputBytesPerCall)) throw new BookProviderError('book_provider_input_limit');
     return payload;
 }
 

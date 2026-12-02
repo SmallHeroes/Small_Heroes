@@ -45,6 +45,7 @@ const checkpointSchema = z.object({
   storyReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   storyboardParentAuthority: engineOrderAuthoritySchema.optional(),
   storyboardRepairParentAuthority: engineOrderAuthoritySchema.optional(),
+  sameOrderParentAuthorities: z.array(engineOrderAuthoritySchema).min(1).optional(),
   landmarkReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   frameReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   qaFrameSweepParentAuthority: engineOrderAuthoritySchema.optional(),
@@ -63,7 +64,14 @@ const checkpointSchema = z.object({
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
   outputs: z.record(z.string().uuid()), waiting: z.object({ step: z.string(), requiredMs: z.number() }).strict().nullable(),
-}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, storyReviewParentAuthority, storyboardParentAuthority, storyboardRepairParentAuthority, landmarkReviewParentAuthority, frameReviewParentAuthority, qaFrameSweepParentAuthority, qaFrameRepairParentAuthority }, ctx) => {
+}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, storyReviewParentAuthority, storyboardParentAuthority, storyboardRepairParentAuthority, sameOrderParentAuthorities, landmarkReviewParentAuthority, frameReviewParentAuthority, qaFrameSweepParentAuthority, qaFrameRepairParentAuthority }, ctx) => {
+  // The same-order chain: one parent authority per generation, in order; parent i is the exact held authority of generation i+1, with
+  // exactly the i earlier bindings and every fixed continuation the successor keeps.
+  const chain = authority.sameOrderContinuations ?? [];
+  if ((sameOrderParentAuthorities?.length ?? 0) !== chain.length || (sameOrderParentAuthorities ?? []).some((parent, i) =>
+      parent.orderId !== authority.orderId || authorityDigest(parent) !== chain[i].parentAuthoritySha256 ||
+      canonicalHash(parent.sameOrderContinuations ?? []) !== canonicalHash(chain.slice(0, i))))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['sameOrderParentAuthorities'], message: 'same_order_continuation_parent_changed' });
   // The storyboard-repair successor's parent is the exact held storyboard successor; both its bindings are inherited unchanged.
   if (authority.storyboardRepairContinuation ? !storyboardRepairParentAuthority || storyboardRepairParentAuthority.storyboardRepairContinuation ||
       !storyboardRepairParentAuthority.storyboardContinuation || storyboardRepairParentAuthority.orderId !== authority.orderId ||

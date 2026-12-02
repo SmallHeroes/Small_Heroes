@@ -12,6 +12,7 @@ import { readAppearanceContinuationRecord } from './appearance-continuation-reco
 import { readStoryReviewContinuationRecord } from './story-review-continuation-record';
 import { readStoryboardContinuationRecord } from './storyboard-continuation-record';
 import { readStoryboardRepairContinuationRecord } from './storyboard-repair-continuation-record';
+import { latestSameOrderGeneration, readSameOrderContinuationRecord } from './same-order-continuation-record';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
 import { readFrameReviewContinuationRecord } from './frame-review-continuation-record';
 import { readQaFrameSweepRecord } from './qa-frame-sweep-record';
@@ -54,6 +55,14 @@ export async function matchesEngineQaQueuePayment(db: Pick<PrismaClient, 'atomic
     if (!dispatch || canonicalHash(catalogue.dispatch) !== canonicalHash(dispatch)) return false;
     const payment = await originalEngineQaQueuePayment(db, orderId);
     return !!payment && canonicalHash(payment) === catalogue.authority.landmarkReviewContinuation!.originalPaymentSha256;
+  }
+  // same-order chain (published after every fixed successor it inherits): only the newest generation's dispatch runs the order.
+  const generation = await latestSameOrderGeneration(db, orderId);
+  if (generation) {
+    const record = await readSameOrderContinuationRecord(db, orderId, generation);
+    if (!record || !dispatch || canonicalHash(record.dispatch) !== canonicalHash(dispatch)) return false;
+    const payment = await originalEngineQaQueuePayment(db, orderId);
+    return !!payment && canonicalHash(payment) === record.authority.sameOrderContinuations![generation - 1].originalPaymentSha256;
   }
   // storyboard-repair successor (published after the storyboard successor it inherits): only its own dispatch runs the order.
   const storyboardRepair = await readStoryboardRepairContinuationRecord(db, orderId);

@@ -36,7 +36,7 @@ import { engineSiteFail, ENGINE_STORY_COMPARISON_RETRY_HELD, ENGINE_STORY_CONTEN
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { engineRefusalOutsideCalls } from './failure-policy';
 import {compactSchemaDefinitions} from '@/scripts/personal-opus-storyboard-transport';
-import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD,STORYBOARD_REPAIR_CAPACITY,HOSTED_STORYBOARD_REPAIR_WIRE_BYTES,storyboardRepairReserveMicroUsd} from './local-trial-recovery-policy';
+import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD,STORYBOARD_REPAIR_CAPACITY,HOSTED_STORYBOARD_REPAIR_WIRE_BYTES,engineStoryboardSpan,storyboardRepairReserveMicroUsd} from './local-trial-recovery-policy';
 import type {SimpleStoryboardDiagnosticCall} from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { enginePreparationContracts, engineStoryboardContracts } from './storyboard-concurrency-policy';
 import { withStoryboardAppearanceSource } from './storyboard-appearance-source';
@@ -45,6 +45,7 @@ import { HISTORICAL_STORY_STEPS, STORY_CONTINUATION_EDITOR, STORY_CONTINUATION_R
 import { APPEARANCE_PARENT_STEPS } from './appearance-continuation-policy';
 import { STORY_REVIEW_PARENT_STEPS } from './story-review-continuation-policy';
 import { STORYBOARD_PARENT_STEPS } from './storyboard-continuation-policy';
+import { sameOrderOwner } from './same-order-continuation-policy';
 
 export type StorySnapshot = { request: ReviewedPersonalBookRequest; options: PersonalWizardOptions;
   appearance?: { kind: 'description'; description: string } | { kind: 'private_photo' } };
@@ -63,8 +64,13 @@ export function localInitialRepairBody(authority:EngineOrderAuthority,call:Simpl
  const bound=step===ENGINE_BOUND_REPAIR_STEP&&usesTypedCustomerCorrections(authority)&&repair?.binding===STORYBOARD_BOUND_REPAIR_VERSION;
  if(!(['initial_storyboard_repair_1','initial_storyboard_repair_2'].includes(step)&&repair?.binding===undefined||extended||bound)||!repair||call.stage!=='storyboard'||call.maxOutputTokens>50_000||(authority.purpose!=='test'&&!isCurrentCustomerEngine(authority))||authority.budget.steps.find(s=>s.id===step)?.maximumMicroUsd!==LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD)engineSiteFail('engine_initial_repair_authority');
  }
- const body=personalBookProviderPayload(call,'gpt-6.1-sol');body.text.format.schema=compactSchemaDefinitions(body.text.format.schema);
+ // storyboard-span-capacity/v1 (hosted customer orders only): no size check on any intermediate form here. The ONE authoritative check is
+ // prepareEngineResponse's, on the final normalized payload actually transmitted (transmitted wire and this slot's reserve), next to the
+ // unchanged text fence. The bytes are the same either way.
+ const span=engineStoryboardSpan(authority);
+ const body=personalBookProviderPayload(call,'gpt-6.1-sol',span?{measuredByCaller:true}:undefined);body.text.format.schema=compactSchemaDefinitions(body.text.format.schema);
  const wireBytes=Buffer.byteLength(JSON.stringify({...body,background:true,store:false}));
+ if(span)return body;
  // storyboard-repair-capacity/v1 (hosted customer orders only): a bounded envelope. The complete wire stays within the request builder's own
  // provider-body bound and must fit this slot's own reserve; the provider-plan text fence (104 KB) still applies after. Without the opt-in,
  // and for every local/test trial, exactly the historical whole-wire constant.
@@ -424,13 +430,17 @@ export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:Sto
      (call.stage==='storyboard'?repairStep:`${repairStep}_review`);
    // storyboard-repair successor: a stage call the held parent settled (the first planner answer) is rebuilt with that parent's authority
    // and served only from its settled receipt (the meter refuses to reserve it again); the repair and everything later are the successor's.
+   // A step a same-order generation's parent bought (chain) is rebuilt the same way with that parent's authority.
    const repairSuccessor=runtime.checkpoint.authority.storyboardRepairContinuation;
-   const carried=!!repairSuccessor&&(repairSuccessor.historicalSteps as readonly string[]).includes(step);
+   const owner=sameOrderOwner(runtime.checkpoint.authority.sameOrderContinuations,step);
+   const carried=!!owner||!!repairSuccessor&&(repairSuccessor.historicalSteps as readonly string[]).includes(step);
    let callAuthority=runtime.checkpoint.authority;
    if(carried){
-    const parent=runtime.checkpoint.storyboardRepairParentAuthority,saved=runtime.checkpoint.calls[step];
-    if(!parent||authorityDigest(parent)!==repairSuccessor!.parentAuthoritySha256)engineSiteFail('engine_storyboard_repair_continuation_parent_changed');
-    if(!saved?.settled||!saved.resultAssetId)engineSiteFail('engine_storyboard_repair_continuation_history_changed');
+    const parent=owner?runtime.checkpoint.sameOrderParentAuthorities?.[owner.generation-1]:runtime.checkpoint.storyboardRepairParentAuthority;
+    const expected=owner?owner.parentAuthoritySha256:repairSuccessor!.parentAuthoritySha256,saved=runtime.checkpoint.calls[step];
+    const family=owner?'engine_same_order_continuation':'engine_storyboard_repair_continuation';
+    if(!parent||authorityDigest(parent)!==expected)engineSiteFail(`${family}_parent_changed`);
+    if(!saved?.settled||!saved.resultAssetId)engineSiteFail(`${family}_history_changed`);
     callAuthority=parent;
    }
    // The complete request is built and checked against every size fence before runtime.call reserves anything.
@@ -439,7 +449,10 @@ export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:Sto
     if(call.stage==='storyboard'&&prefix.startsWith('initial_repair_')){
      body=localInitialRepairBody(runtime.checkpoint.authority,call,anyRepair,repairStep);
     }else if(call.stage==='storyboard'&&prefix==='bound_repair')body=localInitialRepairBody(runtime.checkpoint.authority,call,repair,ENGINE_BOUND_REPAIR_STEP);
-    else body=call.stage==='storyboard'?prepareSolWritingWire(call).payload:personalBookProviderPayload(call,'gpt-6.1-sol');
+    // Under the span capacity a storyboard review is measured once, by prepareEngineResponse on the transmitted payload (no earlier check of
+    // a larger intermediate form); the first planner keeps the Sol writing route as it is. Legacy: byte-exact as before.
+    else body=call.stage==='storyboard'?prepareSolWritingWire(call).payload
+     :personalBookProviderPayload(call,'gpt-6.1-sol',engineStoryboardSpan(runtime.checkpoint.authority)?{measuredByCaller:true}:undefined);
     return prepareEngineResponse(callAuthority,step,body,x=>decodePersonalBookProviderOutput(call,x),ports);
    });
    const answer=await runtime.call(plan);
