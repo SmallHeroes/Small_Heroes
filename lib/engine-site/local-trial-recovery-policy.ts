@@ -11,6 +11,12 @@ export const LOCAL_PLAN_RECOVERY_STEPS=Object.freeze(['initial_storyboard_repair
  * prepareEngineResponse) and the slot's own reserve, at one input token per wire byte (the platform reserve assumption).
  */
 export const STORYBOARD_REPAIR_CAPACITY='storyboard-repair-capacity/v1' as const;
+/**
+ * The hosted envelope's hard bound on the complete escaped wire: the existing provider-body fence of the request builder (book-openai
+ * BOOK_LIMITS.inputBytesPerCall, 128 KB, checked there on the uncompacted body). Hosted customer orders only; local/test trials keep the
+ * 120 KB constant above. Live cmx5bnkqc: 120,287 B.
+ */
+export const HOSTED_STORYBOARD_REPAIR_WIRE_BYTES=128_000;
 /** gpt-6.1-sol list prices in micro-USD per token (2 input, 10 output), with the platform reserve's 10% margin. */
 export function storyboardRepairReserveMicroUsd(wireBytes:number,maxOutputTokens:number){
   if(!Number.isSafeInteger(wireBytes)||wireBytes<0||!Number.isSafeInteger(maxOutputTokens)||maxOutputTokens<1)throw Error('engine_initial_repair_wire_limit');

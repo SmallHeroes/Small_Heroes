@@ -36,7 +36,7 @@ import { engineSiteFail, ENGINE_STORY_COMPARISON_RETRY_HELD, ENGINE_STORY_CONTEN
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { engineRefusalOutsideCalls } from './failure-policy';
 import {compactSchemaDefinitions} from '@/scripts/personal-opus-storyboard-transport';
-import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD,STORYBOARD_REPAIR_CAPACITY,storyboardRepairReserveMicroUsd} from './local-trial-recovery-policy';
+import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD,STORYBOARD_REPAIR_CAPACITY,HOSTED_STORYBOARD_REPAIR_WIRE_BYTES,storyboardRepairReserveMicroUsd} from './local-trial-recovery-policy';
 import type {SimpleStoryboardDiagnosticCall} from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { enginePreparationContracts, engineStoryboardContracts } from './storyboard-concurrency-policy';
 import { withStoryboardAppearanceSource } from './storyboard-appearance-source';
@@ -65,11 +65,13 @@ export function localInitialRepairBody(authority:EngineOrderAuthority,call:Simpl
  }
  const body=personalBookProviderPayload(call,'gpt-6.1-sol');body.text.format.schema=compactSchemaDefinitions(body.text.format.schema);
  const wireBytes=Buffer.byteLength(JSON.stringify({...body,background:true,store:false}));
- // storyboard-repair-capacity/v1: the complete request must fit this slot's own reserve (the provider-plan text fence still applies after);
- // without the opt-in, exactly the historical whole-wire constant.
- if(authority.storyboardRepairCapacityPolicy===STORYBOARD_REPAIR_CAPACITY){
+ // storyboard-repair-capacity/v1 (hosted customer orders only): a bounded envelope. The complete wire stays within the request builder's own
+ // provider-body bound and must fit this slot's own reserve; the provider-plan text fence (104 KB) still applies after. Without the opt-in,
+ // and for every local/test trial, exactly the historical whole-wire constant.
+ if(authority.storyboardRepairCapacityPolicy===STORYBOARD_REPAIR_CAPACITY&&authority.purpose==='customer'){
   const slot=authority.budget.steps.find(s=>s.id===step)?.maximumMicroUsd;
-  if(slot===undefined||storyboardRepairReserveMicroUsd(wireBytes,body.max_output_tokens)>slot)engineSiteFail('engine_initial_repair_wire_limit');
+  if(wireBytes>HOSTED_STORYBOARD_REPAIR_WIRE_BYTES||slot===undefined||storyboardRepairReserveMicroUsd(wireBytes,body.max_output_tokens)>slot)
+   engineSiteFail('engine_initial_repair_wire_limit');
  }else if(wireBytes>LOCAL_INITIAL_REPAIR_WIRE_BYTES)engineSiteFail('engine_initial_repair_wire_limit');
  return body;
 }

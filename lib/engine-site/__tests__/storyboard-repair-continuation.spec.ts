@@ -1,4 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as React from 'react';
+import { isValidElement, type ReactNode } from 'react';
+import { NextRequest } from 'next/server';
+import { handleEngineOperator, type EngineOperatorPorts } from '../operator-http';
+import { PersonalBookReview } from '@/app/personal/review/[orderId]/review';
+import { engineQualityHoldDomain } from '../contract';
+
+const queue = vi.hoisted(() => ({ send: vi.fn(async () => {}) }));
+vi.mock('../qa-queue', () => ({ enqueueEngineQaOrder: queue.send }));
+vi.mock('react', async importOriginal => {
+  const original = await importOriginal<typeof import('react')>();
+  return { ...original, useEffect: vi.fn(), useState: vi.fn(original.useState) };
+});
 import { engineTestDb } from './engine-test-db';
 import { loadEngineOrderSnapshot, startEnginePersonalJob } from '../personal-jobs';
 import { enginePolicyDigest, type EngineSpendPolicy } from '../platform-policy';
@@ -281,5 +294,61 @@ describe('storyboard-repair successor on the same held order (four authority gen
     expect(fulfilled.length).toBeGreaterThanOrEqual(1);
     expect(await s.db.atomicOperationReceipt.findMany({ where: { orderId, kind: 'engine_site_storyboard_repair_continuation_v1' } })).toHaveLength(1);
     expect((await s.activate()).epoch).toBe(fulfilled[0].value.epoch);
+  });
+});
+describe('the classified storyboard view, from the server flag to the same-order activation', () => {
+  type Button = { children: ReactNode; onClick?: () => void; disabled?: boolean };
+  const label = (c: ReactNode): string => typeof c === 'string' || typeof c === 'number' ? String(c) : Array.isArray(c) ? c.map(label).join('')
+    : isValidElement<{ children?: ReactNode }>(c) ? label(c.props.children) : '';
+  const buttons = (node: ReactNode): Button[] => Array.isArray(node) ? node.flatMap(buttons) : !isValidElement<{ children?: ReactNode }>(node) ? []
+    : node.type === 'button' ? [node.props as Button] : buttons(node.props.children);
+  const target = 'להמשיך את אותה הזמנה לתיקון לוח האיורים';
+
+  it('the real operator view flags the held order, the storyboard view renders the one button, and its click activates the successor', async () => {
+    const s = await heldRepairParent();
+    const ports: EngineOperatorPorts = { db: s.db, enabled: true, parent: async () => s.parent, operatorIds: [s.parent.id], fulfillmentEnabled: true,
+      storage: () => s.storage, fulfillment: () => { throw Error('unexpected_fulfillment'); } } as EngineOperatorPorts;
+    const url = `${syntheticQaOrigin}/api/engine-site/v1/review/${orderId}`;
+    const view = await (await handleEngineOperator(new NextRequest(url), orderId, ports)).json();
+    expect(view).toMatchObject({ kind: 'infrastructure', code: STORYBOARD_REPAIR_PARENT_HOLD, qualityHoldDomain: 'storyboard', storyboardRepairContinuationAvailable: true });
+    expect(engineQualityHoldDomain(view.code)).toBe('storyboard');
+    expect(view.storyboardContinuationAvailable).toBeUndefined();
+    // The actual component with that exact server view: one enabled button, no generic resume, no other continuation.
+    const render = (busy = false) => {
+      vi.stubGlobal('React', React);
+      vi.mocked(React.useState).mockReset().mockReturnValueOnce([view, vi.fn()]).mockReturnValueOnce(['', vi.fn()])
+        .mockReturnValueOnce(['', vi.fn()]).mockReturnValueOnce([busy, vi.fn()]);
+      return buttons(PersonalBookReview({ orderId }));
+    };
+    const shown = render(), matched = shown.filter(b => label(b.children).trim() === target);
+    expect(matched).toHaveLength(1);
+    expect(matched[0].disabled).toBe(false);
+    expect(shown.map(b => label(b.children).trim())).not.toContain('להמשיך את אותה הזמנה לתכנון האיורים');
+    expect(shown.map(b => label(b.children).trim())).not.toContain('המשך במסלול הרגיל');
+    // The click posts exactly the named action to the real handler, which publishes the one successor for this order.
+    const posted: unknown[] = [], assign = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init: RequestInit) => {
+      posted.push(JSON.parse(String(init.body)));
+      // As a browser sends it: a same-origin POST carries its Origin.
+      const response = await handleEngineOperator(new NextRequest(`${syntheticQaOrigin}${path}`, { ...init,
+        headers: { ...(init.headers as Record<string, string>), origin: syntheticQaOrigin } } as ConstructorParameters<typeof NextRequest>[1]), orderId, ports);
+      if (!response.ok) posted.push({ status: response.status, body: await response.clone().text() });
+      return response;
+    }));
+    vi.stubGlobal('window', { location: { assign } });
+    matched[0].onClick?.();
+    await vi.waitFor(() => expect(assign).toHaveBeenCalledWith(`/personal/orders/${orderId}`));
+    expect(posted).toEqual([{ action: 'continue_storyboard_repair' }]);
+    expect(queue.send).toHaveBeenCalledTimes(1);
+    const [queued, dispatch] = queue.send.mock.calls[0] as unknown as [string, { deploymentId: string }];
+    expect(queued).toBe(orderId);
+    expect(dispatch).toMatchObject({ deploymentId: 'dpl_syntheticLast' });
+    const successor = await s.checkpoint();
+    expect(successor.authority.storyboardRepairContinuation).toMatchObject({ parentAuthoritySha256: authorityDigest(s.boardParent.authority) });
+    expect(await s.db.order.findUniqueOrThrow({ where: { id: orderId } })).toMatchObject({ status: 'generating', deliveryHoldReason: null });
+    // While busy the button is disabled and posts nothing; once published the server no longer offers it.
+    const before = posted.length;
+    render(true).find(b => label(b.children).trim() === target)?.onClick?.();
+    expect(posted).toHaveLength(before);
   });
 });

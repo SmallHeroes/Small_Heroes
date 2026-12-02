@@ -21,7 +21,7 @@ import {ENGINE_BOUND_REPAIR_STEP,ENGINE_BOUND_REPAIR_REVIEW_STEP} from '../story
 import {engineBoundRepairAvailable} from '../storyboard-binding';
 import {localInitialRepairBody,prepareEngineStoryboard,engineStoryboardRequest} from '../story-preparation';
 import {ENGINE_STORYBOARD_PACKET_LIMIT,engineOrderAuthoritySchema} from '../contract';
-import {STORYBOARD_REPAIR_CAPACITY,storyboardRepairReserveMicroUsd} from '../local-trial-recovery-policy';
+import {STORYBOARD_REPAIR_CAPACITY,HOSTED_STORYBOARD_REPAIR_WIRE_BYTES,storyboardRepairReserveMicroUsd} from '../local-trial-recovery-policy';
 import {engineErrorChain} from '../failure-diagnosis';
 import {personalBookOutputLimits} from '@/lib/personal-wizard/book-config';
 
@@ -126,8 +126,15 @@ describe('local rehearsal of the current customer engine',()=>{
   // Over the slot reserve the request is still refused before any reservation; the reserve formula is the platform's (1 token per byte, 10%).
   expect(storyboardRepairReserveMicroUsd(300_000,50_000)).toBeGreaterThan(1_200_000);
   expect(storyboardRepairReserveMicroUsd(120_287,50_000)).toBe(814_632);
-  // Opt-in is current-engine only.
+  // Opt-in is hosted current-engine only: a historical or local/test authority cannot carry it, and a test authority keeps the 120 KB constant
+  // even if the field were present.
+  expect(a.purpose).toBe('customer');
   expect(engineOrderAuthoritySchema.safeParse({...authority(),storyboardRepairCapacityPolicy:STORYBOARD_REPAIR_CAPACITY}).success).toBe(false);
+  expect(engineOrderAuthoritySchema.safeParse({...withCapacity,purpose:'test'}).success).toBe(false);
+  expect(()=>localInitialRepairBody({...withCapacity,purpose:'test'} as typeof a,big,repair,'initial_storyboard_repair_1')).toThrow('engine_initial_repair_wire_limit');
+  // The hosted envelope is bounded by the builder's own 128 KB provider-body bound (checked there on the uncompacted body, here on the wire).
+  expect(HOSTED_STORYBOARD_REPAIR_WIRE_BYTES).toBe(128_000);
+  expect(()=>localInitialRepairBody(withCapacity,call(127_990-overhead),repair,'initial_storyboard_repair_1')).toThrow();
  });
  it('a storyboard repair request over a real build fence (provider body, route ceiling) is the named packet hold, before any plan or reservation',()=>{
   const a=currentV2(),p={fetch:vi.fn() as unknown as typeof globalThis.fetch,openAIKey:()=>'unused',anthropicKey:()=>'unused'};

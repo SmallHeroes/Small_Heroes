@@ -324,7 +324,7 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyReviewContinuation'], message: 'story_review_continuation_bundle_incomplete' });
   // The storyboard successor keeps the parent's exact slots; it composes only with the parent's own story-review binding, whose carried
   // steps are a subset of its own (those keep their original authority).
-  if (value.storyboardRepairCapacityPolicy !== undefined && (!current || !value.responseSchemaPolicy))
+  if (value.storyboardRepairCapacityPolicy !== undefined && (!current || !value.responseSchemaPolicy || value.purpose !== 'customer'))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRepairCapacityPolicy'], message: 'repair_capacity_current_engine_only' });
   // The storyboard-repair successor inherits its parent's storyboard binding (and a story-review binding that one kept), whose carried steps
   // are a subset of its own, and adds the measured repair capacity; it composes with no other continuation.
