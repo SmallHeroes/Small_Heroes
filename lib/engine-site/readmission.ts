@@ -20,7 +20,8 @@ import { HOSTED_ENTITIES_REPAIR_PARENT } from './hosted-entities-policy';
 import { createEngineNativeRecipe } from './native-recipe';
 import { frameReviewModel, nativeReviewReceiptStep } from './frame-review-materiality';
 import { nativePlanningAuthority } from './landmark-review-continuation-record';
-import { engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
+import { engineRecordedBoundCut, engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
+import { sameOrderBoundDepartureFailedWire } from './same-order-continuation-policy';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import { engineCallAuthorityDigest, readEngineCallResult } from './order-meter';
 import type { EnginePrivateStorage } from './private-storage';
@@ -49,8 +50,11 @@ export async function admitEngineBookEvidence(db: PrismaClient, storage: EngineP
   };
   const result = async (step: string): Promise<EngineProviderResult> => {
     const r = await readEngineCallResult(db, checkpoint.authority, step), c = checkpoint.calls[step];
+    // storyboard-terminal-departure/v1: the recorded spent, output-cut bound repair (exact step and wire) is admitted only as the worker replays it.
+    const cut = !!r && !r.completed && sameOrderBoundDepartureFailedWire(checkpoint.authority.sameOrderContinuations, step) === r.wireSha256 &&
+      !r.comparisonOutputLimit && !r.pageReviewOutputLimit && !r.narrationTransientFailure;
     // Only an evidenced transient narration failure has unknown usage; every other admitted record has a known estimate.
-    if (!r || (!r.completed && !r.comparisonOutputLimit && !r.pageReviewOutputLimit && !r.narrationTransientFailure) ||
+    if (!r || (!r.completed && !cut && !r.comparisonOutputLimit && !r.pageReviewOutputLimit && !r.narrationTransientFailure) ||
         (r.estimatedMicroUsd === null) !== !!r.narrationTransientFailure ||
         !r.privateResultAssetId || !c?.settled || c.wireSha256 !== r.wireSha256 || c.resultAssetId !== r.privateResultAssetId)
       engineSiteFail('engine_readmission_call_missing');
@@ -62,6 +66,8 @@ export async function admitEngineBookEvidence(db: PrismaClient, storage: EngineP
       const cutoff = recoverableResponseFailure(checkpoint.authority, step, false, saved.result, r.wireSha256);
       if (cutoff.comparisonOutputLimit !== r.comparisonOutputLimit || cutoff.pageReviewOutputLimit !== r.pageReviewOutputLimit ||
           cutoff.narrationTransientFailure !== r.narrationTransientFailure)
+        engineSiteFail('engine_readmission_receipt_changed');
+      if (cut && !engineRecordedBoundCut(checkpoint.authority, step, r.wireSha256, saved.completed, saved.result))
         engineSiteFail('engine_readmission_receipt_changed');
     }
     return saved.result;
@@ -116,6 +122,9 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       if (!plan.admitSaved || canonicalHash(plan.wire) !== plan.call.wireSha256 || c?.wireSha256 !== plan.call.wireSha256)
         engineSiteFail('engine_readmission_wire_changed');
       const answer = await result(plan.call.step);
+      // The recorded spent, output-cut bound repair replays as its own saved failure, exactly as the worker does (engineRecordedBoundCut).
+      if (engineRecordedBoundCut(checkpoint.authority, plan.call.step, plan.call.wireSha256, answer.usable !== false, answer))
+        throw engineUnusableResult('engine_worker_saved_result_unusable', answer);
       const cutoff = recoverableResponseFailure(checkpoint.authority, plan.call.step, answer.usable !== false, answer, plan.call.wireSha256);
       if (cutoff.comparisonOutputLimit || cutoff.pageReviewOutputLimit || cutoff.narrationTransientFailure)
         throw engineUnusableResult('engine_worker_saved_result_unusable', answer, !!cutoff.narrationTransientFailure);

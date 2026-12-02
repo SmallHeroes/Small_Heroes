@@ -134,6 +134,17 @@ export function engineUnusableResult(code: 'engine_worker_provider_result_unusab
   return result.responsesOutputLimit ? Object.assign(error, { cause: new EngineSiteError(ENGINE_RESPONSES_OUTPUT_LIMIT) }) : error;
 }
 
+/**
+ * storyboard-terminal-departure/v1: the ONE spent, output-cut bound repair a same-order chain record names (its step and exact wire), with its
+ * saved answer as the provider cut it: not completed, unusable, the typed output-limit flag and a known integer cost. The worker, the receipt
+ * readmission and the in-memory replay all use this same predicate and replay it as its own saved failure; anything else keeps its refusal.
+ */
+export function engineRecordedBoundCut(authority: EngineOrderAuthority, step: string, wireSha256: string, completed: boolean,
+  result: EngineProviderResult | undefined) {
+  return sameOrderBoundDepartureFailedWire(authority.sameOrderContinuations, step) === wireSha256 && completed === false &&
+    result?.usable === false && result.responsesOutputLimit === true && typeof result.estimatedMicroUsd === 'number' &&
+    Number.isSafeInteger(result.estimatedMicroUsd) && result.estimatedMicroUsd >= 0;
+}
 /** Typed dispositions for bounded repeats and billed QA survey findings. */
 export function recoverableResponseFailure(authority: EngineOrderAuthority, step: string, completed: boolean, result: EngineProviderResult | undefined,
   wireSha256?: string) {
@@ -334,8 +345,8 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
           if (!recorded || recorded.completed || recorded.wireSha256 !== wireSha256 || recorded.privateResultAssetId !== prior.resultAssetId ||
               recorded.estimatedMicroUsd === null) engineSiteFail(changed);
           const saved = await readJson(prior.resultAssetId);
-          if (valueHash(saved) !== recorded.receiptSha256 || saved.wireSha256 !== wireSha256 || saved.completed !== false ||
-              saved.result?.usable !== false || saved.result.responsesOutputLimit !== true) engineSiteFail(changed);
+          if (valueHash(saved) !== recorded.receiptSha256 || saved.wireSha256 !== wireSha256 || saved.result?.estimatedMicroUsd !== recorded.estimatedMicroUsd ||
+              !engineRecordedBoundCut(authority, step, wireSha256, saved.completed, saved.result)) engineSiteFail(changed);
           throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result);
         }
         const result = await runtime.result(step);

@@ -1,4 +1,5 @@
 import 'server-only';
+import { nativePlanningAuthority } from './landmark-review-continuation-record';
 import { mkdtemp, writeFile, unlink, rmdir } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -42,10 +43,13 @@ export function engineNarrationTransientFailure(error: unknown) {
  * exact-wire repeat (replays settle both from their receipts). Every other error, and a failed repeat, propagates unchanged.
  */
 export async function callEngineNarration(runtime: EngineRuntime, authority: EngineOrderAuthority, wire: NarrationWire, ports: EngineNarrationPorts) {
-  try { return await runtime.call(prepareEngineNarration(authority, wire, ports)); }
+  // A narration step a same-order generation's parent bought stays on that parent's authority (nativePlanningAuthority); otherwise unchanged.
+  const own = authorityDigest(authority) === authorityDigest(runtime.checkpoint.authority);
+  const planning = (step: string) => own ? nativePlanningAuthority(runtime.checkpoint, step) : authority;
+  try { return await runtime.call(prepareEngineNarration(planning(`narration_${wire.page}`), wire, ports)); }
   catch (error) {
     if (authority.narrationRetryPolicy !== NARRATION_RETRY_POLICY || runtime.signal.aborted || !engineNarrationTransientFailure(error)) throw error;
-    return runtime.call(prepareEngineNarration(authority, wire, ports, { retry: true }));
+    return runtime.call(prepareEngineNarration(planning(NARRATION_RETRY_SLOT.id), wire, ports, { retry: true }));
   }
 }
 export function prepareEngineNarration(a: EngineOrderAuthority, input: NarrationWire, ports: EngineNarrationPorts,

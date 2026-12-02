@@ -25,6 +25,11 @@ import { syntheticEngineActivationEnv } from './synthetic-order';
 import { parseEngineCheckpoint, type EngineProviderResult } from '../durable-worker';
 import { persistEnginePrivateAsset, assetBytesSha256 } from '../private-assets';
 import { reserveEngineCall, settleEngineCall } from '../order-meter';
+import { authorityDigest } from '../contract';
+import { hashOperationPayload } from '@/lib/generation-pipeline/atomic-operation';
+import { storyContinuationLedgerPin } from '../story-continuation-record';
+import { buildSameOrderContinuationAuthority } from '../same-order-continuation';
+import { SAME_ORDER_CONTINUATION, SAME_ORDER_CONTINUATION_KIND, sameOrderContinuationGrantSchema, sameOrderContinuationKey } from '../same-order-continuation-policy';
 import { prepareEngineNarration } from '../narration';
 import { NARRATION_ERROR_BODY_LIMIT, NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT, NARRATION_TRANSIENT_RECEIPT } from '../narration-retry-policy';
 /** Saved transient receipts the live transport would not emit for an error-only answer (Codex F7). */
@@ -47,11 +52,11 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
   narrationFailure?: { page: number; retried: boolean; status?: number; receipt?: 'other_wire' | 'malformed' | TransientReceiptVariant;
     retryReceipt?: SuccessReceiptVariant }, savedSuccess?: { page: number; receipt: SuccessReceiptVariant },
   /** Codex F9: page 2 = a reviewed first drawing, an unreviewed second drawing (identical or changed bytes), and a reviewed chosen third. */
-  page2?: 'unchanged_second' | 'changed_second' | 'cover_reference_second' | 'cover_unrelated_second') {
+  page2?: 'unchanged_second' | 'changed_second' | 'cover_reference_second' | 'cover_unrelated_second', currentEngine?: true) {
   const cover = page2 === 'cover_reference_second' || page2 === 'cover_unrelated_second';
   const companionPng = Buffer.from('synthetic companion reference bytes'), companionSha = assetBytesSha256(companionPng);
   const policy = JSON.parse(syntheticEngineActivationEnv().ENGINE_SITE_SPEND_POLICY!);
-  if (cutoff || narrationFailure) policy.engineProfile = { version: ENGINE_CURRENT_CUSTOMER_V9, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
+  if (cutoff || narrationFailure || currentEngine) policy.engineProfile = { version: ENGINE_CURRENT_CUSTOMER_V9, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
     imageModelPolicy: { version: ENGINE_IMAGE26_POLICY, model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
     storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1, storyComparisonOutputRetryPolicy: STORY_COMPARISON_OUTPUT_RETRY_POLICY,
     ...(narrationFailure ? { narrationRetryPolicy: NARRATION_RETRY_POLICY } : {}) };
@@ -161,7 +166,7 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
     bookPages.push({ text, image: { sha256: imageSha }, audio: { sha256: audioSha256 } });
   }
   cp.outputs.native_book = await save({ pages }); cp.outputs.prepared_source = await save({ childB64: b64, source: { manuscript: { title: text, pages: texts.slice(1).map(text => ({text})) } } });
-  return { ...s, cp, storage, jsonRecords, resultRecords, context: { order: { id: 'synthetic_order' }, checkpoint: cp, snapshot: s.prepared.snapshot, book: { title: text, voiceId: voice.id, pages: bookPages } } as any };
+  return { ...s, cp, storage, save, jsonRecords, resultRecords, context: { order: { id: 'synthetic_order' }, checkpoint: cp, snapshot: s.prepared.snapshot, book: { title: text, voiceId: voice.id, pages: bookPages } } as any };
 }
 describe('Q5/Q11 actual raw-evidence admission (producer/compiler boundary isolated)', () => {
   it.each(['gpt-image-2.6-sunburst','gpt-image-2.6-flare'] as const)('admits all nine synthetic %s frames and Dad bindings only under the exact selected-model authority',async model=>{
@@ -337,4 +342,66 @@ describe('Q5/Q11 actual raw-evidence admission (producer/compiler boundary isola
   it.each([true,'citation'] as const)('Q11 skips identity only for a re-derived safety-blocked/miscited attempt %s; chosen attempts retain identity', async excluded => {
     const s = await fixture(excluded,false); await expect(admitEngineBookEvidence(s.db, s.storage, s.context)).resolves.toHaveLength(9);
   },120_000);
+});
+
+describe('storyboard-terminal-departure/v1: first-delivery admission of a chain successor (real admission; only the producer is isolated)', () => {
+  it('replays the recorded carried output cut as its own saved failure, then admits the successor\'s repair review; tampering refuses', async () => {
+    const s = await fixture(false, false, undefined, undefined, undefined, undefined, true), original = s.cp.authority;
+    const slot = (id: string) => original.budget.steps.find(x => x.id === id)!;
+    expect(slot('prep_child_bound_repair')).toBeTruthy();
+    // The original generation's bound repair: charged and cut at its output limit (a known-cost incomplete receipt).
+    const cutWire = { version: 'engine-site-responses/v1', step: 'prep_child_bound_repair', body: { synthetic: true } }, cutSha = canonicalHash(cutWire);
+    const cutCall = { step: 'prep_child_bound_repair', wireSha256: cutSha, maximumMicroUsd: slot('prep_child_bound_repair').maximumMicroUsd };
+    await reserveEngineCall(s.db, { authority: original, call: cutCall });
+    const cut = { wireSha256: cutSha, completed: false, result: { usable: false, output: null, responsesOutputLimit: true as const,
+      raw: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }, estimatedMicroUsd: 552 } };
+    const cutId = await s.save(cut);
+    await settleEngineCall(s.db, { authority: original, step: cutCall.step, wireSha256: cutSha, receiptSha256: canonicalHash(cut), completed: false,
+      estimatedMicroUsd: 552, privateResultAssetId: cutId });
+    s.cp.calls[cutCall.step] = { wireSha256: cutSha, requestAssetId: await s.save({ authoritySha256: canonicalHash(original), call: cutCall, wire: cutWire }),
+      resultAssetId: cutId, settled: true, polls: 0, deadlineAt: Date.now() + 60_000 };
+    // Generation 1 of the chain, registered exactly as activation records it, with the typed departure record naming that exact wire.
+    const parent = parseEngineCheckpoint({ engineSite: { ...s.cp, phase: 'operator', waiting: null } }), steps = Object.keys(parent.calls).sort();
+    const rows = await s.db.atomicOperationReceipt.findMany({ where: { orderId: 'synthetic_order', kind: { in: ['engine_site_call_claim_v1', 'engine_site_call_result_v1'] } } });
+    const grant = sameOrderContinuationGrantSchema.parse({ version: SAME_ORDER_CONTINUATION, generation: 1, orderId: 'synthetic_order', sourceRevision: '6'.repeat(40),
+      expectedDeliveryFence: 1, parentHold: 'engine_worker_saved_result_unusable', parentSteps: steps, ownedSteps: steps,
+      parentAuthoritySha256: authorityDigest(original), parentCheckpointSha256: canonicalHash(parent), parentLedgerSha256: storyContinuationLedgerPin(rows),
+      originalPaymentSha256: 'c'.repeat(64), expiresAt: Date.now() + 60_000, boundDeparture: { version: 'storyboard-terminal-departure/v1',
+        boundStoryboardDigest: 'a'.repeat(64), boundReviewDigest: 'b'.repeat(64), failedRepairWireSha256: cutSha, ref: 'p8:transition:gull',
+        entityId: 'gull', pageNumber: 8, quote: 'A synthetic departure sentence.' } });
+    const dispatch = { version: 'vercel-qa-queue/v1' as const, deploymentId: 'dpl_syntheticSuccessor', policySha256: '5'.repeat(64) };
+    const successor = buildSameOrderContinuationAuthority(original, grant, dispatch, Date.now(), {});
+    const record = { authority: successor, parentCheckpoint: parent, actorId: 'synthetic_parent', grantSha256: canonicalHash(grant), deliveryFence: 2, dispatch };
+    await s.db.atomicOperationReceipt.create({ data: { operationKey: sameOrderContinuationKey('synthetic_order', 1), orderId: 'synthetic_order',
+      kind: SAME_ORDER_CONTINUATION_KIND, payloadHash: hashOperationPayload(record), result: { value: record } as any } });
+    // The successor's own claim: the existing repair-review slot, only reservable because its record covers the spent cut.
+    const reviewWire = { version: 'engine-site-responses/v1', step: 'prep_child_bound_repair_review', body: { synthetic: true } };
+    const reviewCall = { step: reviewWire.step, wireSha256: canonicalHash(reviewWire), maximumMicroUsd: slot(reviewWire.step).maximumMicroUsd };
+    await reserveEngineCall(s.db, { authority: successor, call: reviewCall });
+    const reviewed = { wireSha256: reviewCall.wireSha256, completed: true, result: { usable: true, output: { supported: true }, raw: {}, estimatedMicroUsd: 99 } };
+    const reviewId = await s.save(reviewed);
+    await settleEngineCall(s.db, { authority: successor, step: reviewCall.step, wireSha256: reviewCall.wireSha256, receiptSha256: canonicalHash(reviewed),
+      completed: true, estimatedMicroUsd: 99, privateResultAssetId: reviewId });
+    const cp = parseEngineCheckpoint({ engineSite: { ...s.cp, authority: successor, sameOrderParentAuthorities: [original], calls: { ...s.cp.calls,
+      [reviewCall.step]: { wireSha256: reviewCall.wireSha256, requestAssetId: await s.save({ authoritySha256: canonicalHash(successor), call: reviewCall, wire: reviewWire }),
+        resultAssetId: reviewId, settled: true, polls: 0, deadlineAt: Date.now() + 60_000 } } } });
+    const execute = vi.fn(() => { throw Error('provider_forbidden'); }), admitSaved = vi.fn();
+    const plan = (step: string) => { const { wire, call } = s.jsonRecords.get(cp.calls[step].requestAssetId); return { wire, call, execute, admitSaved, requiredMs: 20_000 }; };
+    producer.observe = async runtime => {
+      await expect(runtime.call(plan('prep_child_bound_repair'))).rejects.toMatchObject({ code: 'engine_worker_saved_result_unusable', cause: { code: ENGINE_RESPONSES_OUTPUT_LIMIT } });
+      await runtime.call(plan('prep_child_bound_repair_review'));
+    };
+    const context = { ...s.context, checkpoint: cp };
+    await expect(admitEngineBookEvidence(s.db, s.storage, context)).resolves.toHaveLength(9);
+    expect(admitSaved).toHaveBeenCalledTimes(1);
+    expect(execute).not.toHaveBeenCalled();
+    // Changed cut bytes (the typed flag removed under the same key) and the parent authority without the record both refuse.
+    const tampered = { ...cut, result: { ...cut.result, responsesOutputLimit: undefined } };
+    const tamperedId = await s.save(tampered);
+    await expect(admitEngineBookEvidence(s.db, s.storage, { ...context, checkpoint: parseEngineCheckpoint({ engineSite: { ...cp,
+      calls: { ...cp.calls, prep_child_bound_repair: { ...cp.calls.prep_child_bound_repair, resultAssetId: tamperedId } } } }) }))
+      .rejects.toThrow('engine_readmission');
+    await expect(admitEngineBookEvidence(s.db, s.storage, { ...context, checkpoint: parseEngineCheckpoint({ engineSite: { ...s.cp } }) }))
+      .rejects.toThrow('engine_readmission');
+  }, 120_000);
 });
