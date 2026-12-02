@@ -21,7 +21,7 @@ import { pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-p
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep } from './story-comparison-retry-policy';
 import { ENGINE_NARRATION_TRANSIENT, NARRATION_RETRY_POLICY, isNarrationPageStep, narrationTransientEvidence } from './narration-retry-policy';
 import { qaFrameSweepRebasedAuthorityMatches } from './qa-frame-sweep-record';
-import { sameOrderBoundDepartureFailedWire } from './same-order-continuation-policy';
+import { sameOrderBoundDepartureFailedWire, sameOrderDispatchUnknown } from './same-order-continuation-policy';
 import { qaFrameRepairRebasedAuthorityMatches } from './qa-frame-repair-record';
 import { QA_FRAME_SWEEP_REVIEW_FILTERED, qaFrameSweepFilteredResponse, qaFrameSweepFirstReview } from './qa-frame-sweep-policy';
 import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
@@ -126,6 +126,10 @@ export type EngineProviderResult = { output: unknown; raw: unknown; estimatedMic
   /** narration-retry/v1: a received transient HTTP status without audio (prepareEngineNarration). */
   narrationTransient?: true };
 /** `narrationTransient`: the caller's re-derived classification (recoverableResponseFailure), never the stored flag alone. */
+/** dispatch-unknown-spent/v1: the recorded page review whose outcome is unknowable, as the worker and readmission both raise it. */
+export const ENGINE_DISPATCH_UNKNOWN_SPENT = 'engine_dispatch_outcome_unknown_spent' as const;
+export const engineDispatchUnknownSpent = () => Object.assign(new EngineSiteError('engine_worker_saved_result_unusable'),
+  { cause: new EngineSiteError(ENGINE_DISPATCH_UNKNOWN_SPENT) });
 export function engineUnusableResult(code: 'engine_worker_provider_result_unusable' | 'engine_worker_saved_result_unusable',
   result: EngineProviderResult, narrationTransient = false, sweepReviewFiltered = false) {
   const error = new EngineSiteError(code);
@@ -344,6 +348,21 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       if (prior && prior.wireSha256 !== wireSha256) engineSiteFail('engine_worker_call_changed');
       if (isCarriedEngineCall(authority, step)) {
         const changed = carriedHistoryError(authority);
+        // dispatch-unknown-spent/v1: the ONE claimed page review a chain record names (exact wire) whose outcome is unknowable. Re-verified
+        // here, before any new dispatch: still exactly the record's prepared claim with no provider id and no result, and its saved request
+        // is this wire and reserve. It is never re-sent; it raises the typed unknown outcome the page-review caller routes to the page's
+        // existing `_qa2` slot, which repeats this exact wire once. A late provider id or result fails closed (reconciliation decides).
+        const unknown = sameOrderDispatchUnknown(authority.sameOrderContinuations, step);
+        if (unknown && unknown.wireSha256 === wireSha256) {
+          if (!prior || prior.settled || prior.pendingId || prior.resultAssetId || !prior.preparedBeforeClaim ||
+              prior.requestAssetId !== unknown.requestAssetId || call.maximumMicroUsd !== unknown.reserveMicroUsd ||
+              !await hasEngineCallClaim(db, orderId, step) || await readEngineCallResult(db, authority, step) ||
+              await readEngineCallPending(db, authority, step, wireSha256)) engineSiteFail('engine_same_order_dispatch_unknown_changed');
+          const request = await readJson(unknown.requestAssetId);
+          if (request.authoritySha256 !== engineCallAuthorityDigest(authority, step) || valueHash(request.wire) !== wireSha256 ||
+              valueHash(request.call) !== callSha256) engineSiteFail('engine_same_order_dispatch_unknown_changed');
+          throw engineDispatchUnknownSpent();
+        }
         if (!prior?.settled || !prior.resultAssetId || !plan.admitSaved) engineSiteFail(changed);
         // storyboard-terminal-departure/v1: the ONE spent bound repair a chain record names (its exact wire) replays as its own saved output
         // cut, verified from its settlement and receipt; it is never re-bought. Every other carried failure keeps the history stop.

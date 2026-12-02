@@ -38,12 +38,15 @@ export function buildSameOrderContinuationAuthority(parent: EngineOrderAuthority
   dispatch: EngineQaQueueBinding, activatedAt: number, profile: Readonly<Record<string, unknown>>) {
   const { orderId, sourceRevision, expectedDeliveryFence: _fence, expiresAt: _expiry, parentSteps, ...binding } = grant;
   const slots = new Set(parent.budget.steps.map(slot => slot.id)), chain = parent.sameOrderContinuations ?? [];
+  // dispatch-unknown-spent/v1: the one claimed-but-unknown step was bought by the parent too, so the parent owns it beside its settled calls.
+  const unknown = binding.dispatchUnknown?.step, bought = unknown ? [...parentSteps, unknown].sort() : [...parentSteps];
   if (parent.orderId !== orderId || parent.appearanceContinuation || parent.storyContinuation || parent.coverContinuation ||
       parent.landmarkReviewContinuation || parent.frameReviewContinuation || parent.qaFrameSweep || parent.qaFrameRepair ||
       !parent.currentEngine || authorityDigest(parent) !== binding.parentAuthoritySha256 || binding.generation !== chain.length + 1 ||
       parent.sourceRevision === sourceRevision || parent.policySha256 === dispatch.policySha256 ||
-      binding.ownedSteps.some(step => !slots.has(step) || !parentSteps.includes(step)) ||
-      canonicalHash(parentSteps.filter(step => !isCarriedEngineCall(parent, step))) !== canonicalHash(binding.ownedSteps))
+      (unknown !== undefined && (parentSteps.includes(unknown) || !slots.has(`${unknown}2`) || parentSteps.includes(`${unknown}2`))) ||
+      binding.ownedSteps.some(step => !slots.has(step) || !bought.includes(step)) ||
+      canonicalHash(bought.filter(step => !isCarriedEngineCall(parent, step))) !== canonicalHash(binding.ownedSteps))
     engineSiteFail('engine_same_order_continuation_parent_changed');
   return engineOrderAuthoritySchema.parse({ ...parent, sourceRevision, policySha256: dispatch.policySha256,
     ...(profile.storyboardSpanCapacityPolicy ? { storyboardSpanCapacityPolicy: profile.storyboardSpanCapacityPolicy } : {}),
@@ -54,6 +57,20 @@ export function buildSameOrderContinuationAuthority(parent: EngineOrderAuthority
 
 /** The exact parked parent: operator phase, no outputs, exactly the grant's settled calls, the grant's checkpoint hash. */
 export function sameOrderHoldMatches(checkpoint: EngineCheckpoint, grant: SameOrderContinuationGrant) {
+  const unknown = grant.dispatchUnknown;
+  if (unknown) {
+    // dispatch-unknown-spent/v1: a native (page-stage) parent keeps its bound outputs; every call but the one unknown review is settled
+    // with a result, and that one is exactly the record's claim: prepared before its claim, never settled, no provider id, its request asset.
+    const call = checkpoint.calls[unknown.step];
+    const settledSteps = Object.keys(checkpoint.calls).filter(step => step !== unknown.step).sort();
+    return checkpoint.phase === 'operator' && checkpoint.waiting === null && checkpoint.recovery?.resumePhase === 'native' &&
+      (checkpoint.authority.sameOrderContinuations?.length ?? 0) === grant.generation - 1 &&
+      canonicalHash(settledSteps) === canonicalHash(grant.parentSteps) &&
+      settledSteps.every(step => checkpoint.calls[step].settled && !!checkpoint.calls[step].resultAssetId) &&
+      !!call && call.preparedBeforeClaim === true && call.settled === false && !call.pendingId && !call.resultAssetId &&
+      call.wireSha256 === unknown.wireSha256 && call.requestAssetId === unknown.requestAssetId &&
+      !checkpoint.calls[`${unknown.step}2`] && canonicalHash(checkpoint) === grant.parentCheckpointSha256;
+  }
   return checkpoint.phase === 'operator' && checkpoint.waiting === null && Object.keys(checkpoint.outputs).length === 0 &&
     (checkpoint.authority.sameOrderContinuations?.length ?? 0) === grant.generation - 1 &&
     canonicalHash(Object.keys(checkpoint.calls).sort()) === canonicalHash(grant.parentSteps) &&
@@ -97,8 +114,9 @@ export async function activateEngineSameOrderContinuation(db: PrismaClient, _sto
   // Live budget: exactly the parent's settled calls, nothing pending/failed, and room under the same caps.
   // The registered parent authority; only the PLANNED successor's chain record may cover the one spent, output-cut bound repair (order-meter).
   const meter = await inspectEngineOrderMeter(db, held.authority, { departureChain: planned.sameOrderContinuations });
-  if (meter.blocked || meter.failedCalls !== (grant.boundDeparture ? 1 : 0) || meter.pendingCalls || meter.unknownCalls || meter.logicalCalls !== grant.parentSteps.length ||
-      meter.accountedMicroUsd >= policy.maximumMicroUsd)
+  const unknown = grant.dispatchUnknown;
+  if (meter.blocked || meter.failedCalls !== (grant.boundDeparture ? 1 : 0) || meter.pendingCalls || meter.unknownCalls ||
+      meter.logicalCalls !== grant.parentSteps.length + (unknown ? 1 : 0) || meter.accountedMicroUsd >= policy.maximumMicroUsd)
     engineSiteFail('engine_same_order_continuation_budget');
 
   return db.$transaction(async tx => {
@@ -126,8 +144,23 @@ export async function activateEngineSameOrderContinuation(db: PrismaClient, _sto
       engineSiteFail('engine_same_order_continuation_parent_changed');
     // Exactly the claim/settlement rows of the parent's settled calls (no other slot was ever claimed).
     const rows = await tx.atomicOperationReceipt.findMany({ where: { orderId, kind: { in: ['engine_site_call_claim_v1', 'engine_site_call_result_v1'] } } });
-    if (rows.length !== 2 * grant.parentSteps.length || storyContinuationLedgerPin(rows) !== grant.parentLedgerSha256)
+    if (rows.length !== 2 * grant.parentSteps.length + (unknown ? 1 : 0) || storyContinuationLedgerPin(rows) !== grant.parentLedgerSha256)
       engineSiteFail('engine_same_order_continuation_parent_ledger_changed');
+    if (unknown) {
+      // dispatch-unknown-spent/v1, under the Order lock: the ONE unpaired claim is exactly the record's (key, payload, reserve), no result and
+      // no provider id (pending row) exist for it, and its `_qa2` successor was never claimed. A late pending id or result stops activation:
+      // the existing polling/settlement path must re-evaluate the original evidence instead.
+      const key = (step: string, part: string) => `engine-site/v1/${orderId}/call/${step}/${part}`;
+      const settled = new Set(rows.filter(r => r.kind === 'engine_site_call_result_v1').map(r => r.operationKey.split('/').slice(-2)[0]));
+      const unpaired = rows.filter(r => r.kind === 'engine_site_call_claim_v1' && !settled.has(r.operationKey.split('/').slice(-2)[0]));
+      const claim = unpaired.length === 1 ? (unpaired[0].result as { value?: { step?: string; wireSha256?: string; maximumMicroUsd?: number } } | null)?.value : undefined;
+      if (unpaired.length !== 1 || unpaired[0].operationKey !== key(unknown.step, 'claim') || unpaired[0].payloadHash !== unknown.claimPayloadHash ||
+          claim?.step !== unknown.step || claim.wireSha256 !== unknown.wireSha256 || claim.maximumMicroUsd !== unknown.reserveMicroUsd ||
+          await tx.atomicOperationReceipt.findUnique({ where: { operationKey: key(unknown.step, 'pending') } }) ||
+          await tx.atomicOperationReceipt.findUnique({ where: { operationKey: key(unknown.step, 'result') } }) ||
+          await tx.atomicOperationReceipt.findUnique({ where: { operationKey: key(`${unknown.step}2`, 'claim') } }))
+        engineSiteFail('engine_same_order_dispatch_unknown_changed');
+    }
     if (await tx.deliveryOutbox.findFirst({ where: { orderId } }) || await tx.exceptionCase.findFirst({ where: { orderId, status: 'refund_pending' } }))
       engineSiteFail('engine_same_order_continuation_external_action');
     const authority = buildSameOrderContinuationAuthority(current.authority, grant, dispatch, now, profile);

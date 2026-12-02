@@ -27,7 +27,9 @@ export async function executeQaQualityContinuationCas(tx: Pick<Prisma.Transactio
     /** Only the generic same-order successor WITH a typed population supplement of that held board (same-order-continuation-policy.ts). */
     'engine_storyboard_held' |
     /** Only the generic same-order successor WITH a typed bound departure of that spent, output-cut bound repair. */
-    'engine_worker_saved_result_unusable';
+    'engine_worker_saved_result_unusable' |
+    /** Only the generic same-order successor WITH a typed dispatch-unknown record of that one claimed page review (dispatch-unknown-spent/v1). */
+    'engine_worker_dispatch_outcome_unknown';
 }) {
   const updated = await tx.order.updateMany({
     where: {

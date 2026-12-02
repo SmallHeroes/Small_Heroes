@@ -2,7 +2,7 @@ import 'server-only';
 import { ReviewedAuditionError } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { EngineSiteError, engineSiteFail } from './contract';
-import type { EngineRuntime } from './durable-worker';
+import { ENGINE_DISPATCH_UNKNOWN_SPENT, type EngineRuntime } from './durable-worker';
 import { nativePlanningAuthority } from './landmark-review-continuation-record';
 import { nativeReviewReceiptStep } from './frame-review-materiality';
 import { prepareEngineResponse, type EngineProviderPorts } from './provider-plans';
@@ -44,7 +44,10 @@ export function createNativeReviewCaller(runtime: EngineRuntime, ports: EnginePr
       if (cause.code === QA_FRAME_SWEEP_REVIEW_FILTERED && authority.qaFrameSweep &&
           qaFrameSweepFirstReview(authority.qaFrameSweep.pageNumber, step))
         throw new ReviewedAuditionError(AUDITION_FRAME_SWEEP_REVIEW_FILTERED);
-      if (cause.code !== ENGINE_RESPONSES_OUTPUT_LIMIT) throw error;
+      // dispatch-unknown-spent/v1: the recorded first review with no knowable answer takes the same single exact-wire `_qa2` repeat as an
+      // output cutoff (nothing was returned to correct, so the original request is repeated unchanged); the meter binds that wire.
+      if (cause.code !== ENGINE_RESPONSES_OUTPUT_LIMIT && !(cause.code === ENGINE_DISPATCH_UNKNOWN_SPENT && pageReviewRetrySlot(step, authority.pageDeliveryPolicy)))
+        throw error;
       const retrySlot = pageReviewRetrySlot(step, ladder);
       if (retrySlot) truncatedReviews.set(retrySlot, step);
       throw new ReviewedAuditionError(AUDITION_PIXEL_OUTPUT_LIMIT);

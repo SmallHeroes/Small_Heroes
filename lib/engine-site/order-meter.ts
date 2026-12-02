@@ -29,7 +29,7 @@ import { storyboardContinuationKey } from './storyboard-continuation-policy';
 import { readStoryboardRepairContinuationRecord } from './storyboard-repair-continuation-record';
 import { storyboardRepairContinuationKey } from './storyboard-repair-continuation-policy';
 import { readSameOrderContinuationRecord } from './same-order-continuation-record';
-import { sameOrderBoundDepartureFailedWire, sameOrderContinuationKey, sameOrderOwner } from './same-order-continuation-policy';
+import { sameOrderBoundDepartureFailedWire, sameOrderContinuationKey, sameOrderDispatchUnknown, sameOrderOwner } from './same-order-continuation-policy';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
 import { landmarkReviewContinuationKey } from './landmark-review-continuation-policy';
 import { frameReviewContinuationKey, isFrameReviewSuccessorStep } from './frame-review-materiality';
@@ -336,9 +336,13 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   // A carried step must have completed, except the ONE spent, output-cut bound repair a chain record names by its exact wire (known cost, asset).
   const spentCut = (step: string) => { const r = results.get(step), wire = sameOrderBoundDepartureFailedWire(departureChain, step);
     return !!wire && !!r && r.wireSha256 === wire && !r.completed; };
+  // dispatch-unknown-spent/v1: the ONE claimed page review a chain record names (exact wire and reserve) with NO result: its outcome is
+  // unknowable, so it carries its full reserve once and is neither pending nor settled. A result for it (late or forged) is not this route.
+  const spentUnknown = (step: string) => { const u = sameOrderDispatchUnknown(departureChain, step), c = claims.get(step);
+    return !!u && !!c && c.wireSha256 === u.wireSha256 && c.maximumMicroUsd === u.reserveMicroUsd && !results.has(step); };
   if (carried && (storyContinuationLedgerPin(carriedRows) !== carried.parentLedgerSha256 ||
-      carriedSteps.some(step => (!results.get(step)?.completed && !spentCut(step)) || results.get(step)?.estimatedMicroUsd === null ||
-        !results.get(step)?.privateResultAssetId)))
+      carriedSteps.some(step => !spentUnknown(step) && ((!results.get(step)?.completed && !spentCut(step)) || results.get(step)?.estimatedMicroUsd === null ||
+        !results.get(step)?.privateResultAssetId))))
     engineSiteFail(authority.landmarkReviewContinuation ? 'engine_landmark_review_continuation_parent_ledger_changed'
       : authority.coverContinuation ? 'engine_cover_continuation_parent_ledger_changed'
         : newest ? 'engine_same_order_continuation_parent_ledger_changed'
@@ -386,7 +390,16 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   let accountedMicroUsd = 0, knownEstimateMicroUsd = 0, pendingCalls = 0, unknownCalls = 0, failedCalls = 0, overReservedCalls = 0;
   for (const claim of claims.values()) {
     const result = results.get(claim.step);
-    if (!result) { accountedMicroUsd = add(accountedMicroUsd, claim.maximumMicroUsd); pendingCalls++; continue; }
+    if (!result) {
+      accountedMicroUsd = add(accountedMicroUsd, claim.maximumMicroUsd);
+      // The recorded unknown outcome keeps its full reserve (worst case) and never blocks; its page's `_qa2` must repeat its exact wire.
+      if (spentUnknown(claim.step)) {
+        const retry = claims.get(`${claim.step}2`) ?? (nextCall?.step === `${claim.step}2` ? nextCall : undefined);
+        if (retry && retry.wireSha256 !== claim.wireSha256) engineSiteFail('engine_dispatch_unknown_retry_unbound');
+        continue;
+      }
+      pendingCalls++; continue;
+    }
     if (result.estimatedMicroUsd === null) {
       // Unknown usage keeps the claim's whole reservation. An evidenced transient narration failure carries exactly that as its
       // conservative debit; it is not an unknown call, but stays a failure only its one bound repeat can cover.

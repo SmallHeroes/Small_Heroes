@@ -20,10 +20,10 @@ import { HOSTED_ENTITIES_REPAIR_PARENT } from './hosted-entities-policy';
 import { createEngineNativeRecipe } from './native-recipe';
 import { frameReviewModel, nativeReviewReceiptStep } from './frame-review-materiality';
 import { nativePlanningAuthority } from './landmark-review-continuation-record';
-import { engineRecordedBoundCut, engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
-import { sameOrderBoundDepartureFailedWire } from './same-order-continuation-policy';
+import { engineDispatchUnknownSpent, engineRecordedBoundCut, engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
+import { sameOrderBoundDepartureFailedWire, sameOrderDispatchUnknown } from './same-order-continuation-policy';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
-import { engineCallAuthorityDigest, readEngineCallResult } from './order-meter';
+import { engineCallAuthorityDigest, hasEngineCallClaim, readEngineCallPending, readEngineCallResult } from './order-meter';
 import type { EnginePrivateStorage } from './private-storage';
 import type { EngineReaderContext } from './reader';
 import { engineResponseText } from './provider-plans';
@@ -72,13 +72,19 @@ export async function admitEngineBookEvidence(db: PrismaClient, storage: EngineP
     }
     return saved.result;
   };
-  return replayEngineRecordedBook(context, { readJson, result }, { db, storage });
+  // dispatch-unknown-spent/v1: the recorded unknown review is admitted only while its claim stands alone (no provider id, no result).
+  const unknownOutcome = async (step: string, wireSha256: string) => {
+    if (!await hasEngineCallClaim(db, context.order.id, step) || await readEngineCallResult(db, checkpoint.authority, step) ||
+        await readEngineCallPending(db, checkpoint.authority, step, wireSha256)) engineSiteFail('engine_readmission_call_missing');
+  };
+  return replayEngineRecordedBook(context, { readJson, result, unknownOutcome }, { db, storage });
 }
 
 /** The same provider-free producer/raw-review/identity/narration replay for private DB books and
  * explicit local test journals. It neither grants a paid Order nor substitutes a database privacy check. */
 export async function replayEngineRecordedBook(context: Pick<EngineReaderContext, 'checkpoint' | 'snapshot' | 'book'>,
-  evidence: { readJson: (id: string) => Promise<any>; result: (step: string) => Promise<EngineProviderResult> },
+  evidence: { readJson: (id: string) => Promise<any>; result: (step: string) => Promise<EngineProviderResult>;
+    unknownOutcome?: (step: string, wireSha256: string) => Promise<void> },
   privatePhoto?: { db: PrismaClient; storage: EnginePrivateStorage },initialPreparation?:AdmittedEngineInitialPreparation,childBindingPreparation?:AdmittedEngineChildBindingPreparation,locationsRepairPreparation?:AdmittedEngineLocationRepairPreparation,locationsV2RepairPreparation?:AdmittedEngineLocationV2RepairPreparation,entitiesContinuation?:LocalEntitiesPreparation) {
   const checkpoint = structuredClone(context.checkpoint);
   const cover = checkpoint.authority.coverContinuation;
@@ -121,6 +127,15 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       plan.revalidate?.(); const c = checkpoint.calls[plan.call.step];
       if (!plan.admitSaved || canonicalHash(plan.wire) !== plan.call.wireSha256 || c?.wireSha256 !== plan.call.wireSha256)
         engineSiteFail('engine_readmission_wire_changed');
+      // dispatch-unknown-spent/v1: the recorded unknown review replays exactly as the worker raises it (its `_qa2` repeat follows); the
+      // checkpoint call must still be the record's prepared, unsettled claim, and the evidence source must confirm it stands alone.
+      const unknown = sameOrderDispatchUnknown(checkpoint.authority.sameOrderContinuations, plan.call.step);
+      if (unknown && unknown.wireSha256 === plan.call.wireSha256) {
+        if (c.settled || c.pendingId || c.resultAssetId || !c.preparedBeforeClaim || c.requestAssetId !== unknown.requestAssetId ||
+            plan.call.maximumMicroUsd !== unknown.reserveMicroUsd || !evidence.unknownOutcome) engineSiteFail('engine_readmission_call_missing');
+        await evidence.unknownOutcome(plan.call.step, plan.call.wireSha256);
+        throw engineDispatchUnknownSpent();
+      }
       const answer = await result(plan.call.step);
       // The recorded spent, output-cut bound repair replays as its own saved failure, exactly as the worker does (engineRecordedBoundCut).
       if (engineRecordedBoundCut(checkpoint.authority, plan.call.step, plan.call.wireSha256, answer.usable !== false, answer))

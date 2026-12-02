@@ -15,7 +15,9 @@ export const sameOrderContinuationKey = (orderId: string, generation: number) =>
  * with a typed population supplement (storyboard-population-supplement/v1) bound to that held board and review, never on its own. */
 export const SAME_ORDER_PARENT_HOLDS = ['engine_storyboard_packet_limit', 'engine_storyboard_preparation_refused', 'engine_storyboard_held',
   /** Only with a typed bound departure correction (storyboard-terminal-departure/v1) bound to the spent, output-cut bound repair. */
-  'engine_worker_saved_result_unusable'] as const;
+  'engine_worker_saved_result_unusable',
+  /** Only with a typed dispatch-unknown record (dispatch-unknown-spent/v1) bound to the one claimed page review whose outcome is unknowable. */
+  'engine_worker_dispatch_outcome_unknown'] as const;
 export type SameOrderParentHold = (typeof SAME_ORDER_PARENT_HOLDS)[number];
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -29,19 +31,35 @@ export const boundDepartureSchema = z.object({ version: z.literal('storyboard-te
   failedRepairWireSha256: digest, ref: z.string().regex(/^p[1-9]\d?:transition:[a-z][a-z0-9_]{0,49}$/), entityId: z.string().regex(/^[a-z][a-z0-9_]{0,49}$/),
   pageNumber: z.number().int().min(1).max(24), quote: z.string().min(1).max(400) }).strict()
   .refine(r => r.ref === `p${r.pageNumber}:transition:${r.entityId}`, 'bound_departure_ref');
-const supplementMatchesHold = (b: { parentHold: string; populationSupplement?: unknown; boundDeparture?: unknown }) =>
+/**
+ * dispatch-unknown-spent/v1 (order cmx64vmh, 12/02): ONE page review was claimed (its reserve debited) and its invocation was cut before a
+ * provider id or result was recorded, so whether the provider charged it is unknowable. Shape only; the activation binds it under the
+ * Order lock to the exact claim row, checkpoint call and request asset. The meter carries its FULL reserve exactly once (never zero, never
+ * a synthetic result); the step and its original dispatch stay consumed; the page's existing exact-wire `_qa2` slot asks the review once.
+ */
+export const DISPATCH_UNKNOWN_SPENT = 'dispatch-unknown-spent/v1' as const;
+export const dispatchUnknownSchema = z.object({ version: z.literal(DISPATCH_UNKNOWN_SPENT),
+  step: z.string().regex(/^page_[0-8]_[012]_qa$/), wireSha256: digest, claimPayloadHash: digest,
+  reserveMicroUsd: z.number().int().positive().max(12_000_000), requestAssetId: z.string().regex(/^[A-Za-z0-9_-]{8,80}$/) }).strict();
+export type DispatchUnknownRecord = z.infer<typeof dispatchUnknownSchema>;
+const supplementMatchesHold = (b: { parentHold: string; populationSupplement?: unknown; boundDeparture?: unknown; dispatchUnknown?: unknown;
+  ownedSteps?: readonly string[] }) =>
   (b.parentHold === 'engine_storyboard_held') === (b.populationSupplement !== undefined) &&
-  (b.parentHold === 'engine_worker_saved_result_unusable') === (b.boundDeparture !== undefined);
+  (b.parentHold === 'engine_worker_saved_result_unusable') === (b.boundDeparture !== undefined) &&
+  (b.parentHold === 'engine_worker_dispatch_outcome_unknown') === (b.dispatchUnknown !== undefined) &&
+  // A storyboard parent owns at most 40 steps; only a native (page-stage) dispatch-unknown parent carries more, up to the budget's slots.
+  (b.dispatchUnknown !== undefined || (b.ownedSteps?.length ?? 0) <= 40);
 const sameOrderContinuationBindingObject = z.object({
   version: z.literal(SAME_ORDER_CONTINUATION), generation: z.number().int().min(1).max(20),
   parentAuthoritySha256: digest, parentCheckpointSha256: digest, parentLedgerSha256: digest, originalPaymentSha256: digest,
   parentHold: z.enum(SAME_ORDER_PARENT_HOLDS),
   // May be EMPTY: a generation whose deployment hit another deterministic pre-claim hold bought nothing; its successor then owns no new
   // step and pins exactly the same ledger (every prior paid call stays with its buyer).
-  ownedSteps: z.array(step).max(40).refine(s => s.every((v, i) => i === 0 || s[i - 1] < v), 'sorted_unique'),
+  ownedSteps: z.array(step).max(160).refine(s => s.every((v, i) => i === 0 || s[i - 1] < v), 'sorted_unique'),
   activatedAt: z.number().int().positive(),
   populationSupplement: populationSupplementSchema.optional(),
   boundDeparture: boundDepartureSchema.optional(),
+  dispatchUnknown: dispatchUnknownSchema.optional(),
 }).strict();
 export const sameOrderContinuationBindingSchema = sameOrderContinuationBindingObject.refine(supplementMatchesHold, 'population_supplement_hold');
 export type SameOrderContinuationBinding = z.infer<typeof sameOrderContinuationBindingSchema>;
@@ -65,3 +83,6 @@ export const sameOrderOwner = (chain: readonly SameOrderContinuationBinding[] | 
  */
 export const sameOrderBoundDepartureFailedWire = (chain: readonly SameOrderContinuationBinding[] | undefined, step: string) =>
   step === 'prep_child_bound_repair' ? chain?.find(b => b.parentHold === 'engine_worker_saved_result_unusable' && b.boundDeparture)?.boundDeparture?.failedRepairWireSha256 : undefined;
+/** dispatch-unknown-spent/v1: the record a chain binding holds for exactly this claimed step, or undefined. */
+export const sameOrderDispatchUnknown = (chain: readonly SameOrderContinuationBinding[] | undefined, step: string) =>
+  chain?.find(b => b.parentHold === 'engine_worker_dispatch_outcome_unknown' && b.dispatchUnknown?.step === step)?.dispatchUnknown;

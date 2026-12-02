@@ -476,6 +476,104 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
     await reserveEngineCall(s.db, { authority: gen6.authority, call: { step: 'prep_child_bound_repair_review', wireSha256: '4'.repeat(64),
       maximumMicroUsd: slot('prep_child_bound_repair_review').maximumMicroUsd } });
   }, 120_000);
+  it('dispatch-unknown-spent/v1 on the durable path: a page review cut between its claim and its provider id carries its reserve once and is repeated once, exactly, under its _qa2', async () => {
+    const s = await heldChainParent();
+    await s.activateChain();
+    const carried = async (runtime: EngineRuntime) => {
+      await runtime.call(prepareEngineResponse(runtime.checkpoint.storyboardRepairParentAuthority!, 'initial_storyboard', BOARD_BODY, x => x, s.ports));
+      for (const step of REPAIR_TAIL) await runtime.call(prepareEngineResponse(runtime.checkpoint.sameOrderParentAuthorities![0], step, BOARD_BODY, x => x, s.ports));
+    };
+    const REVIEW = 'page_1_0_qa', RETRY = 'page_1_0_qa2';
+    // Generation 5 settles one native call, then claims the page review and loses its invocation between the claim and any provider I/O
+    // (the live cmx64vmh shape): the next invocation can only park it as engine_worker_dispatch_outcome_unknown.
+    const controller = new AbortController();
+    const cutReview = (runtime: EngineRuntime) => {
+      const plan = prepareEngineResponse(runtime.checkpoint.authority, REVIEW, BOARD_BODY, x => x, s.ports);
+      return { ...plan, async execute(pending: string | undefined, signal: AbortSignal, assertDispatch: () => Promise<void>) {
+        const transact = s.db.$transaction;
+        // Lose the invocation right after the claim commits (before the post-claim fence and any provider I/O).
+        const claimed = async () => !!await s.db.atomicOperationReceipt.findUnique({ where: { operationKey: `engine-site/v1/${orderId}/call/${REVIEW}/claim` } });
+        s.db.$transaction = ((...args: unknown[]) => Promise.resolve(Reflect.apply(transact, s.db, args))
+          .then(async value => { if (await claimed()) controller.abort(); return value; })) as typeof transact;
+        try { await assertDispatch(); } finally { s.db.$transaction = transact; }
+        return plan.execute(pending, signal, async () => {});
+      } };
+    };
+    const gen5Recipe = (cut: boolean) => async (runtime: EngineRuntime) => {
+      await carried(runtime); await runtime.advance('native');
+      await runtime.call(prepareEngineResponse(runtime.checkpoint.authority, 'prep_child_bound_review', BOARD_BODY, x => x, s.ports));
+      await runtime.call(cut ? cutReview(runtime) : prepareEngineResponse(runtime.checkpoint.authority, REVIEW, BOARD_BODY, x => x, s.ports));
+    };
+    await s.drive(s.reading, () => !!s.admitted());
+    const postedBefore = s.posts.editor;
+    const untilHeld = async (recipe: (runtime: EngineRuntime) => Promise<void>, signal?: AbortSignal) => {
+      let result: Awaited<ReturnType<typeof runEngineDurableInvocation>> | undefined;
+      for (let hop = 0; hop < 16; hop++) {
+        result = await runEngineDurableInvocation(s.db, orderId, { storage: s.storage, executor: 'chunk', recipe, assertAdmission: async () => {}, signal });
+        if (result.kind === 'held') break;
+      }
+      return result;
+    };
+    expect(await untilHeld(gen5Recipe(true), controller.signal)).toMatchObject({ kind: 'held', code: 'engine_worker_cancelled', operatorParked: false });
+    expect(await untilHeld(gen5Recipe(false))).toMatchObject({ kind: 'held', code: 'engine_worker_dispatch_outcome_unknown', operatorParked: true });
+    const gen5 = await s.checkpoint(), call = gen5.calls[REVIEW];
+    expect(call).toMatchObject({ preparedBeforeClaim: true, settled: false });
+    expect(call.pendingId).toBeUndefined();
+    expect(gen5.recovery?.resumePhase).toBe('native');
+    expect(s.posts.editor - postedBefore).toBe(1); // only prep_child_bound_review reached the provider; the review never did
+    expect(await inspectEngineOrderMeter(s.db, gen5.authority)).toMatchObject({ pendingCalls: 1, blocked: true });
+
+    const rows = await s.ledger(), claimRow = rows.find(r => r.operationKey.endsWith(`/call/${REVIEW}/claim`))!;
+    const claim = (claimRow.result as { value: { wireSha256: string; maximumMicroUsd: number } }).value;
+    const record = { version: 'dispatch-unknown-spent/v1', step: REVIEW, wireSha256: claim.wireSha256, claimPayloadHash: claimRow.payloadHash,
+      reserveMicroUsd: claim.maximumMicroUsd, requestAssetId: call.requestAssetId };
+    const parentSteps = Object.keys(gen5.calls).filter(step => step !== REVIEW).sort();
+    const grant2 = { ...s.grant, generation: 2, sourceRevision: '8'.repeat(40), expectedDeliveryFence: await s.fence(), parentSteps,
+      parentHold: 'engine_worker_dispatch_outcome_unknown' as const, ownedSteps: [REVIEW, 'prep_child_bound_review'], dispatchUnknown: record,
+      parentAuthoritySha256: authorityDigest(gen5.authority), parentCheckpointSha256: canonicalHash(gen5), parentLedgerSha256: storyContinuationLedgerPin(rows) };
+    s.deploy({ ...s.spanPolicy, sourceRevision: '8'.repeat(40) }, 'dpl_syntheticUnknown');
+    // Refusals before any record: no typed record; a record naming another claim payload, reserve or request; a pending provider id.
+    for (const bad of [{ dispatchUnknown: undefined }, { dispatchUnknown: { ...record, claimPayloadHash: '1'.repeat(64) } },
+      { dispatchUnknown: { ...record, reserveMicroUsd: record.reserveMicroUsd + 1 } },
+      { dispatchUnknown: { ...record, requestAssetId: '00000000-0000-4000-8000-000000000000' } }]) {
+      s.configureChain({ ...grant2, ...bad });
+      await expect(s.activateChain()).rejects.toThrow();
+    }
+    expect(await readSameOrderContinuationRecord(s.db, orderId, 2)).toBeNull();
+    s.configureChain(grant2);
+    await s.activateChain();
+    const gen6 = await s.checkpoint(), slot = (id: string) => gen6.authority.budget.steps.find(x => x.id === id)!;
+    expect(gen6.authority.sameOrderContinuations?.[1]).toMatchObject({ parentHold: 'engine_worker_dispatch_outcome_unknown', dispatchUnknown: record });
+    const meter = await inspectEngineOrderMeter(s.db, gen6.authority);
+    // The unknown review carries its whole reserve exactly once (never a known estimate), it is neither pending nor blocking.
+    expect(meter).toMatchObject({ pendingCalls: 0, unknownCalls: 0, blocked: false, logicalCalls: parentSteps.length + 1 });
+    expect(meter.accountedMicroUsd - meter.knownEstimateMicroUsd).toBe(record.reserveMicroUsd);
+    // The original step is never reserved again; a _qa2 on any other wire is refused by the meter.
+    await expect(reserveEngineCall(s.db, { authority: gen6.authority, call: { step: REVIEW, wireSha256: record.wireSha256,
+      maximumMicroUsd: record.reserveMicroUsd } })).rejects.toThrow();
+    await expect(reserveEngineCall(s.db, { authority: gen6.authority, call: { step: RETRY, wireSha256: '5'.repeat(64),
+      maximumMicroUsd: slot(RETRY).maximumMicroUsd } })).rejects.toThrow('engine_dispatch_unknown_retry_unbound');
+
+    // The successor replays every carried call with zero posts; the recorded review raises the typed unknown outcome; its _qa2 repeats the
+    // exact wire once (one POST), and nothing else is re-sent.
+    await s.drive(s.reading, () => !!s.admitted());
+    let codes: unknown[] = [];
+    const posted = s.posts.editor;
+    await s.drive(async runtime => {
+      await carried(runtime); await runtime.advance('native');
+      const parent = runtime.checkpoint.sameOrderParentAuthorities![1];
+      await runtime.call(prepareEngineResponse(parent, 'prep_child_bound_review', BOARD_BODY, x => x, s.ports));
+      const review = prepareEngineResponse(parent, REVIEW, BOARD_BODY, x => x, s.ports);
+      try { await runtime.call(review); } catch (error) { codes = engineErrorChain(error).map(e => (e as { code?: unknown }).code); }
+      await runtime.call({ ...review, call: { ...review.call, step: RETRY, maximumMicroUsd: slot(RETRY).maximumMicroUsd } });
+    }, () => false);
+    expect(codes).toEqual(['engine_worker_saved_result_unusable', 'engine_dispatch_outcome_unknown_spent']);
+    expect(s.posts.editor - posted).toBe(1);
+    const after = await inspectEngineOrderMeter(s.db, gen6.authority);
+    expect(after).toMatchObject({ pendingCalls: 0, blocked: false, logicalCalls: parentSteps.length + 2 });
+    expect(after.accountedMicroUsd - after.knownEstimateMicroUsd).toBe(record.reserveMicroUsd);
+    expect((await readEngineCallResult(s.db, gen6.authority, RETRY))?.completed).toBe(true);
+  }, 180_000);
   it('two concurrent activations publish exactly one generation; a retry returns the same successor', async () => {
     const s = await heldChainParent();
     const [a, b] = await Promise.allSettled([s.activateChain(), s.activateChain()]);
