@@ -21,6 +21,7 @@ import { pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-p
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep } from './story-comparison-retry-policy';
 import { ENGINE_NARRATION_TRANSIENT, NARRATION_RETRY_POLICY, isNarrationPageStep, narrationTransientEvidence } from './narration-retry-policy';
 import { qaFrameSweepRebasedAuthorityMatches } from './qa-frame-sweep-record';
+import { sameOrderBoundDepartureFailedWire } from './same-order-continuation-policy';
 import { qaFrameRepairRebasedAuthorityMatches } from './qa-frame-repair-record';
 import { QA_FRAME_SWEEP_REVIEW_FILTERED, qaFrameSweepFilteredResponse, qaFrameSweepFirstReview } from './qa-frame-sweep-policy';
 import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
@@ -326,6 +327,17 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       if (isCarriedEngineCall(authority, step)) {
         const changed = carriedHistoryError(authority);
         if (!prior?.settled || !prior.resultAssetId || !plan.admitSaved) engineSiteFail(changed);
+        // storyboard-terminal-departure/v1: the ONE spent bound repair a chain record names (its exact wire) replays as its own saved output
+        // cut, verified from its settlement and receipt; it is never re-bought. Every other carried failure keeps the history stop.
+        if (sameOrderBoundDepartureFailedWire(authority.sameOrderContinuations, step) === wireSha256) {
+          const recorded = await readEngineCallResult(db, authority, step);
+          if (!recorded || recorded.completed || recorded.wireSha256 !== wireSha256 || recorded.privateResultAssetId !== prior.resultAssetId ||
+              recorded.estimatedMicroUsd === null) engineSiteFail(changed);
+          const saved = await readJson(prior.resultAssetId);
+          if (valueHash(saved) !== recorded.receiptSha256 || saved.wireSha256 !== wireSha256 || saved.completed !== false ||
+              saved.result?.usable !== false || saved.result.responsesOutputLimit !== true) engineSiteFail(changed);
+          throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result);
+        }
         const result = await runtime.result(step);
         if (!result.usable) engineSiteFail(changed);
         await plan.admitSaved(result);

@@ -167,3 +167,48 @@ describe('whole-book local sequence state', () => {
     expect(validateBookSequence(sequence, input)).toEqual(sequence);
   });
 });
+
+describe('storyboard-terminal-departure/v1 (opt-in compile option; the static schema is unchanged)', () => {
+  /** page 3 (terminal): the driver (supporting character) leaves the hut; it is not drawn on that page. */
+  const departing = (mutate?: (s: any, input: any) => void) => {
+    const { sequence, input } = fixture(), s = structuredClone(sequence) as any;
+    s.pages[2].states.find((x: any) => x.entityId === 'driver').value = { relation: 'departed', targetId: null };
+    s.pages[2].transitions = [{ entityId: 'driver', from: { relation: 'inside', targetId: 'hut' }, to: { relation: 'departed', targetId: null }, evidence: 'She comes outside.' }];
+    s.pages[2].visibleCastIds = ['child', 'companion'];
+    input.plan.continuity!.pages[3].visibleEntityIds = ['hut'];
+    mutate?.(s, input);
+    return () => validateBookSequence(s, input, { terminalDeparture: true });
+  };
+  it('the static schema and the default validator never accept departed', () => {
+    const { sequence } = fixture(), s = structuredClone(sequence) as any;
+    s.pages[2].states.find((x: any) => x.entityId === 'driver').value = { relation: 'departed', targetId: null };
+    expect(bookSequenceSchema.safeParse(s).success).toBe(false);
+    const { input } = fixture();
+    expect(() => validateBookSequence(s, input)).toThrow();
+    expect(() => validateBookSequence(fixture().sequence, fixture().input, { terminalDeparture: 1 as never })).toThrow('book_sequence_departure_policy');
+  });
+  it('admits a destination-less departure of a supporting character, off-frame, on the terminal page, cited on that page', () => {
+    expect(departing()().pages[2].states.find(x => x.entityId === 'driver')!.value).toEqual({ relation: 'departed', targetId: null });
+  });
+  it('refuses a departure that is drawn, not terminal, not a supporting character, without an established origin, or targeted', () => {
+    expect(departing((s) => { s.pages[2].visibleCastIds = ['child', 'companion', 'driver']; })).toThrow();
+    expect(departing((s, input) => { input.plan.continuity.pages[3].visibleEntityIds = ['hut', 'driver']; })).toThrow(); // cast binding refuses first
+    expect(departing((s, input) => { s.pages[1].states.find((x: any) => x.entityId === 'driver').value = { relation: 'departed', targetId: null };
+      s.pages[1].transitions = [{ entityId: 'driver', from: { relation: 'inside', targetId: 'hut' }, to: { relation: 'departed', targetId: null }, evidence: 'He waits outside.' }];
+      s.pages[1].visibleCastIds = ['child', 'companion']; s.pages[2].transitions = [];
+      s.pages[2].states.find((x: any) => x.entityId === 'driver').value = { relation: 'departed', targetId: null }; input.plan.continuity!.pages[2].visibleEntityIds = ['hut']; }))
+      .toThrow('book_sequence_departure_scope');
+    expect(departing((s, input) => { input.plan.continuity.entities.find((e: any) => e.id === 'driver').kind = 'prop';
+      s.pages.forEach((page: any) => { page.visibleCastIds = ['child', 'companion']; }); input.plan.continuity.pages.forEach((page: any) => { page.visibleEntityIds = ['hut']; }); }))
+      .toThrow('book_sequence_departure_scope');
+    expect(departing((s) => { s.pages[2].states.find((x: any) => x.entityId === 'companion').value = { relation: 'beside', targetId: 'driver' };
+      s.pages[2].transitions.push({ entityId: 'companion', from: { relation: 'beside', targetId: 'child' }, to: { relation: 'beside', targetId: 'driver' }, evidence: 'She comes outside.' }); }))
+      .toThrow('book_sequence_departed_target');
+    expect(departing((s) => { s.pages[2].states.find((x: any) => x.entityId === 'driver').value = { relation: 'departed', targetId: 'hut' };
+      s.pages[2].transitions[0].to = { relation: 'departed', targetId: 'hut' }; })).toThrow('book_sequence_departure_scope');
+    expect(departing((s) => { s.pages[2].transitions[0].evidence = 'Not on this page.'; })).toThrow('book_sequence_transition_evidence');
+    // A reset to unestablished stays refused under the option.
+    expect(departing((s) => { s.pages[2].states.find((x: any) => x.entityId === 'driver').value = { relation: 'unestablished', targetId: null };
+      s.pages[2].transitions[0].to = { relation: 'unestablished', targetId: null }; })).toThrow('book_sequence_state_reset');
+  });
+});

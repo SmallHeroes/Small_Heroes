@@ -37,6 +37,7 @@ import { activateEngineStoryboardContinuation, storyboardHoldMatches } from '../
 import { STORYBOARD_CONTINUATION, STORYBOARD_PARENT_HOLD } from '../storyboard-continuation-policy';
 import { readStoryboardContinuationRecord } from '../storyboard-continuation-record';
 import { prepareEngineResponse } from '../provider-plans';
+import { engineErrorChain } from '../failure-diagnosis';
 import { activateEngineStoryboardRepairContinuation, storyboardRepairHoldMatches } from '../storyboard-repair-continuation';
 import { STORYBOARD_REPAIR_CONTINUATION, STORYBOARD_REPAIR_PARENT_HOLD } from '../storyboard-repair-continuation-policy';
 import { readStoryboardRepairContinuationRecord } from '../storyboard-repair-continuation-record';
@@ -126,6 +127,9 @@ async function heldRepairParent() {
       output = packet.manuscript ? { packetDigest, summary: 'Synthetic final-only reading with no findings.', findings: [] }
         : { packetDigest, summary: 'Synthetic comparison reading.', findings: [] };
     } else { posts.editor++; if (body.text.format.name === 'synthetic_board') output = {}; }
+    // A known output cut (charged, incomplete): the shape the live bound repair returned.
+    if (body.text.format.name === 'synthetic_cutoff') return json({ id: `resp_synthetic_${responses++}`, status: 'incomplete', error: null, model: 'gpt-6.1-sol',
+      service_tier: 'default', incomplete_details: { reason: 'max_output_tokens' }, max_output_tokens: body.max_output_tokens, usage: { input_tokens: 100, output_tokens: 2000 } });
     return json({ id: `resp_synthetic_${responses++}`, model: 'gpt-6.1-sol', service_tier: 'default', status: 'completed',
       usage: { input_tokens: 100, output_tokens: 100 }, output_text: JSON.stringify(output) });
   });
@@ -420,6 +424,58 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
     const claim = await s.db.atomicOperationReceipt.findUnique({ where: { operationKey: `engine-site/v1/${orderId}/call/initial_storyboard_repair_2_review/claim` } });
     expect((claim!.result as { value: { authoritySha256: string } }).value.authoritySha256).toBe(authorityDigest(after.authority));
   });
+  it('storyboard-terminal-departure/v1 on the durable path: the spent output-cut bound repair is covered only by its record, replays as its own cut and is never re-bought', async () => {
+    const s = await heldChainParent();
+    await s.activateChain();
+    const CUTOFF = { ...BOARD_BODY, text: { format: { ...BOARD_BODY.text.format, name: 'synthetic_cutoff' } } };
+    const carried = async (runtime: EngineRuntime) => {
+      await runtime.call(prepareEngineResponse(runtime.checkpoint.storyboardRepairParentAuthority!, 'initial_storyboard', BOARD_BODY, x => x, s.ports));
+      for (const step of REPAIR_TAIL) await runtime.call(prepareEngineResponse(runtime.checkpoint.sameOrderParentAuthorities![0], step, BOARD_BODY, x => x, s.ports));
+    };
+    // Generation 5 buys the bound repair; the provider cuts it at its output limit (charged, unusable); the worker parks it.
+    await s.drive(async runtime => { await carried(runtime);
+      await runtime.call(prepareEngineResponse(runtime.checkpoint.authority, 'prep_child_bound_repair', CUTOFF, x => x, s.ports)); }, () => false);
+    const gen5 = await s.park('engine_worker_saved_result_unusable');
+    const steps = Object.keys(gen5.calls).sort(), failedWire = gen5.calls.prep_child_bound_repair.wireSha256;
+    expect(gen5.calls.prep_child_bound_repair).toMatchObject({ settled: true });
+    expect(await inspectEngineOrderMeter(s.db, gen5.authority)).toMatchObject({ failedCalls: 1, blocked: true });
+    const record = { version: 'storyboard-terminal-departure/v1', boundStoryboardDigest: 'a'.repeat(64), boundReviewDigest: 'b'.repeat(64),
+      failedRepairWireSha256: failedWire, ref: 'p8:transition:gull', entityId: 'gull', pageNumber: 8, quote: 'A synthetic departure sentence.' };
+    const grant2 = { ...s.grant, generation: 2, sourceRevision: '7'.repeat(40), expectedDeliveryFence: await s.fence(), parentSteps: steps,
+      parentHold: 'engine_worker_saved_result_unusable' as const, ownedSteps: ['prep_child_bound_repair'], boundDeparture: record,
+      parentAuthoritySha256: authorityDigest(gen5.authority), parentCheckpointSha256: canonicalHash(gen5), parentLedgerSha256: storyContinuationLedgerPin(await s.ledger()) };
+    s.deploy({ ...s.spanPolicy, sourceRevision: '7'.repeat(40) }, 'dpl_syntheticDeparture');
+    // Without the record the hold is not continuable; a record naming another wire does not cover the failure (activation refuses).
+    s.configureChain({ ...grant2, boundDeparture: undefined });
+    await expect(s.activateChain()).rejects.toThrow();
+    s.configureChain({ ...grant2, boundDeparture: { ...record, failedRepairWireSha256: '9'.repeat(64) } });
+    await expect(s.activateChain()).rejects.toThrow('engine_same_order_continuation_budget');
+    expect(await readSameOrderContinuationRecord(s.db, orderId, 2)).toBeNull();
+    s.configureChain(grant2);
+    const posted = { ...s.posts };
+    await s.activateChain();
+    const gen6 = await s.checkpoint();
+    expect(gen6.authority.sameOrderContinuations?.[1]).toMatchObject({ parentHold: 'engine_worker_saved_result_unusable', boundDeparture: record });
+    expect(await inspectEngineOrderMeter(s.db, gen6.authority)).toMatchObject({ failedCalls: 1, blocked: false, pendingCalls: 0 });
+    // The spent repair is never reserved again; the unused review slot is the successor's own; the parent is closed.
+    const slot = (id: string) => gen6.authority.budget.steps.find(x => x.id === id)!;
+    await expect(reserveEngineCall(s.db, { authority: gen6.authority, call: { step: 'prep_child_bound_repair', wireSha256: failedWire,
+      maximumMicroUsd: slot('prep_child_bound_repair').maximumMicroUsd } })).rejects.toThrow();
+    await expect(reserveEngineCall(s.db, { authority: gen5.authority, call: { step: 'prep_child_bound_repair_review', wireSha256: '4'.repeat(64),
+      maximumMicroUsd: slot('prep_child_bound_repair_review').maximumMicroUsd } })).rejects.toThrow('engine_same_order_continuation_parent_closed');
+    // On the real durable path the carried cut replays as its own saved output cut (no post); any other carried failure keeps its stop.
+    let codes: unknown[] = [];
+    await s.drive(s.reading, () => !!s.admitted());
+    await s.drive(async runtime => { await carried(runtime);
+      try { await runtime.call(prepareEngineResponse(runtime.checkpoint.sameOrderParentAuthorities![1], 'prep_child_bound_repair', CUTOFF, x => x, s.ports)); }
+      catch (error) { codes = engineErrorChain(error).map(e => (e as { code?: unknown }).code); }
+      throw Error('synthetic_stop_after_carried');
+    }, () => false);
+    expect(codes).toEqual(['engine_worker_saved_result_unusable', 'engine_responses_output_limit']);
+    expect({ ...s.posts }).toEqual(posted);
+    await reserveEngineCall(s.db, { authority: gen6.authority, call: { step: 'prep_child_bound_repair_review', wireSha256: '4'.repeat(64),
+      maximumMicroUsd: slot('prep_child_bound_repair_review').maximumMicroUsd } });
+  }, 120_000);
   it('two concurrent activations publish exactly one generation; a retry returns the same successor', async () => {
     const s = await heldChainParent();
     const [a, b] = await Promise.allSettled([s.activateChain(), s.activateChain()]);

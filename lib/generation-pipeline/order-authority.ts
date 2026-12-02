@@ -25,7 +25,9 @@ export async function executeQaQualityContinuationCas(tx: Pick<Prisma.Transactio
     /** Only the storyboard-repair successor, after its own exact parent-hold checks (storyboard-repair-continuation.ts). */
     'engine_storyboard_packet_limit' |
     /** Only the generic same-order successor WITH a typed population supplement of that held board (same-order-continuation-policy.ts). */
-    'engine_storyboard_held';
+    'engine_storyboard_held' |
+    /** Only the generic same-order successor WITH a typed bound departure of that spent, output-cut bound repair. */
+    'engine_worker_saved_result_unusable';
 }) {
   const updated = await tx.order.updateMany({
     where: {

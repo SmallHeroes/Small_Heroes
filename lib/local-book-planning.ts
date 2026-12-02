@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { BOOK_SEQUENCE_VERSION, BOOK_SEQUENCE_ROLES, bookSequenceSchema, validateBookSequence } from './local-book-sequence';
+import { BOOK_SEQUENCE_VERSION, BOOK_SEQUENCE_ROLES, bookSequenceSchema, bookSequenceDepartedRelation, validateBookSequence } from './local-book-sequence';
 import { previewPlanV2Schema, ownedPreviewPlanSchema, previewSha, previewStoryEvidence, validatePreviewPlan, type previewStory } from './local-story-preview';
 import { PREVIEW_FRAMING_RULES, validatePreviewContinuity } from './local-preview-quality';
 
@@ -37,6 +37,11 @@ export const wholeBookDraftSchema = z.object({
   }).strict(),
 }).strict();
 export const ownedWholeBookDraftSchema = wholeBookDraftSchema.extend({ plan: ownedPreviewPlanSchema });
+// storyboard-terminal-departure/v1 (compile option only): the same drafts whose page transitions may also name `departed`. Never a planner schema.
+const departureSequence = wholeBookDraftSchema.shape.sequence.extend({ pages: z.array(sequencePage.omit({ states: true }).extend({
+  transitions: z.array(sequencePage.shape.transitions.element.extend({ to: bookSequenceDepartedRelation })).max(26) })).min(2).max(24) });
+const departureWholeBookDraftSchema = wholeBookDraftSchema.extend({ sequence: departureSequence });
+const ownedDepartureWholeBookDraftSchema = ownedWholeBookDraftSchema.extend({ sequence: departureSequence });
 
 export const WHOLE_BOOK_PLANNING_INSTRUCTION = `Before planning any individual illustration, read ALL pages and determine the complete causal journey.
 Return one object with plan and sequence. Plan retains the existing visual-plan schema, including cover0 and all body pages.
@@ -68,9 +73,11 @@ export function wholeBookPlanningInput(story: ReturnType<typeof previewStory>, c
     story: structuredClone(story), childAge, gender, companionDescription };
 }
 
-export function compileWholeBookDraft(raw: unknown, story: ReturnType<typeof previewStory>, actorOwnedAppearance = false) {
+export function compileWholeBookDraft(raw: unknown, story: ReturnType<typeof previewStory>, actorOwnedAppearance = false, options?: { terminalDeparture?: true }) {
   const { sourceSha, texts } = previewStoryEvidence(story);
-  const authored = actorOwnedAppearance ? ownedWholeBookDraftSchema.parse(raw) : wholeBookDraftSchema.parse(raw);
+  const departure = options?.terminalDeparture === true;
+  const authored = (departure ? (actorOwnedAppearance ? ownedDepartureWholeBookDraftSchema : departureWholeBookDraftSchema).parse(raw)
+    : actorOwnedAppearance ? ownedWholeBookDraftSchema.parse(raw) : wholeBookDraftSchema.parse(raw)) as z.infer<typeof ownedWholeBookDraftSchema> | z.infer<typeof wholeBookDraftSchema>;
   const draft = 'actorAppearance' in authored.plan
     ? { ...authored, plan: { ...authored.plan, wardrobe: authored.plan.actorAppearance.child.clothing.join('; ') } } : authored;
   const plan = validatePreviewPlan(draft.plan, texts.length - 1);
@@ -87,6 +94,6 @@ export function compileWholeBookDraft(raw: unknown, story: ReturnType<typeof pre
   });
   const sequence = validateBookSequence({ version: BOOK_SEQUENCE_VERSION, sourceSha,
     planSha: previewSha(planBytes), premise: draft.sequence.premise, mutableAttributes: draft.sequence.mutableAttributes, pages },
-  { story, planSha: previewSha(planBytes), plan });
+  { story, planSha: previewSha(planBytes), plan }, departure ? { terminalDeparture: true } : undefined);
   return { plan, sequence };
 }

@@ -29,7 +29,7 @@ import { storyboardContinuationKey } from './storyboard-continuation-policy';
 import { readStoryboardRepairContinuationRecord } from './storyboard-repair-continuation-record';
 import { storyboardRepairContinuationKey } from './storyboard-repair-continuation-policy';
 import { readSameOrderContinuationRecord } from './same-order-continuation-record';
-import { sameOrderContinuationKey, sameOrderOwner } from './same-order-continuation-policy';
+import { sameOrderBoundDepartureFailedWire, sameOrderContinuationKey, sameOrderOwner } from './same-order-continuation-policy';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
 import { landmarkReviewContinuationKey } from './landmark-review-continuation-policy';
 import { frameReviewContinuationKey, isFrameReviewSuccessorStep } from './frame-review-materiality';
@@ -280,7 +280,8 @@ const add = (left: number, right: number) => {
   return sum;
 };
 
-async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey?: string, nextCall?: EngineCall) {
+async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey?: string, nextCall?: EngineCall,
+  departureChain: EngineOrderAuthority['sameOrderContinuations'] = authority.sameOrderContinuations) {
   await requireAuthority(tx, authority);
   const rows = await tx.atomicOperationReceipt.findMany({
     where: { orderId: authority.orderId, kind: { in: [KINDS.claim, KINDS.result] } },
@@ -332,8 +333,11 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   if (continuation && (storyContinuationLedgerPin(historical) !== continuation.parentLedgerSha256 ||
       HISTORICAL_STORY_STEPS.some(step => !results.get(step)?.completed || results.get(step)?.estimatedMicroUsd === null ||
         !results.get(step)?.privateResultAssetId))) engineSiteFail('engine_story_continuation_parent_ledger_changed');
+  // A carried step must have completed, except the ONE spent, output-cut bound repair a chain record names by its exact wire (known cost, asset).
+  const spentCut = (step: string) => { const r = results.get(step), wire = sameOrderBoundDepartureFailedWire(departureChain, step);
+    return !!wire && !!r && r.wireSha256 === wire && !r.completed; };
   if (carried && (storyContinuationLedgerPin(carriedRows) !== carried.parentLedgerSha256 ||
-      carriedSteps.some(step => !results.get(step)?.completed || results.get(step)?.estimatedMicroUsd === null ||
+      carriedSteps.some(step => (!results.get(step)?.completed && !spentCut(step)) || results.get(step)?.estimatedMicroUsd === null ||
         !results.get(step)?.privateResultAssetId)))
     engineSiteFail(authority.landmarkReviewContinuation ? 'engine_landmark_review_continuation_parent_ledger_changed'
       : authority.coverContinuation ? 'engine_cover_continuation_parent_ledger_changed'
@@ -419,6 +423,12 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
     if (successor?.wireSha256 === result.wireSha256 &&
         (next || (outcome?.completed && outcome.estimatedMicroUsd !== null && outcome.privateResultAssetId))) coveredFailures++;
   }
+  // storyboard-terminal-departure/v1: the one spent, output-cut bound repair this authority's chain record names (exact wire, known cost, saved
+  // receipt) is a known debit the deterministic correction replaces; it is never re-bought. Any other failure still blocks.
+  for (const result of results.values()) {
+    const wire = sameOrderBoundDepartureFailedWire(departureChain, result.step);
+    if (wire && result.wireSha256 === wire && !result.completed && result.estimatedMicroUsd !== null && result.privateResultAssetId) coveredFailures++;
+  }
   const blocked = pendingCalls > 0 || unknownCalls > 0 || failedCalls > coveredFailures || overReservedCalls > 0 ||
     accountedMicroUsd > authority.budget.maximumMicroUsd || claims.size > authority.budget.maximumCalls;
   return { accountedMicroUsd, knownEstimateMicroUsd, pendingCalls, unknownCalls, failedCalls, overReservedCalls,
@@ -427,10 +437,13 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
 }
 
 /** All inspection remains order-scoped and under the same lock as reservations. */
-export async function inspectEngineOrderMeter(db: PrismaClient, input: EngineOrderAuthority) {
+/** `departureChain`: only the same-order activation passes its PLANNED successor's chain, to ask whether exactly its record would cover a
+ * spent, output-cut bound repair (the registered parent authority still anchors every other check); absent, the authority's own chain. */
+export async function inspectEngineOrderMeter(db: PrismaClient, input: EngineOrderAuthority,
+  options?: { departureChain: EngineOrderAuthority['sameOrderContinuations'] }) {
   const authority = engineOrderAuthoritySchema.parse(input);
   return db.$transaction(async tx => { await lockOrder(tx, authority.orderId);
-    const { nativeReviewReasks: _count, ...visible } = await snapshot(tx, authority); return visible; });
+    const { nativeReviewReasks: _count, ...visible } = await snapshot(tx, authority, undefined, undefined, options ? options.departureChain : authority.sameOrderContinuations); return visible; });
 }
 
 /**

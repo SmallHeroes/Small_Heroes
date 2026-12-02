@@ -154,6 +154,8 @@ function knownIds(draft: unknown) {
 const evidenceOf = (v: unknown) => object(v) ? (typeof v.evidence === 'string' ? v.evidence : typeof v.storyEvidence === 'string' ? v.storyEvidence : null) : null;
 /** A quote as a span: whitespace runs are one space, so a re-spaced or re-broken held quote is the same span. */
 const span = (v: unknown) => evidenceOf(v)?.replace(/\s+/g, ' ').trim() || null;
+/** A transition entry that departs with no destination (storyboard-terminal-departure/v1). */
+const departureOf = (v: unknown) => object(v) && object(v.to) && v.to.relation === 'departed' && v.to.targetId === null;
 /** What a primary mask compares: its entries (or value), restricted to the mask's own fields; a population is the set of its kind keys. */
 const targetValue = (draft: unknown, mask: BoundRepairMask) => selected(draft, mask).map(e => !mask.fields || !object(e) ? e
   : Object.fromEntries(mask.fields.map(k => [k, k === 'population' && Array.isArray(e[k])
@@ -184,6 +186,9 @@ export function assertBoundRepairScope(scope: BoundRepairScope, parentDraft: unk
       // A kept claim must cite more than the held quote (re-citing it or a part of it repairs nothing, whatever the claim now asserts).
       for (const entry of after) {
         const quote = span(entry);
+        // storyboard-terminal-departure/v1: a departure (no destination) is proven by exactly the held departure sentence of the SAME entry
+        // (the mask's entity); it is the destination, not the quote, that was unsupported. Only a compiled departure reaches here.
+        if (quote && departureOf(entry) && held.includes(quote)) continue;
         if (quote && held.some(h => h.includes(quote))) fail('bound_repair_unproven_claim');
       }
     }

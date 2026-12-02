@@ -14,6 +14,7 @@ import { assertExistingChildAppearance, assertExistingChildClothing, existingChi
 
 import { z } from 'zod';
 import { personalCompanionVisual } from './personal-companions';
+import { BOOK_SEQUENCE_TERMINAL_DEPARTURE } from '../local-book-sequence';
 import { compileWholeBookDraft, wholeBookDraftSchema, ownedWholeBookDraftSchema, wholeBookPlanningInput, WHOLE_BOOK_PLANNING_INSTRUCTION } from '../local-book-planning';
 import { previewTextPages, previewStoryEvidence, previewSha, previewPagePrompt, selectedDraftQaContext } from '../local-story-preview';
 import { sequencePageState, sequenceRenderPrompt } from '../local-book-sequence';
@@ -112,6 +113,8 @@ type BookData = {
    * ranges used, typed. Absent whenever every quote is one sentence, so such a board's digest and review bytes are exactly as before.
    */
   materialEvidenceSpans?: { version: typeof MATERIAL_EVIDENCE_SPAN_RANGE; ranges: MaterialEvidenceRange[] };
+  /** storyboard-terminal-departure/v1: present only when a departure was compiled (destination-less, terminal page; see local-book-sequence). */
+  terminalDepartures?: { version: typeof BOOK_SEQUENCE_TERMINAL_DEPARTURE; departures: { entityId: string; pageNumber: number; evidence: string }[] };
   /** Present only under the opt-in calibration contract: its marker, its components and the planner's validated visual-state map. */
   calibration?: { version: typeof STORYBOARD_CALIBRATION_VERSION; components: string[]; visualStates: VisualStates };
   /** Present only under the opt-in presence contract: its marker and its components. */
@@ -555,7 +558,7 @@ These roles are distinct from supporting cast and scene props. Preserve the supp
  * and marked. Absent: exactly the existing compile.
  */
 export function compilePersonalStoryboard(source: Source, rawDraft: unknown, options?: { selfCheckNames?: true; stagingFields?: true; selfCheckSourceSpans?: true;
-  materialEvidenceSpans?: true }): PersonalStoryboard {
+  materialEvidenceSpans?: true; terminalDeparture?: true }): PersonalStoryboard {
   assertSource(source);
   if(source.existingChildAppearance)assertExistingChildClothing(source.existingChildAppearance,rawDraft);
   // Whitespace-only quote variants resolve to the page's exact span before every quote gate; exact drafts pass through unchanged.
@@ -569,7 +572,9 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
   if (options !== undefined) {
     const keys = Object.keys(options);
     if ('materialEvidenceSpans' in options && (options.materialEvidenceSpans !== true || !source.engineContinuity?.materialFunctionPolicy)) fail('material_evidence_spans_policy');
-    if (!keys.length || keys.some(k => k !== 'selfCheckNames' && k !== 'stagingFields' && k !== 'selfCheckSourceSpans' && k !== 'materialEvidenceSpans') ||
+    // storyboard-terminal-departure/v1: a bound-stage compile option only (the board bound to an existing child appearance).
+    if ('terminalDeparture' in options && (options.terminalDeparture !== true || !source.existingChildAppearance)) fail('terminal_departure_policy');
+    if (!keys.length || keys.some(k => k !== 'selfCheckNames' && k !== 'stagingFields' && k !== 'selfCheckSourceSpans' && k !== 'materialEvidenceSpans' && k !== 'terminalDeparture') ||
         ('selfCheckNames' in options && (options.selfCheckNames !== true || !source.selfCheckContract))) fail('self_check_names_policy');
     if ('stagingFields' in options && (options.stagingFields !== true || !source.claimBasisContract)) fail('staging_fields_policy');
     if ('selfCheckSourceSpans' in options && (options.selfCheckSourceSpans !== true || !source.selfCheckContract)) fail('self_check_source_spans_policy');
@@ -598,7 +603,12 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
   const { visualStates: rawVisualStates, ...calibratedSelfCheck } = source.calibrationContract && fullSelfCheck && typeof fullSelfCheck === 'object'
     ? fullSelfCheck as Record<string, unknown> : { visualStates: undefined };
   const rawSelfCheck = source.calibrationContract && fullSelfCheck && typeof fullSelfCheck === 'object' ? calibratedSelfCheck : fullSelfCheck;
-  const compiled = compileWholeBookDraft(source.momentContract ? draft : planned, source.story, source.actorOwnedAppearance === true);
+  const compiled = compileWholeBookDraft(source.momentContract ? draft : planned, source.story, source.actorOwnedAppearance === true,
+    options?.terminalDeparture ? { terminalDeparture: true } : undefined);
+  // Only a departure actually used marks the board (digest, book, review input); otherwise it is byte-identical to a strict compile.
+  const departures = compiled.sequence.pages.flatMap(page => page.transitions.filter(t => (t.to.relation as string) === 'departed')
+    .map(t => ({ entityId: t.entityId, pageNumber: page.pageNumber, evidence: t.evidence })));
+  const terminalDepartures = departures.length ? { version: BOOK_SEQUENCE_TERMINAL_DEPARTURE, departures } : undefined;
   const texts = previewStoryEvidence(source.story).texts;
   const sceneRelations = source.engineContinuity?.sceneRelations
     ? compileSceneRelations(rawSceneRelations, compiled.plan, compiled.sequence, texts, source.engineContinuity.workpieceEdges) : undefined;
@@ -689,7 +699,7 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
     ...(claimBasis ? { claimBasis } : {}), ...(stagingFields ? { stagingFields } : {}), ...(calibration ? { calibration } : {}),
     ...(presence ? { presence } : {}), ...(stateParity ? { stateParity } : {}), ...(concurrency?{sourceConcurrency:concurrency}:{}), ...(instances ? { instanceDistinction: instances } : {}), ...(materialFunction ? { materialFunction } : {}), ...(companionScale ? { companionScale } : {}),
     ...(sceneRelations ? { sceneRelations } : {}), ...(existingChildAppearance ? {existingChildAppearance:existingChildAppearanceData(existingChildAppearance)} : {}),
-    ...(materialEvidenceSpans ? { materialEvidenceSpans } : {}) });
+    ...(materialEvidenceSpans ? { materialEvidenceSpans } : {}), ...(terminalDepartures ? { terminalDepartures } : {}) });
   const book = { version: PERSONAL_STORYBOARD_VERSION, sourceDigest: source.sourceDigest,
     storyboardDigest, requestId: source.result.requestId, narrativeSpreads: source.story.pages.length,
     displayPages: source.result.displayPages, status: 'pending_semantic_review', runtimeEligible: false,
@@ -700,7 +710,7 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
     ...(calibration ? { calibration } : {}), ...(presence ? { presence } : {}), ...(stateParity ? { stateParity } : {}), ...(concurrency?{sourceConcurrency:concurrency}:{}),
     ...(instances ? { instanceDistinction: instances } : {}), ...(materialFunction ? { materialFunction } : {}), ...(companionScale ? { companionScale } : {}),
     ...(sceneRelations ? { sceneRelations } : {}), ...(existingChildAppearance ? {existingChildAppearance:existingChildAppearanceData(existingChildAppearance)} : {}),
-    ...(materialEvidenceSpans ? { materialEvidenceSpans } : {}) } as PersonalStoryboard;
+    ...(materialEvidenceSpans ? { materialEvidenceSpans } : {}), ...(terminalDepartures ? { terminalDepartures } : {}) } as PersonalStoryboard;
   books.set(book, { serialized: canonicalJson(book), source });
   return book;
 }
@@ -745,6 +755,7 @@ export function personalStoryboardReviewInput(book: PersonalStoryboard) {
     ...(book.materialFunction ? { materialFunction: book.materialFunction } : {}),
     // A material quote accepted as a sentence range: the typed range, for the reviewer to judge with the quote (absent: exactly as before).
     ...(book.materialEvidenceSpans ? { materialEvidenceSpans: book.materialEvidenceSpans } : {}),
+    ...(book.terminalDepartures ? { terminalDepartures: book.terminalDepartures } : {}),
     ...(book.companionScale ? { companionScale: book.companionScale } : {}),
     ...(book.selfCheck ? { selfCheck: book.selfCheck } : {}), ...(book.selfCheckSourceSpans ? { selfCheckSourceSpans: book.selfCheckSourceSpans } : {}),
     ...(book.reviewImpact ? { reviewImpact: { version: book.reviewImpact, reviewRefs: storyboardReviewRefs(book, reviewPlanFields(book)) } } : {}),

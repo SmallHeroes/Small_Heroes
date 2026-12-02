@@ -8,6 +8,11 @@ import { existingChildAppearanceData, assertExistingChildAppearance, type Existi
 import { PREPARATION_CONTRACTS } from '@/lib/personal-wizard/source-preparation-contracts';
 import { storyboardBoundCandidate } from '@/lib/personal-wizard/storyboard-bound-candidate';
 import { admitStoryboardPopulationSupplement, applyStoryboardPopulationSupplement } from '@/lib/personal-wizard/storyboard-population-supplement';
+import { boundRepairScope, assertBoundRepairScope } from '@/lib/personal-wizard/storyboard-bound-repair-scope';
+import { BOOK_SEQUENCE_TERMINAL_DEPARTURE } from '@/lib/local-book-sequence';
+import { engineErrorChain } from './failure-diagnosis';
+import { nativePlanningAuthority } from './landmark-review-continuation-record';
+import { ENGINE_RESPONSES_OUTPUT_LIMIT } from './story-comparison-retry-policy';
 import { STORYBOARD_REVIEW_CAPACITY } from '@/lib/personal-wizard/storyboard-review-capacity';
 import { personalBookProviderPayload, decodePersonalBookProviderOutput } from '@/lib/personal-wizard/book-openai';
 import { STORYBOARD_BOUND_REPAIR_VERSION, assertStoryboardRepair, isRefusalRepair, type StoryboardRepair, type AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
@@ -134,7 +139,7 @@ export async function prepareEngineBoundStoryboard(runtime:EngineRuntime,snapsho
   generate:async call=>{
    check();if(call.stage!=='review'||call.context.sourceDigest!==bound.sourceDigest||call.context.storyboardDigest!==bound.storyboardDigest)engineSiteFail('engine_binding_review_changed');
    // storyboard-span-capacity/v1: measured once, on the transmitted payload, by prepareEngineResponse (byte-identical wire).
-   const plan=engineStoryboardRequest(()=>prepareEngineResponse(authority,ENGINE_BOUND_REVIEW_STEP,
+   const plan=engineStoryboardRequest(()=>prepareEngineResponse(nativePlanningAuthority(runtime.checkpoint,ENGINE_BOUND_REVIEW_STEP),ENGINE_BOUND_REVIEW_STEP,
     personalBookProviderPayload(call,'gpt-6.1-sol',engineStoryboardSpan(authority)?{measuredByCaller:true}:undefined),x=>decodePersonalBookProviderOutput(call,x),ports));
    const answer=await runtime.call(plan);
    check();return answer.output;
@@ -180,12 +185,19 @@ export function engineBoundRepairOrigin(snapshot:StorySnapshot,source:unknown,pa
  * board (its candidate) or its one bound repair. Nothing saved is trusted as authority. Returns the re-admitted parent.
  */
 export function assertEngineRestoredBinding(runtime:EngineRuntime,snapshot:StorySnapshot,prepared:{source:unknown;initialDraft:unknown;initialReview:unknown;
- initialRepair?:AnyStoryboardRepair;bindingParent?:unknown;bindingRepair?:StoryboardRepair;draft:unknown;appearance:unknown},
+ initialRepair?:AnyStoryboardRepair;bindingParent?:unknown;bindingRepair?:StoryboardRepair;bindingDeparture?:{record:unknown;heldReview:unknown};draft:unknown;appearance:unknown},
  initial:{sourceDigest:string;storyboardDigest:string},appearance:ExistingChildAppearance,book:ReturnType<typeof compilePersonalStoryboard>){
  const authority=runtime.checkpoint.authority;
  const parent=admitEngineBindingParent(runtime,snapshot,prepared.source,{draft:prepared.initialDraft,diagnostic:{
   sourceDigest:initial.sourceDigest,storyboardDigest:initial.storyboardDigest,rawReview:prepared.initialReview}},prepared.initialRepair);
- if(prepared.bindingRepair!==undefined){
+ if(prepared.bindingDeparture!==undefined){
+  // A departure-corrected board: the same accepted parent, its held bound board/review, the chain record and the spent repair, re-derived.
+  const d=prepared.bindingDeparture,c=engineBoundDepartureCandidate(snapshot,prepared.source,parent,appearance,d.heldReview,authority,runtime.checkpoint.calls);
+  if(prepared.bindingRepair!==undefined||canonicalHash(c.record)!==canonicalHash(d.record)||canonicalHash(prepared.draft)!==canonicalHash(c.candidate)||
+   book.storyboardDigest!==c.board.storyboardDigest||
+   canonicalHash(prepared.bindingParent)!==canonicalHash(engineBoundDepartureOrigin(parent,appearance,d.heldReview,c.record,c.heldBoardDigest)))
+   engineSiteFail('engine_binding_cached_origin_changed');
+ }else if(prepared.bindingRepair!==undefined){
   // The repaired board's origin: the same accepted parent, its unchanged bound board and the bound review that held it.
   if(canonicalHash(prepared.bindingParent)!==canonicalHash(engineBoundRepairOrigin(snapshot,prepared.source,parent,appearance,prepared.bindingRepair,authority)))
    engineSiteFail('engine_binding_cached_origin_changed');
@@ -214,4 +226,89 @@ export async function prepareEngineBoundRepair(runtime:EngineRuntime,snapshot:St
  const bindingParent=engineBoundRepairOrigin(snapshot,source,parent,existing,repair,authority);
  if(canonicalHash(result.diagnostic.storyboard.existingChildAppearance)!==canonicalHash(existingChildAppearanceData(existing)))engineSiteFail('engine_bound_repair_child_changed');
  return {diagnostic:result.diagnostic,draft:result.draft,repair,bindingParent};
+}
+
+/**
+ * storyboard-terminal-departure/v1 on the QA-only generic chain: this order's typed bound departure correction, or undefined. Exactly one
+ * record (a binding whose parent hold is engine_worker_saved_result_unusable) must name this held bound board.
+ */
+export function engineBoundDepartureRecord(authority:EngineOrderAuthority,boundStoryboardDigest:string){
+ const records=(authority.sameOrderContinuations??[]).flatMap(b=>b.boundDeparture&&b.parentHold==='engine_worker_saved_result_unusable'?[b.boundDeparture]:[])
+  .filter(r=>r.boundStoryboardDigest===boundStoryboardDigest);
+ return records.length===1&&authority.storyboardBindingPolicy?records[0]:undefined;
+}
+/** The bound repair's own saved answer was cut at its output limit (the exact settled receipt, replayed, never re-bought). */
+export function engineBoundRepairOutputCut(error:unknown){
+ const codes=engineErrorChain(error).map(e=>e&&typeof e==='object'&&'code' in e?(e as {code:unknown}).code:undefined);
+ return codes.includes('engine_worker_saved_result_unusable')&&codes[codes.length-1]===ENGINE_RESPONSES_OUTPUT_LIMIT;
+}
+/**
+ * The deterministic one-entry candidate of a held bound board whose genuine bound review blocks ONLY on one terminal transition's asserted
+ * destination: the bound draft with that transition's `to` replaced by `departed` (no destination), its evidence unchanged. Admitted only when
+ * the record binds this bound board, its raw review and the spent bound repair's wire; every blocking issue is exactly `p{n}:transition:{entity}`
+ * (continuity); n is the terminal page; the entity is a supporting character not drawn on that page; the held transition cites exactly the
+ * record's quote from an established state; and the candidate passes the typed bound-repair scope gate (only that entry changed).
+ */
+export function engineBoundDepartureCandidate(snapshot:StorySnapshot,source:unknown,parent:EngineStoryboardBindingParent,existing:ExistingChildAppearance,
+ rawReview:unknown,authority:EngineOrderAuthority,checkpointCalls:Readonly<Record<string,{wireSha256:string;settled?:boolean}>>){
+ if(!parents.has(parent)||parents.get(parent)!==canonicalHash(parent)||canonicalHash(source)!==parent.sourceSha256)engineSiteFail('engine_binding_parent_changed');
+ engineBindingOrigin(parent,existing);
+ const flags=engineBoardCompileFlags(authority);
+ const bound=compilePersonalStoryboard(input(snapshot,source,undefined,existing,authority),parent.boundDraft,flags);assertEngineBoundWorld(parent,bound);
+ const record=engineBoundDepartureRecord(authority,bound.storyboardDigest),bad=():never=>engineSiteFail('engine_bound_departure_refused');
+ if(!record)return bad();
+ const decision=storyboardReviewDisposition(bound,rawReview),impact=decision.impact;
+ if(supported(decision.disposition)||!impact||!impact.blocking.length||decision.reviewDigest!==record.boundReviewDigest)return bad();
+ if(impact.blocking.some(f=>f.reason!=='blocking_impact'||!f.issues.length||f.issues.some(i=>i.ref!==record.ref||i.impact!=='continuity')))return bad();
+ const failed=checkpointCalls[ENGINE_BOUND_REPAIR_STEP];
+ if(!failed?.settled||failed.wireSha256!==record.failedRepairWireSha256)return bad();
+ const draft=parent.boundDraft as {sequence?:{pages?:{transitions?:{entityId:string;from:{relation:string};to:{relation:string;targetId:string|null};evidence:string}[]}[]};
+  plan?:{continuity?:{entities?:{id:string;kind:string}[];pages?:{visibleEntityIds?:string[]}[]}}};
+ const pages=draft.sequence?.pages??[],n=record.pageNumber,page=pages[n-1];
+ if(n!==pages.length||!page)return bad();
+ const held=(page.transitions??[]).filter(x=>x.entityId===record.entityId);
+ if(held.length!==1||held[0].evidence!==record.quote||held[0].from.relation==='unestablished'||held[0].to.relation==='departed')return bad();
+ if(draft.plan?.continuity?.entities?.find(e=>e.id===record.entityId)?.kind!=='supporting_character'||
+  (draft.plan?.continuity?.pages?.[n]?.visibleEntityIds??[]).includes(record.entityId))return bad();
+ const candidate=structuredClone(parent.boundDraft) as typeof draft;
+ candidate.sequence!.pages![n-1].transitions!.find(x=>x.entityId===record.entityId)!.to={relation:'departed',targetId:null};
+ assertBoundRepairScope(boundRepairScope(impact.blocking,parent.boundDraft),parent.boundDraft,candidate);
+ const board=compilePersonalStoryboard(input(snapshot,source,undefined,existing,authority),candidate,{...flags,terminalDeparture:true});
+ if(canonicalHash(board.terminalDepartures)!==canonicalHash({version:BOOK_SEQUENCE_TERMINAL_DEPARTURE,departures:[{entityId:record.entityId,pageNumber:n,evidence:record.quote}]}))return bad();
+ return {record,candidate:candidate as unknown,board,heldBoardDigest:bound.storyboardDigest};
+}
+/** The provenance of a departure-corrected binding: the unchanged parent origin plus the held bound board/review and the spent repair. */
+export function engineBoundDepartureOrigin(parent:EngineStoryboardBindingParent,existing:ExistingChildAppearance,rawReview:unknown,
+ record:NonNullable<ReturnType<typeof engineBoundDepartureRecord>>,heldBoardDigest:string){
+ return {...engineBindingOrigin(parent,existing),plannerInvoked:true as const,boundDeparture:{version:record.version,recordSha256:canonicalHash(record),
+  boundStoryboardDigest:heldBoardDigest,boundReviewSha256:canonicalHash(rawReview),failedRepairWireSha256:record.failedRepairWireSha256}};
+}
+/**
+ * The held bound board's typed departure correction, reviewed by a NEW genuine review in the existing unused bound-repair review slot (the
+ * spent, output-cut bound repair stays settled and counted; no planner is called). Its own bound-review hold is the only input.
+ */
+export async function prepareEngineBoundDeparture(runtime:EngineRuntime,snapshot:StorySnapshot,source:unknown,ports:EngineProviderPorts,
+ parent:EngineStoryboardBindingParent,existing:ExistingChildAppearance,held:{diagnostic:{status:string;storyboardDigest:string;rawReview:unknown}}){
+ const authority=runtime.checkpoint.authority;
+ if(!engineBoundRepairAvailable(authority))engineSiteFail('engine_bound_repair_authority');
+ assertParent(parent,runtime,source);
+ if(supported(held.diagnostic.status))engineSiteFail('engine_bound_departure_refused');
+ const c=engineBoundDepartureCandidate(snapshot,source,parent,existing,held.diagnostic.rawReview,authority,runtime.checkpoint.calls);
+ if(c.heldBoardDigest!==held.diagnostic.storyboardDigest)engineSiteFail('engine_bound_departure_refused');
+ const bindingParent=engineBoundDepartureOrigin(parent,existing,held.diagnostic.rawReview,c.record,c.heldBoardDigest);
+ return engineRefusalOutsideCalls(runtime,ENGINE_STORYBOARD_PREPARATION_REFUSED,async runtime=>{
+  const diagnostic=await reviewSimpleStoryboardDraft({request:snapshot.request,writerResult:source,options:snapshot.options,signal:runtime.signal,
+   ...engineStoryboardContracts(authority,snapshot),terminalDeparture:true,existingChildAppearance:existing,reviewCapacity:STORYBOARD_REVIEW_CAPACITY.version,
+   generate:async call=>{
+    assertParent(parent,runtime,source);
+    if(call.stage!=='review'||call.context.storyboardDigest!==c.board.storyboardDigest||call.context.sourceDigest!==c.board.sourceDigest)engineSiteFail('engine_binding_review_changed');
+    const plan=engineStoryboardRequest(()=>prepareEngineResponse(authority,ENGINE_BOUND_REPAIR_REVIEW_STEP,
+     personalBookProviderPayload(call,'gpt-6.1-sol',engineStoryboardSpan(authority)?{measuredByCaller:true}:undefined),x=>decodePersonalBookProviderOutput(call,x),ports));
+    const answer=await runtime.call(plan);
+    assertParent(parent,runtime,source);return answer.output;
+   }},c.candidate);
+  if(diagnostic.storyboard.storyboardDigest!==c.board.storyboardDigest||diagnostic.draftOrigin?.canonicalSha256!==canonicalHash(c.candidate))
+   engineSiteFail('engine_binding_draft_changed');
+  return {diagnostic,draft:c.candidate,bindingParent,departure:c.record,heldReview:held.diagnostic.rawReview};
+ });
 }

@@ -122,6 +122,8 @@ export type SimpleStoryboardDiagnosticArgs = {
   selfCheckSourceSpans?: true;
   /** Opt-in compile-only material evidence sentence ranges (material-evidence-span-range/v1). No call, source or review-instruction change. */
   materialEvidenceSpans?: true;
+  /** Opt-in bound-stage compile option (storyboard-terminal-departure/v1): a typed destination-less departure; the review then reads its definition. */
+  terminalDeparture?: true;
   /** Opt-in claim basis (storyboard-claim-basis/v1: needs the moments, drawn-instant, self-check and typed-review contracts); absent keeps the exact existing calls. */
   claimBasisContract?: true;
   /** Opt-in compile-level claim-basis staging fields (storyboard-claim-basis-staging-fields/v1; the review reads it); absent keeps the exact compile and review. */
@@ -203,10 +205,11 @@ async function runStoryboardDiagnostic(args: SimpleStoryboardDiagnosticArgs, sup
   // Preflight outside authorPersonalStoryboard's callback-error wrapper, before any injected invocation.
   if (!supplied) measure(instructions, canonicalJson(source.planningInput));
   assertCurrent();
-  const compileOptions = args.selfCheckNames || args.stagingFields || args.selfCheckSourceSpans || args.materialEvidenceSpans
+  const compileOptions = args.selfCheckNames || args.stagingFields || args.selfCheckSourceSpans || args.materialEvidenceSpans || args.terminalDeparture
     ? { ...(args.selfCheckNames ? { selfCheckNames: true as const } : {}), ...(args.stagingFields ? { stagingFields: true as const } : {}),
       ...(args.selfCheckSourceSpans ? { selfCheckSourceSpans: true as const } : {}),
-      ...(args.materialEvidenceSpans ? { materialEvidenceSpans: true as const } : {}) } : undefined;
+      ...(args.materialEvidenceSpans ? { materialEvidenceSpans: true as const } : {}),
+      ...(args.terminalDeparture ? { terminalDeparture: true as const } : {}) } : undefined;
   const storyboard = supplied ? compilePersonalStoryboard(source, supplied.draft, compileOptions)
     : await authorPersonalStoryboard(source, call => dispatch({ stage: 'storyboard',
     instructions: call.instructions, input: canonicalJson(call.input), schema: call.schema,
@@ -226,7 +229,8 @@ async function runStoryboardDiagnostic(args: SimpleStoryboardDiagnosticArgs, sup
     compileOptions);
   assertCurrent();
   // A changed instant/state is a new storyboard: it gets its own review under the contract, never the old approval.
-  const rawReview = await dispatch({ stage: 'review', instructions: storyboardReviewInstructions(args),
+  const rawReview = await dispatch({ stage: 'review', instructions: storyboardReviewInstructions(args) +
+      (storyboard.terminalDepartures ? '\n' + TERMINAL_DEPARTURE_REVIEW_ADDENDUM : ''),
     input: canonicalJson(personalStoryboardReviewInput(storyboard)), schema: args.engineContinuity?.sceneRelations ? sceneRelationsStoryboardReviewSchema
       : args.calibrationContract ? calibrationStoryboardReviewSchema
       : args.claimBasisContract ? claimBasisStoryboardReviewSchema : args.reviewImpactPolicy ? impactStoryboardReviewSchema : personalStoryboardReviewSchema,
@@ -257,3 +261,6 @@ async function runStoryboardDiagnostic(args: SimpleStoryboardDiagnosticArgs, sup
     measurementScope: 'instruction_and_input_utf8_content_not_wire_tokens_or_output_adequacy' as const,
     runtimeEligible: false as const };
 }
+
+/** storyboard-terminal-departure/v1: the review's definition of the typed departure (sent only when the board compiled one). */
+export const TERMINAL_DEPARTURE_REVIEW_ADDENDUM = `TERMINAL DEPARTURE (active, storyboard-terminal-departure/v1): terminalDepartures lists each entity whose ledger relation on that page is "departed" (targetId null). It means the cited same-page text establishes that the entity left the scene on that final page, and NO destination or end location is asserted. Judge it against the quote only: support it when the quote states that same entity's departure; do not require a destination; the entity is not drawn on that page.`;

@@ -95,8 +95,9 @@ export async function activateEngineSameOrderContinuation(db: PrismaClient, _sto
   const planned = buildSameOrderContinuationAuthority(held.authority, grant, dispatch, Date.now(), profile);
   assertEnginePolicyCurrent(planned);
   // Live budget: exactly the parent's settled calls, nothing pending/failed, and room under the same caps.
-  const meter = await inspectEngineOrderMeter(db, held.authority);
-  if (meter.blocked || meter.failedCalls || meter.pendingCalls || meter.unknownCalls || meter.logicalCalls !== grant.parentSteps.length ||
+  // The registered parent authority; only the PLANNED successor's chain record may cover the one spent, output-cut bound repair (order-meter).
+  const meter = await inspectEngineOrderMeter(db, held.authority, { departureChain: planned.sameOrderContinuations });
+  if (meter.blocked || meter.failedCalls !== (grant.boundDeparture ? 1 : 0) || meter.pendingCalls || meter.unknownCalls || meter.logicalCalls !== grant.parentSteps.length ||
       meter.accountedMicroUsd >= policy.maximumMicroUsd)
     engineSiteFail('engine_same_order_continuation_budget');
 

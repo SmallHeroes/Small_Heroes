@@ -101,7 +101,9 @@ export function replayRuntime(checkpoint: EngineCheckpoint, evidence: Pick<Repla
           saved.result?.estimatedMicroUsd === null) refuse(`receipt_record:${step}`);
       if (!saved.completed) {
         const cutoff = recoverableResponseFailure(checkpoint.authority, step, saved.completed, saved.result);
-        if (!cutoff.comparisonOutputLimit && !cutoff.pageReviewOutputLimit) refuse(`receipt_record:${step}`);
+        // As the worker replays it: a recognised cutoff, or a known output-limit cut (its typed flag), is that call's own saved failure.
+        if (!cutoff.comparisonOutputLimit && !cutoff.pageReviewOutputLimit && !(saved.result.usable === false && saved.result.responsesOutputLimit === true))
+          refuse(`receipt_record:${step}`);
         replayedSteps.push(step);
         throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result);
       }

@@ -6,6 +6,7 @@ import { hashOperationPayload } from '@/lib/generation-pipeline/atomic-operation
 import { authorityDigest, engineOrderAuthoritySchema, engineSiteFail } from './contract';
 import type { EngineCheckpoint } from './durable-worker';
 import { LANDMARK_REVIEW_CONTINUATION_KIND, landmarkReviewContinuationKey } from './landmark-review-continuation-policy';
+import { sameOrderOwner } from './same-order-continuation-policy';
 
 export const landmarkReviewContinuationRecordSchema = z.object({
   authority: engineOrderAuthoritySchema, parentCheckpoint: z.object({ authority: engineOrderAuthoritySchema }).passthrough(),
@@ -50,6 +51,13 @@ export function nativePlanningAuthority(checkpoint: EngineCheckpoint, step: stri
   if (checkpoint.authority.qaFrameRepair?.historicalSteps.includes(step)) {
     if (!checkpoint.qaFrameRepairParentAuthority) engineSiteFail('engine_qa_frame_repair_parent_changed');
     return checkpoint.qaFrameRepairParentAuthority;
+  }
+  // The generic same-order chain: a step a generation's parent bought stays on that parent's authority (its exact digest).
+  const owner = sameOrderOwner(checkpoint.authority.sameOrderContinuations, step);
+  if (owner) {
+    const parent = checkpoint.sameOrderParentAuthorities?.[owner.generation - 1];
+    if (!parent || authorityDigest(parent) !== owner.parentAuthoritySha256) engineSiteFail('engine_same_order_continuation_parent_changed');
+    return parent;
   }
   return checkpoint.authority;
 }

@@ -30,6 +30,23 @@ export const bookSequenceSchema = z.object({
   }).strict()).min(2).max(24),
 }).strict();
 type BookSequence = z.infer<typeof bookSequenceSchema>;
+/**
+ * storyboard-terminal-departure/v1 (opt-in COMPILE option only; the static schemas above, and so every planner schema and wire, are unchanged):
+ * the relation `departed` (targetId null) states that an entity left the scene on that page, with NO destination asserted. Admitted only as a
+ * transition's `to`, with an exact same-page quote, for a non-primary supporting character (never the child or companion, a landmark, a prop or
+ * a location), on the TERMINAL narrative page only, while it is neither listed in that page's visible cast nor in its visible continuity
+ * entities; it was established before (never from unestablished); no relation may target a departed entity. A departure is a typed fact, not a
+ * reset: `unestablished` stays refused as a transition target.
+ */
+export const BOOK_SEQUENCE_TERMINAL_DEPARTURE = 'storyboard-terminal-departure/v1' as const;
+const departedRelation = relation.extend({ relation: z.enum(['unestablished', 'at', 'inside', 'beside', 'on', 'held_by', 'attached_to', 'departed']) });
+const departedPage = bookSequenceSchema.shape.pages.element.extend({
+  states: z.array(z.object({ entityId: id, value: departedRelation }).strict()).min(2).max(26),
+  transitions: z.array(z.object({ entityId: id, from: relation, to: departedRelation, evidence: sentence }).strict()).max(26) });
+/** The departure-capable sequence schema: used only under the opt-in compile option. */
+export const bookSequenceDepartureSchema = bookSequenceSchema.extend({ pages: z.array(departedPage).min(2).max(24) });
+/** The departure-capable transition relation (for the departure-capable whole-book draft schema). */
+export const bookSequenceDepartedRelation = departedRelation;
 const sha = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const fail = (code: string): never => { throw Error(`book_sequence_${code}`); };
 const unique = (items: string[]) => new Set(items).size === items.length;
@@ -37,11 +54,13 @@ const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b
 
 export function validateBookSequence(raw: unknown, input: {
   story: PreviewStory; planSha: string; plan: PreviewPlan;
-}): BookSequence {
+}, options?: { terminalDeparture?: true }): BookSequence {
+  if (options !== undefined && (Object.keys(options).join() !== 'terminalDeparture' || options.terminalDeparture !== true)) fail('departure_policy');
   // Reject the removed detached API even for untyped callers; do not silently ignore it.
   if ('texts' in input || 'sourceSha' in input) fail('source_binding');
   const { sourceSha, texts } = previewStoryEvidence(input.story);
-  const s = bookSequenceSchema.parse(raw), { plan } = input;
+  const departure = options?.terminalDeparture === true;
+  const s = (departure ? bookSequenceDepartureSchema.parse(raw) : bookSequenceSchema.parse(raw)) as BookSequence, { plan } = input;
   if (s.sourceSha !== sourceSha || s.planSha !== input.planSha) fail('source_binding');
   if (!plan.continuity || texts.length !== plan.pages.length || s.pages.length !== texts.length - 1) fail('coverage');
   const entities = [BOOK_SEQUENCE_ROLES.child, BOOK_SEQUENCE_ROLES.companion, ...plan.continuity!.entities.map(e => e.id)];
@@ -63,6 +82,13 @@ export function validateBookSequence(raw: unknown, input: {
     const visible = new Set([...plan.continuity!.pages[n].visibleEntityIds, ...page.visibleCastIds]);
     for (const item of page.states) {
       const v = item.value;
+      // A departed entity (only under the option): no target, not drawn, terminal page only, a supporting character (see the version comment).
+      if ((v.relation as string) === 'departed') {
+        const entity = plan.continuity!.entities.find(e => e.id === item.entityId);
+        if (!departure || v.targetId !== null || visible.has(item.entityId) || n !== s.pages.length || entity?.kind !== 'supporting_character') fail('departure_scope');
+        continue;
+      }
+      if (v.targetId && (page.states.find(x => x.entityId === v.targetId)?.value.relation as string) === 'departed') fail('departed_target');
       if (v.relation === 'unestablished' ? v.targetId !== null || visible.has(item.entityId)
         : !v.targetId || v.targetId === item.entityId || ![...entities, ...locations].includes(v.targetId)) fail('relation_binding');
       if (v.relation === 'held_by' && (!v.targetId || !cast.includes(v.targetId))) fail('custody_target');
@@ -91,6 +117,8 @@ export function validateBookSequence(raw: unknown, input: {
       if (!equal(t.from, prior.states.find(x => x.entityId === t.entityId)?.value) ||
         !equal(t.to, page.states.find(x => x.entityId === t.entityId)?.value) || !texts[n].includes(t.evidence)) fail('transition_evidence');
       if (t.to.relation === 'unestablished') fail('state_reset');
+      // A departure leaves from an established state, cited on this page (checked above), and is the entity's last transition (terminal page).
+      if ((t.to.relation as string) === 'departed' && (t.from.relation === 'unestablished' || (t.from.relation as string) === 'departed')) fail('departure_scope');
     }
   });
   return s;
