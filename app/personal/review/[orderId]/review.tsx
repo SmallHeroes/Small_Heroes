@@ -192,6 +192,9 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     {data.appearanceContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_appearance')}>
       להתאים את הדמות לתיאור ולהמשיך את הספר
     </button></p>}
+    {data.storyboardContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_storyboard')}>
+      להמשיך את אותה הזמנה לתכנון האיורים
+    </button></p>}
     {data.storyboardReviews?.length ? data.storyboardReviews.map(({step, findings}, index, reviews) =>
       <details key={step} open={index===reviews.length-1}>
         <summary>{'ביקורת ' + (index+1) + ' מתוך ' + reviews.length}</summary>
@@ -249,9 +252,6 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
   if(data?.kind==='infrastructure')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
     <h1>{data.qualityHoldDomain === 'illustration' ? 'ביקורת האיור עצרה את הספר' : 'הזמנה שממתינה לטיפול בתקלת תשתית'}</h1>
     {notices}<p role="status">{message}</p>
-    {data.storyboardContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_storyboard')}>
-      להמשיך את אותה הזמנה לתכנון האיורים
-    </button></p>}
     {data.storyReviewContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_story_review')}>
       להמשיך את אותה הזמנה מהסיפור השמור
     </button></p>}

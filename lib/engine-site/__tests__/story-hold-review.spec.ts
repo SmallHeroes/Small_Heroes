@@ -37,6 +37,8 @@ function renderHold(data: {
   storyReadings?: QaStoryReading[];
   storyboardReviews?: QaStoryboardReview[];
   diagnosis?: Pick<EngineFailureDiagnosis, 'chain' | 'at'>;
+  storyboardContinuationAvailable?: boolean;
+  appearanceContinuationAvailable?: boolean;
 }) {
   vi.stubGlobal('React', React);
   vi.mocked(React.useState).mockReturnValueOnce([{
@@ -66,6 +68,23 @@ describe('operator quality hold view', () => {
     expect(html).toContain('ביקורת הטקסט עצרה את הספר');
     expect(html).toContain('ביקורות הטקסט השמורות אינן זמינות כרגע.');
     expect(html).toContain('engine_worker_provider_result_unusable');
+  });
+
+  // Live order cmx5bnkqc (12/02): the storyboard-preparation refusal maps to the storyboard domain, whose view returns before the generic
+  // infrastructure view; the same-order storyboard continuation button must render in the view the operator actually sees.
+  it('offers the same-order storyboard continuation in the storyboard hold view only when the server says it is available', () => {
+    const refused = { code: 'engine_storyboard_preparation_refused', qualityHoldDomain: 'storyboard' as const, diagnosis };
+    const offered = renderHold({ ...refused, storyboardContinuationAvailable: true });
+    expect(offered).toContain('להמשיך את אותה הזמנה לתכנון האיורים');
+    expect(offered).not.toContain('הזמנה שממתינה לטיפול בתקלת תשתית');
+    expect(offered).not.toContain('להתאים את הדמות לתיאור ולהמשיך את הספר');
+    for (const html of [renderHold(refused), renderHold({ ...refused, storyboardContinuationAvailable: false })])
+      expect(html).not.toContain('להמשיך את אותה הזמנה לתכנון האיורים');
+    // The appearance continuation keeps its own button in the same view.
+    expect(renderHold({ ...refused, appearanceContinuationAvailable: true })).toContain('להתאים את הדמות לתיאור ולהמשיך את הספר');
+    // Not offered in an unrelated domain's view.
+    expect(renderHold({ code: 'engine_illustration_page_held', qualityHoldDomain: 'illustration', storyboardContinuationAvailable: true }))
+      .not.toContain('להמשיך את אותה הזמנה לתכנון האיורים');
   });
 
   it('leaves infrastructure holds in the ordinary operator view', () => {
