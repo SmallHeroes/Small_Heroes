@@ -72,6 +72,8 @@ async function runWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 
         engineSiteFail('engine_appearance_continuation_deadline');
       if (authority.landmarkReviewContinuation && (!queued || engineAbsoluteDeadlineExpired(loaded.order.createdAt)))
         engineSiteFail('engine_landmark_review_continuation_deadline');
+      if (authority.storyReviewContinuation && (!queued || engineAbsoluteDeadlineExpired(loaded.order.createdAt)))
+        engineSiteFail('engine_story_review_continuation_deadline');
     } });
   // The paid worker lease is released before free acceptance/publication takes its Order/policy locks.
   if (engineFulfillmentEnabled()) {

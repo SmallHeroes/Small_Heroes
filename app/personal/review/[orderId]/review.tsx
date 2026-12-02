@@ -70,6 +70,7 @@ type InfrastructureReview={kind:'infrastructure';paymentCases?:PaymentCase[];hol
   storyContinuationScope?: { firstPage: number; lastPage: number };
   coverContinuationAvailable?: boolean;
   appearanceContinuationAvailable?: boolean;
+  storyReviewContinuationAvailable?: boolean;
   landmarkReviewContinuationAvailable?: boolean;
   frameReviewContinuationAvailable?: boolean;
   frameSweepAvailable?: boolean;
@@ -102,9 +103,9 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       .then(async r => { if (!r.ok) throw Error('denied'); setData(await r.json()); }).catch(() => { if (!abort.signal.aborted) setMessage('אין גישה לבדיקה, או שהספר טרם מוכן.'); });
     return () => abort.abort();
   }, [orderId]);
-  async function continueQualityHold(action: 'continue_story' | 'continue_cover' | 'continue_appearance' | 'continue_landmark_review' | 'continue_frame_review' | 'collect_illustration_diagnostics' | 'repair_illustration_targets') {
+  async function continueQualityHold(action: 'continue_story' | 'continue_cover' | 'continue_appearance' | 'continue_story_review' | 'continue_landmark_review' | 'continue_frame_review' | 'collect_illustration_diagnostics' | 'repair_illustration_targets') {
     const available = data?.kind === 'infrastructure' ? { continue_cover: data.coverContinuationAvailable, continue_story: data.storyContinuationScope,
-      continue_appearance: data.appearanceContinuationAvailable, continue_landmark_review: data.landmarkReviewContinuationAvailable,
+      continue_appearance: data.appearanceContinuationAvailable, continue_story_review: data.storyReviewContinuationAvailable, continue_landmark_review: data.landmarkReviewContinuationAvailable,
       continue_frame_review: data.frameReviewContinuationAvailable, collect_illustration_diagnostics: data.frameSweepAvailable,
       repair_illustration_targets: false } : undefined;
     if (busy || !(action === 'repair_illustration_targets' ? data?.kind === 'frame_diagnostic' && data.repairAvailable : available?.[action])) return;
@@ -112,6 +113,7 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     const messages = { continue_cover: 'בודקים את הכריכה ואת הקבלות מההרצה הקודמת…',
       continue_story: 'בודקים את הטקסט ואת הקבלות מההרצה הקודמת…',
       continue_appearance: 'בודקים את התיאור ואת הקבלות לפני המשך האיורים…',
+      continue_story_review: 'בודקים את הסיפור השמור ואת הקבלות לפני המשך הספר…',
       continue_landmark_review: 'בודקים את האיור השמור ואת הקבלות לפני ביקורת חדשה…',
       continue_frame_review: 'בודקים את האיור המתוקן ואת הקבלות לפני ביקורת חדשה…',
       collect_illustration_diagnostics: 'בודקים את האיורים והקבלות ומכינים את העמודים החסרים…',
@@ -244,6 +246,9 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
   if(data?.kind==='infrastructure')return <main dir="rtl" style={{maxWidth:850,margin:'3rem auto',padding:24}}>
     <h1>{data.qualityHoldDomain === 'illustration' ? 'ביקורת האיור עצרה את הספר' : 'הזמנה שממתינה לטיפול בתקלת תשתית'}</h1>
     {notices}<p role="status">{message}</p>
+    {data.storyReviewContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_story_review')}>
+      להמשיך את אותה הזמנה מהסיפור השמור
+    </button></p>}
     {data.coverContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_cover')}>
       ניסיון כריכה אחד מזווית חדשה
     </button></p>}

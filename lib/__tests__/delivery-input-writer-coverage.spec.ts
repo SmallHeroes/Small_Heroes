@@ -342,6 +342,12 @@ const ENGINE_AUTHORITY_WRITERS: Record<string, { signatures: readonly string[]; 
     'order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER', 'storyContinuationLedgerPin(rows) !== grant.parentLedgerSha256',
     'engineAbsoluteDeadlineExpired(order.createdAt, now)', 'await tx.atomicOperationReceipt.create(',
     'await executeQaQualityContinuationCas(tx,', 'qualityHold: ENGINE_STORYBOARD_PREPARATION_REFUSED'] },
+  'lib/engine-site/story-review-continuation.ts': { signatures: [
+    'generationJob.update[currentStage,failedAt,lastError,leaseExpiresAt,lockedBy,pipelineCache,retryable,status]',
+  ], guards: ['await lockEngineOrder(tx, orderId)', 'storyReviewHoldMatches(current, grant)',
+    'order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER', 'storyContinuationLedgerPin(rows) !== grant.parentLedgerSha256',
+    'engineAbsoluteDeadlineExpired(order.createdAt, now)', 'await tx.atomicOperationReceipt.create(',
+    'await executeQaQualityContinuationCas(tx,', 'qualityHold: STORY_REVIEW_PARENT_HOLD'] },
   'lib/engine-site/landmark-review-continuation.ts': { signatures: [
     'generationJob.update[currentStage,failedAt,lastError,leaseExpiresAt,lockedBy,pipelineCache,retryable,status]',
   ], guards: ['await lockEngineOrder(tx, orderId)', 'landmarkReviewHoldMatches(current, grant)',

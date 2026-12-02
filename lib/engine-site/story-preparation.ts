@@ -43,6 +43,7 @@ import { withStoryboardAppearanceSource } from './storyboard-appearance-source';
 import { isCurrentCustomerEngine, usesTypedCustomerCorrections } from './current-engine-policy';
 import { HISTORICAL_STORY_STEPS, STORY_CONTINUATION_EDITOR, STORY_CONTINUATION_READINGS, STORY_CONTINUATION_STEPS } from './story-continuation-policy';
 import { APPEARANCE_PARENT_STEPS } from './appearance-continuation-policy';
+import { STORY_REVIEW_PARENT_STEPS } from './story-review-continuation-policy';
 
 export type StorySnapshot = { request: ReviewedPersonalBookRequest; options: PersonalWizardOptions;
   appearance?: { kind: 'description'; description: string } | { kind: 'private_photo' } };
@@ -123,11 +124,27 @@ export async function readEngineStorySource(runtime:EngineRuntime,snapshot:Story
    return successor.call(plan);
   } };
  }
- const authority=runtime.checkpoint.authority,seed=`engine-site-${authority.orderId}`;
+ // story-review successor: the author and editor are the parent's settled calls. Their exact wires are rebuilt with the parent authority
+ // (both bind authority-derived values) and served only from their settled receipts (the meter refuses to reserve them again); the
+ // readings and every later call belong to the successor.
+ const reviewSuccessor=runtime.checkpoint.authority.storyReviewContinuation;
+ let writer=runtime;
+ if(reviewSuccessor){
+  const parent=runtime.checkpoint.storyReviewParentAuthority;
+  if(!parent||authorityDigest(parent)!==reviewSuccessor.parentAuthoritySha256)engineSiteFail('engine_story_review_continuation_parent_changed');
+  const successor=runtime;
+  writer={...successor,checkpoint:{...successor.checkpoint,authority:parent},call(plan){
+   const saved=successor.checkpoint.calls[plan.call.step];
+   if(!(STORY_REVIEW_PARENT_STEPS as readonly string[]).includes(plan.call.step)||!saved?.settled||!saved.resultAssetId)
+    engineSiteFail('engine_story_review_continuation_history_changed');
+   return successor.call(plan);
+  }};
+ }
+ const authority=writer.checkpoint.authority,seed=`engine-site-${authority.orderId}`;
  const simple=prepareSimpleStory(snapshot.request,snapshot.options,seed,SIMPLE_CHILD_MOMENTUM_EXPERIENCE);
  const records={} as Record<'author'|'editor',EngineProviderResult>;
  const generated=await writeSimpleStory(simple,async call=>{
-  const answer=await runtime.call(call.stage==='author'?prepareEngineAnthropic(authority,simpleAnthropicDispatch(call,authority.orderId),ports)
+  const answer=await writer.call(call.stage==='author'?prepareEngineAnthropic(authority,simpleAnthropicDispatch(call,authority.orderId),ports)
    :prepareEngineResponse(authority,'story_editor',prepareSolWritingWire(call).payload,x=>call.schema.parse(x),ports));
   if(!answer.usage||answer.estimatedMicroUsd===null)engineSiteFail('engine_story_usage_unknown');records[call.stage]=answer;
   return {output:answer.output,usage:answer.usage,estimatedUsd:answer.estimatedMicroUsd/1e6};

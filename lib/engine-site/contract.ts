@@ -27,6 +27,7 @@ import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } fro
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
 import { appearanceContinuationAuthoritySchema, APPEARANCE_CLOSED_SLOTS, APPEARANCE_PARENT_STEPS,
   APPEARANCE_REPLACEMENTS, APPEARANCE_NEW_STEPS } from './appearance-continuation-policy';
+import { storyReviewContinuationAuthoritySchema } from './story-review-continuation-policy';
 import { LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewContinuationAuthoritySchema, landmarkReviewSuccessorStep } from './landmark-review-continuation-policy';
 import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinuationAuthoritySchema,
   frameReviewSuccessorStep, isFrameReviewSuccessorStep } from './frame-review-materiality';
@@ -121,6 +122,8 @@ export const engineOrderAuthoritySchema = z.object({
   storyContinuation: storyContinuationAuthoritySchema.optional(),
   coverContinuation: coverContinuationAuthoritySchema.optional(),
   appearanceContinuation: appearanceContinuationAuthoritySchema.optional(),
+  /** QA same-order successor after a deterministic stop between the settled story editor and the readings (story-review-continuation). */
+  storyReviewContinuation: storyReviewContinuationAuthoritySchema.optional(),
   landmarkReviewContinuation: landmarkReviewContinuationAuthoritySchema.optional(),
   landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
   frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
@@ -304,6 +307,12 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRefusalRecoveryPolicy'], message: 'refusal_recovery_current_engine_only' });
   if (value.storyboardAppearanceSource !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardAppearanceSource'], message: 'appearance_source_current_engine_only' });
+  // The story-review successor keeps the parent's exact slots and composes with no other continuation.
+  if (value.storyReviewContinuation && (!current || value.appearanceContinuation || value.storyContinuation || value.coverContinuation ||
+      value.landmarkReviewContinuation || value.frameReviewContinuation || value.qaFrameSweep || value.qaFrameRepair ||
+      value.storyReviewContinuation.historicalSteps.some(step => !value.budget.steps.some(slot => slot.id === step)) ||
+      value.budget.maximumCalls < value.budget.steps.length))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyReviewContinuation'], message: 'story_review_continuation_bundle_incomplete' });
   if (value.appearanceContinuation) {
     const slots = new Map(value.budget.steps.map(slot => [slot.id, slot.maximumMicroUsd]));
     if (!current || !value.storyboardAppearanceSource || value.storyContinuation || value.coverContinuation ||

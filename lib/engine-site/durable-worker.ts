@@ -42,6 +42,7 @@ const checkpointSchema = z.object({
   storyParentAuthority: engineOrderAuthoritySchema.optional(),
   coverParentAuthority: engineOrderAuthoritySchema.optional(),
   appearanceParentAuthority: engineOrderAuthoritySchema.optional(),
+  storyReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   landmarkReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   frameReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   qaFrameSweepParentAuthority: engineOrderAuthoritySchema.optional(),
@@ -60,7 +61,11 @@ const checkpointSchema = z.object({
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
   outputs: z.record(z.string().uuid()), waiting: z.object({ step: z.string(), requiredMs: z.number() }).strict().nullable(),
-}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, landmarkReviewParentAuthority, frameReviewParentAuthority, qaFrameSweepParentAuthority, qaFrameRepairParentAuthority }, ctx) => {
+}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, storyReviewParentAuthority, landmarkReviewParentAuthority, frameReviewParentAuthority, qaFrameSweepParentAuthority, qaFrameRepairParentAuthority }, ctx) => {
+  if (authority.storyReviewContinuation ? !storyReviewParentAuthority || storyReviewParentAuthority.storyReviewContinuation ||
+      storyReviewParentAuthority.orderId !== authority.orderId ||
+      authorityDigest(storyReviewParentAuthority) !== authority.storyReviewContinuation.parentAuthoritySha256 : storyReviewParentAuthority !== undefined)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyReviewParentAuthority'], message: 'story_review_continuation_parent_changed' });
   if (authority.storyContinuation ? !storyParentAuthority || storyParentAuthority.storyContinuation ||
       storyParentAuthority.orderId !== authority.orderId ||
       authorityDigest(storyParentAuthority) !== authority.storyContinuation.parentAuthoritySha256 : storyParentAuthority !== undefined)

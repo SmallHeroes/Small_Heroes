@@ -9,6 +9,7 @@ import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaFakePaymen
 import { readStoryContinuationRecord } from './story-continuation-record';
 import { readCoverContinuationRecord } from './cover-continuation-record';
 import { readAppearanceContinuationRecord } from './appearance-continuation-record';
+import { readStoryReviewContinuationRecord } from './story-review-continuation-record';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
 import { readFrameReviewContinuationRecord } from './frame-review-continuation-record';
 import { readQaFrameSweepRecord } from './qa-frame-sweep-record';
@@ -51,6 +52,13 @@ export async function matchesEngineQaQueuePayment(db: Pick<PrismaClient, 'atomic
     if (!dispatch || canonicalHash(catalogue.dispatch) !== canonicalHash(dispatch)) return false;
     const payment = await originalEngineQaQueuePayment(db, orderId);
     return !!payment && canonicalHash(payment) === catalogue.authority.landmarkReviewContinuation!.originalPaymentSha256;
+  }
+  // story-review successor: only the dispatch its receipt names may run the order, on the original queue payment.
+  const storyReview = await readStoryReviewContinuationRecord(db, orderId);
+  if (storyReview) {
+    if (!dispatch || canonicalHash(storyReview.dispatch) !== canonicalHash(dispatch)) return false;
+    const payment = await originalEngineQaQueuePayment(db, orderId);
+    return !!payment && canonicalHash(payment) === storyReview.authority.storyReviewContinuation!.originalPaymentSha256;
   }
   const appearance = await readAppearanceContinuationRecord(db, orderId);
   if (appearance) {
