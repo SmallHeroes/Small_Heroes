@@ -476,7 +476,7 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
     await reserveEngineCall(s.db, { authority: gen6.authority, call: { step: 'prep_child_bound_repair_review', wireSha256: '4'.repeat(64),
       maximumMicroUsd: slot('prep_child_bound_repair_review').maximumMicroUsd } });
   }, 120_000);
-  it.each(['exact_retry', 'late_pending_before_reserve', 'late_pending_before_dispatch'] as const)('dispatch-unknown-spent/v1 on the durable path: a page review cut between its claim and its provider id carries its reserve once and is repeated once, exactly, under its _qa2 (%s)', async mode => {
+  it.each(['exact_retry', 'late_pending_before_reserve', 'late_pending_before_dispatch', 'late_result_before_dispatch', 'ineligible_before_final_fence'] as const)('dispatch-unknown-spent/v1 on the durable path: a page review cut between its claim and its provider id carries its reserve once and is repeated once, exactly, under its _qa2 (%s)', async mode => {
     const s = await heldChainParent();
     await s.activateChain();
     const carried = async (runtime: EngineRuntime) => {
@@ -577,26 +577,40 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
       // Codex HOLD on 06f7128c: the old authority records a late provider id after the recheck, before the replacement reserve.
       if (mode === 'late_pending_before_reserve') await late();
       const retry = { ...review, call: { ...review.call, step: RETRY, maximumMicroUsd: slot(RETRY).maximumMicroUsd } };
-      if (mode !== 'late_pending_before_dispatch') return void await runtime.call(retry);
-      // ... or after the replacement reserve commits, before the final dispatch confirmation.
+      if (mode === 'exact_retry' || mode === 'late_pending_before_reserve') return void await runtime.call(retry);
+      // ... or after the replacement reserve commits, before the final fenced lease write (which now also holds the late-evidence check):
+      // a late provider id, a late result, or a concurrent hold that makes the order ineligible (Codex R2 P1).
+      const inject = mode === 'late_pending_before_dispatch' ? late
+        : mode === 'late_result_before_dispatch' ? () => s.db.atomicOperationReceipt.create({ data: { operationKey: `engine-site/v1/${orderId}/call/${REVIEW}/result`,
+          orderId, kind: 'engine_site_call_result_v1', payloadHash: '6'.repeat(64), result: { value: { step: REVIEW } } } })
+        : () => s.db.order.update({ where: { id: orderId }, data: { status: 'needs_human_qa', manualReviewRequired: true,
+          deliveryHoldReason: 'engine_site_hold:infrastructure' } });
       await runtime.call({ ...retry, async execute(pending: string | undefined, signal: AbortSignal, assertDispatch: () => Promise<void>) {
         const transact = s.db.$transaction;
         let injected = false;
         const retried = async () => !!await s.db.atomicOperationReceipt.findUnique({ where: { operationKey: `engine-site/v1/${orderId}/call/${RETRY}/claim` } });
         s.db.$transaction = ((...args: unknown[]) => Promise.resolve(Reflect.apply(transact, s.db, args))
-          .then(async value => { if (!injected && await retried()) { injected = true; s.db.$transaction = transact; await late(); } return value; })) as typeof transact;
+          .then(async value => { if (!injected && await retried()) { injected = true; s.db.$transaction = transact; await inject(); } return value; })) as typeof transact;
         try { await assertDispatch(); } finally { s.db.$transaction = transact; }
         return retry.execute(pending, signal, async () => {});
       } });
     }, () => false);
     expect(codes).toEqual(['engine_worker_saved_result_unusable', 'engine_dispatch_outcome_unknown_spent']);
     if (mode !== 'exact_retry') {
-      // No replacement POST; the late provider id is preserved for reconciliation; the order stops instead of guessing.
+      // No replacement POST; the late evidence is preserved; the order stops instead of guessing.
       expect(s.posts.editor - posted).toBe(0);
-      expect(await s.db.atomicOperationReceipt.findUnique({ where: { operationKey: `engine-site/v1/${orderId}/call/${REVIEW}/pending` } })).not.toBeNull();
-      expect(await s.db.atomicOperationReceipt.findUnique({ where: { operationKey: `engine-site/v1/${orderId}/call/${RETRY}/claim` } }) !== null)
-        .toBe(mode === 'late_pending_before_dispatch');
-      expect(await readEngineCallResult(s.db, gen6.authority, RETRY).catch(() => null)).toBeNull();
+      const row = (key: string) => s.db.atomicOperationReceipt.findUnique({ where: { operationKey: `engine-site/v1/${orderId}/call/${key}` } });
+      if (mode.startsWith('late_pending')) expect(await row(`${REVIEW}/pending`)).not.toBeNull();
+      if (mode === 'late_result_before_dispatch') expect(await row(`${REVIEW}/result`)).not.toBeNull();
+      expect(await row(`${RETRY}/claim`) !== null).toBe(mode !== 'late_pending_before_reserve');
+      expect(await row(`${RETRY}/result`)).toBeNull();
+      const order = await s.db.order.findUniqueOrThrow({ where: { id: orderId } });
+      if (mode === 'ineligible_before_final_fence') expect(order.status).toBe('needs_human_qa');
+      else {
+        // Late evidence: typed, parked at once for operator reconciliation (never left generating, never auto-spent or refunded).
+        expect(order).toMatchObject({ status: 'needs_human_qa', lastError: 'engine_same_order_dispatch_unknown_late_evidence',
+          deliveryHoldReason: 'engine_site_hold:infrastructure' });
+      }
       return;
     }
     expect(s.posts.editor - posted).toBe(1);

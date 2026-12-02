@@ -181,9 +181,11 @@ export async function activateEngineSameOrderContinuation(db: PrismaClient, _sto
         toStatus: 'resolved', actor: actorId, reason: 'same_order_continuation_activated', metadata, createdAt: new Date(now) }] });
     }
     // Every parent authority the parent checkpoint carries stays; this generation's parent is appended to the chain's own list.
+    // A native (page-stage) dispatch-unknown parent resumes in its own recorded phase with its bound outputs; every other route restarts the
+    // story stage from receipts (its parent has no outputs).
     const successor: EngineCheckpoint = { ...current, authority, sameOrderParentAuthorities: [...(current.sameOrderParentAuthorities ?? []), current.authority],
-      phase: 'story', progressAt: now, recovery: undefined, failure: undefined };
-    await tx.generationJob.update({ where: { orderId }, data: { status: 'pending', currentStage: 'engine_site_story',
+      phase: unknown ? 'native' : 'story', progressAt: now, recovery: undefined, failure: undefined };
+    await tx.generationJob.update({ where: { orderId }, data: { status: 'pending', currentStage: `engine_site_${successor.phase}`,
       lockedBy: null, leaseExpiresAt: null, retryable: true, lastError: null, failedAt: null,
       pipelineCache: { engineSite: successor } as unknown as Prisma.InputJsonValue } });
     if (await executeQaQualityContinuationCas(tx, { orderId, ownerId: actorId, qualityHold: grant.parentHold,

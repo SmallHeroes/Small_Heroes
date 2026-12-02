@@ -1,4 +1,5 @@
 import 'server-only';
+import { nativePlanningAuthority } from './landmark-review-continuation-record';
 import type { PrismaClient } from '@prisma/client';
 import { zodTextFormat } from 'openai/helpers/zod';
 import { canonicalHash } from '@/lib/canonical-json';
@@ -115,7 +116,8 @@ export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:St
  const {source,outcomes} = runtime.checkpoint.authority.storyContinuation
    ? await readEngineStoryContinuation(runtime, snapshot, ports, db)
    : await readEngineStorySource(runtime, snapshot, ports).then(async original =>
-     runtime.checkpoint.authority.appearanceContinuation ? original : await readEngineStoryRepair(runtime, snapshot, ports, original, db) ?? original);
+     runtime.checkpoint.authority.appearanceContinuation ? original
+       : await readEngineStoryRepair(sameOrderStoryStage(runtime, ENGINE_STORY_REPAIR_EDITOR), snapshot, ports, original, db) ?? original);
  // A settled answer the strict compiler refuses is the same decision on every replay: a quality hold, never an infrastructure retry.
  const readings=outcomes.map(outcome=>outcome.status==='admitted'?outcome.reading:engineSiteFail(ENGINE_STORY_READING_INVALID));
  if(readings.some(reading=>reading.findings.some(simpleStoryFindingIsMaterial)))engineSiteFail(ENGINE_STORY_READING_HELD);
@@ -126,6 +128,23 @@ export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:St
  * The story operations and both readings, each with the strict compiler's own decision. The first refused reading ends the sequence,
  * exactly where the recipe stops; the operator view replays the same function over the order's settled receipts.
  */
+/**
+ * same-order chain story stage: the runtime the stage plans on is the authority that bought its anchor step (nativePlanningAuthority, the
+ * exact parent digest the chain records). Every call it makes must be bought by that SAME authority (author/editor, or a reading with its
+ * citation and comparison retry, or the content repair and its readings); a stage split across generations fails closed. Without a chain
+ * owner for the anchor (the successor's own stage, or no chain) the runtime is unchanged.
+ */
+function sameOrderStoryStage(runtime:EngineRuntime,anchor:string):EngineRuntime{
+ const chain=runtime.checkpoint.authority.sameOrderContinuations;
+ if(!chain?.length)return runtime;
+ const buyer=nativePlanningAuthority(runtime.checkpoint,anchor);
+ if(buyer===runtime.checkpoint.authority)return runtime;
+ const digest=authorityDigest(buyer);
+ return {...runtime,checkpoint:{...runtime.checkpoint,authority:buyer},call(plan){
+  if(authorityDigest(nativePlanningAuthority(runtime.checkpoint,plan.call.step))!==digest)engineSiteFail('engine_same_order_story_stage_split');
+  return runtime.call(plan);
+ }};
+}
 export async function readEngineStorySource(runtime:EngineRuntime,snapshot:StorySnapshot,ports:EngineProviderPorts){
  const { appearanceContinuation } = runtime.checkpoint.authority;
  if (appearanceContinuation) {
@@ -165,6 +184,10 @@ export async function readEngineStorySource(runtime:EngineRuntime,snapshot:Story
   if(!parent||authorityDigest(parent)!==reviewSuccessor.parentAuthoritySha256)engineSiteFail('engine_story_review_continuation_parent_changed');
   writer=carriedFrom(runtime,parent,STORY_REVIEW_PARENT_STEPS,boardSuccessor?'engine_storyboard_continuation_history_changed':'engine_story_review_continuation_history_changed');
  }
+ // The generic same-order chain (no fixed path above): each story stage is rebuilt on the authority that BOUGHT it (delivery readmission
+ // replays the story from its receipts; Codex: Bar's successor rebuilt story_author on its own authority and mismatched the wire).
+ if(writer===runtime)writer=sameOrderStoryStage(runtime,'story_author');
+ if(reader===runtime)reader=sameOrderStoryStage(runtime,ENGINE_STORY_READINGS.final_review);
  const authority=writer.checkpoint.authority,seed=`engine-site-${authority.orderId}`;
  const simple=prepareSimpleStory(snapshot.request,snapshot.options,seed,SIMPLE_CHILD_MOMENTUM_EXPERIENCE);
  const records={} as Record<'author'|'editor',EngineProviderResult>;

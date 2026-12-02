@@ -1,6 +1,6 @@
 import 'server-only';
 import { ReviewedAuditionError } from '@/lib/personal-wizard/simple-book-reviewed-audition';
-import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, AUDITION_REVIEW_DISPATCH_UNKNOWN, pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { EngineSiteError, engineSiteFail } from './contract';
 import { ENGINE_DISPATCH_UNKNOWN_SPENT, type EngineRuntime } from './durable-worker';
 import { nativePlanningAuthority } from './landmark-review-continuation-record';
@@ -50,7 +50,8 @@ export function createNativeReviewCaller(runtime: EngineRuntime, ports: EnginePr
         throw error;
       const retrySlot = pageReviewRetrySlot(step, ladder);
       if (retrySlot) truncatedReviews.set(retrySlot, step);
-      throw new ReviewedAuditionError(AUDITION_PIXEL_OUTPUT_LIMIT);
+      // The repeat is the same exact wire either way; the diagnostic stays genuine (an unknowable outcome is not an output cutoff).
+      throw new ReviewedAuditionError(cause.code === ENGINE_DISPATCH_UNKNOWN_SPENT ? AUDITION_REVIEW_DISPATCH_UNKNOWN : AUDITION_PIXEL_OUTPUT_LIMIT);
     }
   };
 }

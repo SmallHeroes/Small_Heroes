@@ -5,7 +5,7 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
 import { authorityDigest, engineOrderAuthoritySchema, engineQualityHoldDomain, engineSiteFail, EngineSiteError, type EngineOrderAuthority } from './contract';
 import {
-  assertEngineDispatchUnknownAlone, carriedHistoryError, engineCallAuthorityDigest, hasEngineCallClaim, inspectEngineOrderMeter, isCarriedEngineCall, readEngineCallPending, readEngineCallPendingLocked,
+  assertEngineDispatchUnknownAloneLocked, carriedHistoryError, lockEngineOrder, engineCallAuthorityDigest, hasEngineCallClaim, inspectEngineOrderMeter, isCarriedEngineCall, readEngineCallPending, readEngineCallPendingLocked,
   readEngineCallResult, readEngineCallResultLocked,
   recordEngineCallPending, reserveEngineCall, settleEngineCall, type EngineCall,
 } from './order-meter';
@@ -21,7 +21,7 @@ import { pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-p
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep } from './story-comparison-retry-policy';
 import { ENGINE_NARRATION_TRANSIENT, NARRATION_RETRY_POLICY, isNarrationPageStep, narrationTransientEvidence } from './narration-retry-policy';
 import { qaFrameSweepRebasedAuthorityMatches } from './qa-frame-sweep-record';
-import { sameOrderBoundDepartureFailedWire, sameOrderDispatchUnknown } from './same-order-continuation-policy';
+import { ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE, sameOrderBoundDepartureFailedWire, sameOrderDispatchUnknown } from './same-order-continuation-policy';
 import { qaFrameRepairRebasedAuthorityMatches } from './qa-frame-repair-record';
 import { QA_FRAME_SWEEP_REVIEW_FILTERED, qaFrameSweepFilteredResponse, qaFrameSweepFirstReview } from './qa-frame-sweep-policy';
 import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
@@ -356,8 +356,10 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         if (unknown && unknown.wireSha256 === wireSha256) {
           if (!prior || prior.settled || prior.pendingId || prior.resultAssetId || !prior.preparedBeforeClaim ||
               prior.requestAssetId !== unknown.requestAssetId || call.maximumMicroUsd !== unknown.reserveMicroUsd ||
-              !await hasEngineCallClaim(db, orderId, step) || await readEngineCallResult(db, authority, step) ||
-              await readEngineCallPending(db, authority, step, wireSha256)) engineSiteFail('engine_same_order_dispatch_unknown_changed');
+              !await hasEngineCallClaim(db, orderId, step)) engineSiteFail('engine_same_order_dispatch_unknown_changed');
+          // Late evidence (a provider id or result for this claim) is the typed late-evidence refusal, read under the Order lock by key only
+          // (never revalidated under this successor's authority), parked for immediate operator reconciliation (Codex R2 P2).
+          await db.$transaction(async tx => { await lockEngineOrder(tx, orderId); await assertEngineDispatchUnknownAloneLocked(tx, orderId, step); });
           const request = await readJson(unknown.requestAssetId);
           if (request.authoritySha256 !== engineCallAuthorityDigest(authority, step) || valueHash(request.wire) !== wireSha256 ||
               valueHash(request.call) !== callSha256) engineSiteFail('engine_same_order_dispatch_unknown_changed');
@@ -458,18 +460,23 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
           } });
           if (!grant.dispatchGranted) engineSiteFail('engine_worker_dispatch_outcome_unknown');
           // The claim can be acknowledged after the lease has been transferred. Recheck before credentials or transport.
-          await fence().catch(error => {
-            if (isRetryablePoolerError(error) && !signal.aborted && !providerSignal.aborted) return fence();
+          // dispatch-unknown-spent/v1 (Codex R2 P1): for the recorded review's `_qa2`, the original claim's late-evidence check runs INSIDE
+          // this same final fenced lease write (Order lock, eligibility, lease), with no other await between it and the dispatch gate.
+          const original = /_qa2$/.test(step) ? step.slice(0, -1) : undefined;
+          const unknown = original ? sameOrderDispatchUnknown(authority.sameOrderContinuations, original) : undefined;
+          if (unknown && unknown.wireSha256 !== wireSha256) engineSiteFail('engine_dispatch_unknown_retry_unbound');
+          const finalFence = async () => {
+            check(); await options.assertAdmission(authority);
+            await engineLeaseWrite(db, orderId, workerId, async tx => {
+              if (unknown) await assertEngineDispatchUnknownAloneLocked(tx, orderId, unknown.step);
+            }, new Date(now()));
+            check();
+          };
+          await finalFence().catch(error => {
+            if (isRetryablePoolerError(error) && !signal.aborted && !providerSignal.aborted) return finalFence();
             throw error;
           });
           checkResponseDeadline(); validatePlan();
-        }
-        // dispatch-unknown-spent/v1: the recorded review's `_qa2` opens only while the original claim still stands alone (Order lock).
-        const original = /_qa2$/.test(step) ? step.slice(0, -1) : undefined;
-        const unknown = original ? sameOrderDispatchUnknown(authority.sameOrderContinuations, original) : undefined;
-        if (unknown) {
-          if (unknown.wireSha256 !== wireSha256) engineSiteFail('engine_dispatch_unknown_retry_unbound');
-          await assertEngineDispatchUnknownAlone(db, orderId, unknown.step);
         }
         check();
         if (providerSignal.aborted) engineSiteFail('engine_worker_pre_dispatch_timeout');
@@ -548,7 +555,7 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
     await engineLeaseWrite(db, orderId, workerId, async tx => {
       // An ambiguous paid call cannot be retried. Retain its reserve and park for an operator.
       let needsCallReconciliation = ['engine_worker_pending_deadline', 'engine_worker_provider_cost_unknown',
-        'engine_worker_dispatch_outcome_unknown', 'engine_worker_private_result_persistence_failed',
+        'engine_worker_dispatch_outcome_unknown', 'engine_worker_private_result_persistence_failed', ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE,
         'engine_worker_pending_id_changed', 'engine_worker_pending_id_invalid', 'engine_worker_pending_request_changed'].includes(code);
       for (const [step, call] of Object.entries(checkpoint.calls)) {
         if (needsCallReconciliation) break;

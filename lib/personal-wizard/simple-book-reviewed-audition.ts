@@ -1,6 +1,6 @@
 import { companionScaleFromContext, withCompanionScaleReview, assessCompanionScale, scaleRenderAppendix, scaleCoverage, SCALE_IMAGE_RULES, COMPANION_SCALE_SAMPLE_GATE, type CompanionScaleAuthority, type ScaleEvidence } from './companion-scale';
 import type { SparseLandmarkEvidence } from './landmark-topology';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_LADDER_UNCHANGED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PAGE_REDRAW_UNCHANGED, PAGE_DELIVERY_LADDER, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, pageLadderHoldSchema, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_LADDER_UNCHANGED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PAGE_REDRAW_UNCHANGED, PAGE_DELIVERY_LADDER, AUDITION_PIXEL_OUTPUT_LIMIT, AUDITION_REVIEW_DISPATCH_UNKNOWN, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, pageLadderHoldSchema, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
 import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
   sceneRelationRenderInstructions, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
@@ -1212,7 +1212,7 @@ export const FATAL_AUDITION_CODES = new Set(['audition_cancelled', 'audition_bud
   'audition_transport_policy', 'audition_diagnostic_scope', 'local_scale_replay_wire', 'local_scale_replay_collision', 'local_scale_first_call']);
 /** A review that arrived but cannot be used is not a visual finding, so it is never a reason to draw another image. */
 export const UNUSABLE_REVIEW_CODES = new Set(['audition_pixel_schema', 'audition_pixel_provider_invalid', AUDITION_PIXEL_OUTPUT_LIMIT,
-  AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_FRAME_SWEEP_REVIEW_FILTERED]);
+  AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_FRAME_SWEEP_REVIEW_FILTERED, AUDITION_REVIEW_DISPATCH_UNKNOWN]);
 const errorCode = (error: unknown) => error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'audition_attempt_failed';
 async function attemptStep<T>(check: () => void, work: () => Promise<T>): Promise<{ value: T } | { error: string }> {
   try { const value = await work(); check(); return { value }; }
@@ -1369,8 +1369,9 @@ export async function judgeReviewedAuditionCandidate(a: { phase: 'sheet' | 'page
     reask = { firstError: firstProblem };
     // Codex F13: an output-limit cutoff is repeated with the EXACT original request (its one reserved exact-wire successor); only an answer
     // that arrived complete but failed validation gets review-error-recovery's named correction.
+    // dispatch-unknown-spent/v1: an unknowable first outcome is repeated exactly as well (no answer exists to correct).
     const second = await ask(`${a.step}_qa2`, undefined,
-      errorRecovery && firstProblem !== AUDITION_PIXEL_OUTPUT_LIMIT ? firstProblem : undefined);
+      errorRecovery && firstProblem !== AUDITION_PIXEL_OUTPUT_LIMIT && firstProblem !== AUDITION_REVIEW_DISPATCH_UNKNOWN ? firstProblem : undefined);
     if ('error' in second && 'judged' in first) reask = { ...reask, recoveryError: second.error };
     else outcome = second;
   }

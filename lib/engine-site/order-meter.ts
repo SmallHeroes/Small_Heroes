@@ -29,7 +29,7 @@ import { storyboardContinuationKey } from './storyboard-continuation-policy';
 import { readStoryboardRepairContinuationRecord } from './storyboard-repair-continuation-record';
 import { storyboardRepairContinuationKey } from './storyboard-repair-continuation-policy';
 import { readSameOrderContinuationRecord } from './same-order-continuation-record';
-import { sameOrderBoundDepartureFailedWire, sameOrderContinuationKey, sameOrderDispatchUnknown, sameOrderOwner } from './same-order-continuation-policy';
+import { ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE, sameOrderBoundDepartureFailedWire, sameOrderContinuationKey, sameOrderDispatchUnknown, sameOrderOwner } from './same-order-continuation-policy';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
 import { landmarkReviewContinuationKey } from './landmark-review-continuation-policy';
 import { frameReviewContinuationKey, isFrameReviewSuccessorStep } from './frame-review-materiality';
@@ -344,6 +344,10 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   const latePending = new Set(unknownSteps.length ? (await tx.atomicOperationReceipt.findMany({ where: { orderId: authority.orderId,
     operationKey: { in: unknownSteps.map(step => callKey(authority.orderId, step, 'pending')) } }, select: { operationKey: true } }))
     .map(row => row.operationKey) : []);
+  // Codex R2 P2: late evidence for the recorded claim (a provider id or a result) is a typed refusal at every reservation, read under this
+  // lock, never a ledger mismatch and never re-read under another authority; the worker parks it for immediate operator reconciliation.
+  for (const step of unknownSteps) if (results.has(step) || latePending.has(callKey(authority.orderId, step, 'pending')))
+    engineSiteFail(ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE);
   const spentUnknown = (step: string) => { const u = sameOrderDispatchUnknown(departureChain, step), c = claims.get(step);
     return !!u && !!c && c.wireSha256 === u.wireSha256 && c.maximumMicroUsd === u.reserveMicroUsd && !results.has(step) &&
       !latePending.has(callKey(authority.orderId, step, 'pending')); };
@@ -534,17 +538,17 @@ export async function reserveEngineCall(db: PrismaClient, input: {
 
 /** Presence is enough to forbid a second submission, even if checkpoint repair is still outstanding. */
 /**
- * dispatch-unknown-spent/v1, the final dispatch confirmation of the recorded review's `_qa2` (Codex HOLD on 06f7128c): under the Order lock,
- * the original claim must still stand alone (no provider id, no result). Late evidence is never touched; it fails closed for reconciliation.
+ * dispatch-unknown-spent/v1, the final dispatch confirmation of the recorded review's `_qa2`. The caller runs it INSIDE its final fenced
+ * lease write (the same transaction that locked the Order, re-checked its eligibility and the lease; Codex R2 P1), so nothing commits between
+ * this check and the dispatch gate. A late provider id or result is the typed late-evidence refusal (immediate operator reconciliation);
+ * the evidence itself is never touched.
  */
-export async function assertEngineDispatchUnknownAlone(db: PrismaClient, orderId: string, step: string) {
-  await db.$transaction(async tx => {
-    await lockOrder(tx, orderId);
-    const late = await tx.atomicOperationReceipt.findMany({ where: { orderId,
-      operationKey: { in: [callKey(orderId, step, 'pending'), callKey(orderId, step, 'result')] } }, select: { operationKey: true } });
-    if (late.length || !await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(orderId, step, 'claim') } }))
-      engineSiteFail('engine_same_order_dispatch_unknown_changed');
-  });
+export async function assertEngineDispatchUnknownAloneLocked(tx: Tx, orderId: string, step: string) {
+  const late = await tx.atomicOperationReceipt.findMany({ where: { orderId,
+    operationKey: { in: [callKey(orderId, step, 'pending'), callKey(orderId, step, 'result')] } }, select: { operationKey: true } });
+  if (late.length) engineSiteFail(ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE);
+  if (!await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(orderId, step, 'claim') } }))
+    engineSiteFail('engine_same_order_dispatch_unknown_changed');
 }
 
 export async function hasEngineCallClaim(db: Pick<Tx, 'atomicOperationReceipt'>, orderId: string, step: string) {

@@ -38,6 +38,9 @@ export const boundDepartureSchema = z.object({ version: z.literal('storyboard-te
  * a synthetic result); the step and its original dispatch stay consumed; the page's existing exact-wire `_qa2` slot asks the review once.
  */
 export const DISPATCH_UNKNOWN_SPENT = 'dispatch-unknown-spent/v1' as const;
+/** A provider id or result appeared for the recorded review after the record: its outcome is no longer unknown. Never a spend, never a
+ * refund: the worker parks for immediate operator reconciliation with every receipt preserved (Codex R2 P2). */
+export const ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE = 'engine_same_order_dispatch_unknown_late_evidence' as const;
 export const dispatchUnknownSchema = z.object({ version: z.literal(DISPATCH_UNKNOWN_SPENT),
   step: z.string().regex(/^page_[0-8]_[012]_qa$/), wireSha256: digest, claimPayloadHash: digest,
   reserveMicroUsd: z.number().int().positive().max(12_000_000), requestAssetId: z.string().regex(/^[A-Za-z0-9_-]{8,80}$/) }).strict();

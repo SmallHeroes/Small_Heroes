@@ -11,6 +11,11 @@ export const COVER_CAMERA_RECOVERY = 'cover-camera-recovery/v1' as const;
 export const LANDMARK_REVIEW_CATALOGUE = 'landmark-review-catalogue/v1' as const;
 export const PAGE_REDRAW_REASONS = ['identity', 'protected_finding', 'no_confirmed_defect'] as const;
 export const AUDITION_PIXEL_OUTPUT_LIMIT = 'audition_pixel_output_limit' as const;
+/**
+ * dispatch-unknown-spent/v1: the page's first review was claimed but its outcome is unknowable (no provider id, no result). It takes the
+ * same single exact-wire `_qa2` repeat as an output cutoff (nothing was returned to correct), but keeps its own genuine diagnostic.
+ */
+export const AUDITION_REVIEW_DISPATCH_UNKNOWN = 'audition_review_dispatch_unknown' as const;
 export const AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED = 'audition_page_recheck_budget_exhausted' as const;
 /** The meter refused the frame's correction drawing (edit or redraw) before dispatch: the first saved frame is held, nothing more is bought. */
 export const AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED = 'audition_page_correction_budget_exhausted' as const;
