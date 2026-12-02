@@ -7,6 +7,7 @@ import { reviewSimpleStoryboardDraft } from '@/lib/personal-wizard/simple-storyb
 import { existingChildAppearanceData, assertExistingChildAppearance, type ExistingChildAppearance } from '@/lib/personal-wizard/existing-child-appearance';
 import { PREPARATION_CONTRACTS } from '@/lib/personal-wizard/source-preparation-contracts';
 import { storyboardBoundCandidate } from '@/lib/personal-wizard/storyboard-bound-candidate';
+import { admitStoryboardPopulationSupplement, applyStoryboardPopulationSupplement } from '@/lib/personal-wizard/storyboard-population-supplement';
 import { STORYBOARD_REVIEW_CAPACITY } from '@/lib/personal-wizard/storyboard-review-capacity';
 import { personalBookProviderPayload, decodePersonalBookProviderOutput } from '@/lib/personal-wizard/book-openai';
 import { STORYBOARD_BOUND_REPAIR_VERSION, assertStoryboardRepair, isRefusalRepair, type StoryboardRepair, type AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
@@ -45,21 +46,47 @@ function scope(runtime:EngineRuntime){const c=runtime.checkpoint,a=c.authority;r
  * the origin. A draft without resolutions is its own candidate (the same object and bytes), so every existing binding is unchanged. */
 export function admitEngineBindingParent(runtime:EngineRuntime,snapshot:StorySnapshot,source:unknown,
  initial:{draft:unknown;diagnostic:{sourceDigest:string;storyboardDigest:string;rawReview:unknown}},repair?:AnyStoryboardRepair){
- const original=input(snapshot,source,repair,undefined,runtime.checkpoint.authority),book=compilePersonalStoryboard(original,initial.draft,engineBoardCompileFlags(runtime.checkpoint.authority)),review=storyboardReviewDisposition(book,initial.diagnostic.rawReview);
- if(!supported(review.disposition)||book.sourceDigest!==initial.diagnostic.sourceDigest||book.storyboardDigest!==initial.diagnostic.storyboardDigest)engineSiteFail('engine_binding_parent_not_supported');
+ const authority=runtime.checkpoint.authority,flags=engineBoardCompileFlags(authority);
+ const original=input(snapshot,source,repair,undefined,authority),book=compilePersonalStoryboard(original,initial.draft,flags),review=storyboardReviewDisposition(book,initial.diagnostic.rawReview);
+ if(book.sourceDigest!==initial.diagnostic.sourceDigest||book.storyboardDigest!==initial.diagnostic.storyboardDigest)engineSiteFail('engine_binding_parent_not_supported');
+ // A held parent binds ONLY through this order's typed population supplement (storyboard-population-supplement/v1): the held decision and
+ // the raw draft/review stay exactly as they are; the bound candidate gains only the named kinds and the fresh bound review judges it.
+ const held=supported(review.disposition)?undefined:engineHeldBoardSupplement(authority,book,initial.diagnostic.rawReview,initial.draft);
+ if(!supported(review.disposition)&&!held)engineSiteFail('engine_binding_parent_not_supported');
  // Resolutions exist only as the answer to a diagnosis that an ordinary repair of this stage carried and the compile above verified them
  // against. Any other history (no repair, a compile-refusal repair, resolutions the compiled plan does not carry) is unbound: it stops.
  const derived=storyboardBoundCandidate(initial.draft);
  if(derived&&(!repair||isRefusalRepair(repair)||(book.selfCheck?.resolutions?.length??0)!==derived.resolutions.length))
   engineSiteFail('engine_binding_history_unbound');
- const boundDraft=derived?derived.candidate:initial.draft;
+ const candidate=derived?derived.candidate:initial.draft;
+ const boundDraft=held?applyStoryboardPopulationSupplement(candidate,held.record):candidate;
+ // The world the bound board must equal: the parent's own, or (supplement only) the parent's raw draft with exactly the named kinds.
+ const worldBook=held?compilePersonalStoryboard(original,held.draft,flags):undefined;
  const parent=freeze({version:ENGINE_STORYBOARD_BINDING,scope:scope(runtime),source,sourceSha256:canonicalHash(source),draft:initial.draft,
   draftSha256:canonicalHash(initial.draft),review:initial.diagnostic.rawReview,reviewSha256:canonicalHash(initial.diagnostic.rawReview),book,
   boundDraft,boundDraftSha256:canonicalHash(boundDraft),
-  ...(derived?{history:{version:ENGINE_BOUND_CANDIDATE,repairSha256:canonicalHash(repair),resolutionsSha256:canonicalHash(derived.resolutions)}}:{})});
+  ...(derived?{history:{version:ENGINE_BOUND_CANDIDATE,repairSha256:canonicalHash(repair),resolutionsSha256:canonicalHash(derived.resolutions)}}:{}),
+  ...(held&&worldBook?{populationSupplement:{record:held.record,recordSha256:canonicalHash(held.record),heldDisposition:held.decision.disposition,worldBook}}:{})});
  parents.set(parent,canonicalHash(parent));return parent;
 }
 export type EngineStoryboardBindingParent=ReturnType<typeof admitEngineBindingParent>;
+/**
+ * This order's typed population supplement for exactly this held board, admitted against its raw review and raw draft
+ * (storyboard-population-supplement/v1), or undefined. The record rides only on the QA-only generic same-order chain (a binding whose parent
+ * hold is engine_storyboard_held); exactly one record must name this board. Never a pass: the decision stays held.
+ */
+export function engineHeldBoardSupplement(authority:EngineOrderAuthority,book:ReturnType<typeof compilePersonalStoryboard>,rawReview:unknown,rawDraft:unknown){
+ const records=(authority.sameOrderContinuations??[]).flatMap(b=>b.populationSupplement&&b.parentHold==='engine_storyboard_held'?[b.populationSupplement]:[])
+  .filter(r=>r.storyboardDigest===book.storyboardDigest);
+ if(records.length!==1||!authority.storyboardBindingPolicy)return undefined;
+ return admitStoryboardPopulationSupplement(book,rawReview,rawDraft,records[0]);
+}
+/** The held initial board continues to the child anchor only under engineHeldBoardSupplement (the gate before any anchor spend). */
+export function engineHeldInitialAdmitted(runtime:EngineRuntime,snapshot:StorySnapshot,source:unknown,
+ initial:{draft:unknown;diagnostic:{storyboardDigest:string;rawReview:unknown}},repair?:AnyStoryboardRepair){
+ const authority=runtime.checkpoint.authority,book=compilePersonalStoryboard(input(snapshot,source,repair,undefined,authority),initial.draft,engineBoardCompileFlags(authority));
+ return book.storyboardDigest===initial.diagnostic.storyboardDigest&&!!engineHeldBoardSupplement(authority,book,initial.diagnostic.rawReview,initial.draft);
+}
 function assertParent(parent:EngineStoryboardBindingParent,runtime:EngineRuntime,source:unknown){
  if(!parents.has(parent)||parents.get(parent)!==canonicalHash(parent)||canonicalHash(parent.scope)!==canonicalHash(scope(runtime))||canonicalHash(source)!==parent.sourceSha256)engineSiteFail('engine_binding_parent_changed');
 }
@@ -72,8 +99,10 @@ function world(book:ReturnType<typeof compilePersonalStoryboard>){
  const selfCheck=acceptedWorld.selfCheck;
  return selfCheck?.resolutions?.length?{...acceptedWorld,selfCheck:{...selfCheck,resolutions:[]}}:acceptedWorld;
 }
+/** A supplemented parent's world is its supplemented board (only the named population kinds differ from the held parent). */
+const parentWorld=(parent:EngineStoryboardBindingParent)=>'populationSupplement' in parent&&parent.populationSupplement?parent.populationSupplement.worldBook:parent.book;
 export function assertEngineBoundWorld(parent:EngineStoryboardBindingParent,book:ReturnType<typeof compilePersonalStoryboard>){
- if(!parents.has(parent)||parents.get(parent)!==canonicalHash(parent)||canonicalHash(world(parent.book))!==canonicalHash(world(book)))engineSiteFail('engine_binding_world_changed');
+ if(!parents.has(parent)||parents.get(parent)!==canonicalHash(parent)||canonicalHash(world(parentWorld(parent)))!==canonicalHash(world(book)))engineSiteFail('engine_binding_world_changed');
 }
 export function engineBindingOrigin(parent:EngineStoryboardBindingParent,existing:ExistingChildAppearance){
  if(!parents.has(parent)||parents.get(parent)!==canonicalHash(parent))engineSiteFail('engine_binding_parent_changed');
@@ -82,9 +111,13 @@ export function engineBindingOrigin(parent:EngineStoryboardBindingParent,existin
   canonicalHash(existing.child.clothing)!==canonicalHash(parent.book.plan.actorAppearance!.child.clothing))engineSiteFail('engine_binding_child_origin_changed');
  return {version:ENGINE_STORYBOARD_BINDING,parentSourceDigest:parent.book.sourceDigest,parentStoryboardDigest:parent.book.storyboardDigest,
   parentDraftSha256:parent.draftSha256,parentReviewSha256:parent.reviewSha256,appearanceSha256:canonicalHash(existingChildAppearanceData(existing)),
-  childImageSha256:existing.candidateSha,worldSha256:canonicalHash(world(parent.book)),plannerInvoked:false as const,
+  childImageSha256:existing.candidateSha,worldSha256:canonicalHash(world(parentWorld(parent))),plannerInvoked:false as const,
   // Only a derived candidate is recorded (its version, its bytes, and the repair chain and resolutions it set aside); otherwise exactly as before.
-  ...(parent.history?{boundCandidate:{...parent.history,draftSha256:parent.boundDraftSha256}}:{})};
+  ...(parent.history?{boundCandidate:{...parent.history,draftSha256:parent.boundDraftSha256}}:{}),
+  // Only a supplemented (held) parent records it: the typed record, the held disposition kept as it was, the parent's own world and the bound draft.
+  ...('populationSupplement' in parent&&parent.populationSupplement?{populationSupplement:{version:parent.populationSupplement.record.version,
+   recordSha256:parent.populationSupplement.recordSha256,heldDisposition:parent.populationSupplement.heldDisposition,
+   parentWorldSha256:canonicalHash(world(parent.book)),boundDraftSha256:parent.boundDraftSha256}}:{})};
 }
 export async function prepareEngineBoundStoryboard(runtime:EngineRuntime,snapshot:StorySnapshot,source:unknown,ports:EngineProviderPorts,
  parent:EngineStoryboardBindingParent,existing:ExistingChildAppearance){

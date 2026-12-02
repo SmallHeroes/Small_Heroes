@@ -68,7 +68,7 @@ import { LOCATION_GUIDE_LEGEND, locationSpatialGuide } from '@/lib/personal-wiza
 import { prepareEngineStorySource,prepareEngineStoryboard,engineStoryboardSupported,assertEngineInitialPreparation,assertEngineSupportedPreparationCache,
   assertEngineStoryRepairLineage,verifySavedStoryContinuation,type AdmittedEngineInitialPreparation } from './story-preparation';
 import { admitEngineBindingParent,prepareEngineBoundStoryboard,engineBoundRepairAvailable,
-  prepareEngineBoundRepair,assertEngineRestoredBinding } from './storyboard-binding';
+  prepareEngineBoundRepair,assertEngineRestoredBinding,engineHeldBoardSupplement,engineHeldInitialAdmitted } from './storyboard-binding';
 import type { StoryboardRepair, AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
 import { prepareEngineInitialStoryboards } from './storyboard-initial-stage';
 import { engineRefusalRepairAvailable, chainHasRefusalRepair } from './storyboard-refusal-repair-policy';
@@ -88,7 +88,10 @@ function restoreBoard(snapshot: OrderSnapshot, sourceResult: unknown, rawDraft: 
     true, true, true, undefined, true, true, repair, true, true, true, true, true, true, true, true, true,
     (authority?engineStoryboardContracts(authority,snapshot):PREPARATION_CONTRACTS).engineContinuity, existing);
   const book = compilePersonalStoryboard(source, rawDraft, engineBoardCompileFlags(authority));
-  if (!supported(storyboardReviewDisposition(book, rawReview).disposition)) engineSiteFail(ENGINE_STORYBOARD_HELD);
+  // The held BASE board (no child appearance) restores only under its typed population supplement, for its binding provenance; the bound
+  // board the frames come from must itself be supported.
+  if (!supported(storyboardReviewDisposition(book, rawReview).disposition) &&
+      !(existing === undefined && authority && engineHeldBoardSupplement(authority, book, rawReview, rawDraft))) engineSiteFail(ENGINE_STORYBOARD_HELD);
   return { book, source };
 }
 async function fiveViews(bytes: Buffer) {
@@ -321,7 +324,10 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
           initial=await prepareEngineStoryboard(runtime,snapshot,source,ports,'initial_repair_1',undefined,initialRepair);
         }
       }
-      if(!engineStoryboardSupported(initial.diagnostic.status))engineSiteFail(ENGINE_STORYBOARD_HELD);
+      // A held base board continues ONLY into the child binding, under this order's typed population supplement (storyboard-binding); the
+      // fresh bound review then decides. Absent the record, exactly the existing stop.
+      if(!engineStoryboardSupported(initial.diagnostic.status)&&!(authority.storyboardBindingPolicy&&engineHeldInitialAdmitted(runtime,snapshot,source,initial,initialRepair)))
+        engineSiteFail(ENGINE_STORYBOARD_HELD);
       let design: string;
       let photo: { image: AuditionImage; asset: EnginePrivateAsset } | null = null;
       if (snapshot.appearance.kind === 'private_photo') {

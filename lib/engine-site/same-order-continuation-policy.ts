@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { STORYBOARD_POPULATION_SUPPLEMENT } from '@/lib/personal-wizard/storyboard-population-supplement-policy';
 
 /**
  * Generic, append-only QA same-order successor (order cmx5bnkqc, 12/02 stop #3, after three bespoke successors). Each generation appends ONE
@@ -10,13 +11,19 @@ import { z } from 'zod';
 export const SAME_ORDER_CONTINUATION = 'engine-site-same-order-continuation/v1' as const;
 export const SAME_ORDER_CONTINUATION_KIND = 'engine_site_same_order_continuation_v1';
 export const sameOrderContinuationKey = (orderId: string, generation: number) => `engine-site/v1/${orderId}/same-order-continuation/${generation}`;
-/** The deterministic, size-fence storyboard stops such a successor may continue (both named storyboard holds, operator phase). */
-export const SAME_ORDER_PARENT_HOLDS = ['engine_storyboard_packet_limit', 'engine_storyboard_preparation_refused'] as const;
+/** The deterministic storyboard stops such a successor may continue (named storyboard holds, operator phase). engine_storyboard_held only
+ * with a typed population supplement (storyboard-population-supplement/v1) bound to that held board and review, never on its own. */
+export const SAME_ORDER_PARENT_HOLDS = ['engine_storyboard_packet_limit', 'engine_storyboard_preparation_refused', 'engine_storyboard_held'] as const;
 export type SameOrderParentHold = (typeof SAME_ORDER_PARENT_HOLDS)[number];
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const step = z.string().regex(/^[a-z0-9_]{1,80}$/);
-export const sameOrderContinuationBindingSchema = z.object({
+/** Shape only; the engine admits it against the compiled held board and its raw review (admitStoryboardPopulationSupplement). */
+export const populationSupplementSchema = z.object({ version: z.literal(STORYBOARD_POPULATION_SUPPLEMENT), storyboardDigest: digest, reviewDigest: digest,
+  draftSha256: digest, locationId: z.string().regex(/^[A-Za-z0-9_.-]{1,80}$/), addKinds: z.array(z.string().regex(/^[a-z]+(?:[ -][a-z]+){0,2}$/).max(40)).min(1).max(3),
+  evidence: z.object({ citation: z.string().regex(/^p[1-9]\d?:s[1-9]\d{0,2}$/), quote: z.string().min(1).max(3000) }).strict() }).strict();
+const supplementMatchesHold = (b: { parentHold: string; populationSupplement?: unknown }) => (b.parentHold === 'engine_storyboard_held') === (b.populationSupplement !== undefined);
+const sameOrderContinuationBindingObject = z.object({
   version: z.literal(SAME_ORDER_CONTINUATION), generation: z.number().int().min(1).max(20),
   parentAuthoritySha256: digest, parentCheckpointSha256: digest, parentLedgerSha256: digest, originalPaymentSha256: digest,
   parentHold: z.enum(SAME_ORDER_PARENT_HOLDS),
@@ -24,18 +31,20 @@ export const sameOrderContinuationBindingSchema = z.object({
   // step and pins exactly the same ledger (every prior paid call stays with its buyer).
   ownedSteps: z.array(step).max(40).refine(s => s.every((v, i) => i === 0 || s[i - 1] < v), 'sorted_unique'),
   activatedAt: z.number().int().positive(),
+  populationSupplement: populationSupplementSchema.optional(),
 }).strict();
+export const sameOrderContinuationBindingSchema = sameOrderContinuationBindingObject.refine(supplementMatchesHold, 'population_supplement_hold');
 export type SameOrderContinuationBinding = z.infer<typeof sameOrderContinuationBindingSchema>;
 /**
  * The one-order activation grant is specific: the observed hold, the generation, the exact immutable set of the parent's settled calls
  * (`parentSteps`) and the subset it owns, besides the checkpoint, ledger and payment pins. The chain code is reusable; a grant never is.
  */
-export const sameOrderContinuationGrantSchema = sameOrderContinuationBindingSchema.omit({ activatedAt: true, version: true }).extend({
+export const sameOrderContinuationGrantSchema = sameOrderContinuationBindingObject.omit({ activatedAt: true, version: true }).extend({
   version: z.literal(SAME_ORDER_CONTINUATION),
   parentSteps: z.array(step).min(1).max(160).refine(s => s.every((v, i) => i === 0 || s[i - 1] < v), 'sorted_unique'),
   orderId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/), sourceRevision: z.string().regex(/^[a-f0-9]{40}$/),
   expectedDeliveryFence: z.number().int().nonnegative(), expiresAt: z.number().int().positive(),
-}).strict();
+}).strict().refine(supplementMatchesHold, 'population_supplement_hold');
 export type SameOrderContinuationGrant = z.infer<typeof sameOrderContinuationGrantSchema>;
 /** The binding that owns a step (generation order), if any. */
 export const sameOrderOwner = (chain: readonly SameOrderContinuationBinding[] | undefined, stepId: string) =>

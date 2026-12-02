@@ -23,7 +23,9 @@ export async function executeQaQualityContinuationCas(tx: Pick<Prisma.Transactio
     /** Only the story-review successor, after its own exact parent-hold checks (story-review-continuation.ts). */
     'engine_infrastructure_unavailable' |
     /** Only the storyboard-repair successor, after its own exact parent-hold checks (storyboard-repair-continuation.ts). */
-    'engine_storyboard_packet_limit';
+    'engine_storyboard_packet_limit' |
+    /** Only the generic same-order successor WITH a typed population supplement of that held board (same-order-continuation-policy.ts). */
+    'engine_storyboard_held';
 }) {
   const updated = await tx.order.updateMany({
     where: {

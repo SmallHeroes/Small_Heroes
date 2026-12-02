@@ -705,6 +705,8 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
   return book;
 }
 
+/** The frozen page texts (cover title first) of the exact source a compiled book was compiled from (its own compile record). */
+export function storyboardBookTexts(book: PersonalStoryboard) { return previewStoryEvidence(assertBook(book).story).texts; }
 function assertBook(book: PersonalStoryboard) {
   const evidence = books.get(book);
   if (!evidence || evidence.serialized !== canonicalJson(book)) return fail('unvalidated_or_changed_book');

@@ -42,7 +42,8 @@ import { STORYBOARD_REPAIR_CONTINUATION, STORYBOARD_REPAIR_PARENT_HOLD } from '.
 import { readStoryboardRepairContinuationRecord } from '../storyboard-repair-continuation-record';
 import { STORYBOARD_REPAIR_CAPACITY, STORYBOARD_SPAN_CAPACITY } from '../local-trial-recovery-policy';
 import { activateEngineSameOrderContinuation, sameOrderHoldMatches } from '../same-order-continuation';
-import { SAME_ORDER_CONTINUATION } from '../same-order-continuation-policy';
+import { SAME_ORDER_CONTINUATION, sameOrderContinuationGrantSchema } from '../same-order-continuation-policy';
+import { STORYBOARD_POPULATION_SUPPLEMENT } from '@/lib/personal-wizard/storyboard-population-supplement-policy';
 import { MATERIAL_EVIDENCE_SPAN_RANGE } from '@/lib/personal-wizard/storyboard-material-function';
 import { latestSameOrderGeneration, readSameOrderContinuationRecord } from '../same-order-continuation-record';
 
@@ -467,5 +468,21 @@ describe('the classified storyboard view for the generic chain, from the server 
     // Once published the server no longer offers it.
     const again = await (await handleEngineOperator(new NextRequest(url), orderId, ports)).json();
     expect(again.sameOrderContinuationAvailable).toBeUndefined();
+  });
+});
+
+describe('storyboard-population-supplement/v1 on the generic chain (shape only; admission is storyboard-binding\'s)', () => {
+  const supplement = { version: STORYBOARD_POPULATION_SUPPLEMENT, storyboardDigest: 'a'.repeat(64), reviewDigest: 'b'.repeat(64), draftSha256: 'c'.repeat(64),
+    locationId: 'city_air', addKinds: ['sock'], evidence: { citation: 'p5:s2', quote: 'A fictional sentence.' } };
+  const grant = { version: SAME_ORDER_CONTINUATION, generation: 3, orderId, sourceRevision: 'e'.repeat(40), expectedDeliveryFence: 5,
+    parentHold: 'engine_storyboard_held', parentSteps: ['initial_storyboard'], ownedSteps: [], parentAuthoritySha256: 'd'.repeat(64),
+    parentCheckpointSha256: 'd'.repeat(64), parentLedgerSha256: 'd'.repeat(64), originalPaymentSha256: 'd'.repeat(64), expiresAt: Date.now() + 1000 };
+  it('engine_storyboard_held is continuable ONLY with a supplement, and a supplement only on that hold', () => {
+    expect(sameOrderContinuationGrantSchema.safeParse({ ...grant, populationSupplement: supplement }).success).toBe(true);
+    expect(sameOrderContinuationGrantSchema.safeParse(grant).success).toBe(false);
+    expect(sameOrderContinuationGrantSchema.safeParse({ ...grant, parentHold: 'engine_storyboard_preparation_refused', populationSupplement: supplement }).success).toBe(false);
+    for (const change of [{ addKinds: [] }, { addKinds: ['Sock'] }, { addKinds: ['a', 'b', 'c', 'd'] }, { evidence: { citation: 'p05:s2', quote: 'x' } },
+      { evidence: { citation: 'p0:s1', quote: 'x' } }, { draftSha256: 'x' }, { extra: true }])
+      expect(sameOrderContinuationGrantSchema.safeParse({ ...grant, populationSupplement: { ...supplement, ...change } }).success, JSON.stringify(change)).toBe(false);
   });
 });
