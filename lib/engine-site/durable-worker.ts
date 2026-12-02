@@ -294,7 +294,14 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       // Renewing the same fenced lease is safe after one ambiguous pooler error.
       if (isRetryablePoolerError(error) && !signal.aborted) return renewLease();
       throw error;
-    }).catch(cause => { heartbeatFailure = { cause }; controller.abort(); }).finally(() => { heartbeatInFlight = false; });
+    }).catch(cause => {
+      // heartbeat-transient-tolerance/v1: the initial lease already outlives the whole invocation, and every write and the dispatch
+      // gate run their own fenced lease check. A transient database error on the renewal is therefore not an ownership loss; aborting
+      // here only cut a paid call between its claim and its provider id (order cmx64vmh, page_6_0_qa, P2028 x2 → outcome unknown).
+      // Only a definitive loss (or a non-transient error) still aborts; the next heartbeat retries a transient one.
+      if (isRetryablePoolerError(cause) && !signal.aborted && now() < expiry.getTime() - 60_000) return;
+      heartbeatFailure = { cause }; controller.abort();
+    }).finally(() => { heartbeatInFlight = false; });
   }, 20_000);
   const runtime: EngineRuntime = {
     check, signal, checkpoint,

@@ -529,7 +529,7 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
     expect(await meter()).toMatchObject({ logicalCalls: 1, pendingCalls: 0, knownEstimateMicroUsd: 20 });
   });
 
-  it.each([1, 2])('uses one fenced heartbeat retry before reloading prepared work (%i pooler failures)', async failures => {
+  it.each([1, 2, 4])('a transient heartbeat failure never aborts the invocation (%i pooler failures; heartbeat-transient-tolerance/v1)', async failures => {
     const s = await setup(), original = s.plan();
     let heartbeat: (() => void) | undefined;
     const setTimer = globalThis.setInterval;
@@ -540,31 +540,52 @@ describe('same GenerationJob + actual meter/SQL fences, synthetic providers only
     const prepared: PreparedEngineCall = { ...original, async execute(pending, signal, guard) {
       const transact = s.db.$transaction;
       let remaining = failures;
+      let beats: ReturnType<typeof setInterval> | undefined;
       try {
         await new Promise<void>((resolve, reject) => {
           const timeout = setTimeout(() => reject(Error('heartbeat control did not complete')), 2500);
           const done = () => { clearTimeout(timeout); resolve(); };
-          signal.addEventListener('abort', done, { once: true });
+          signal.addEventListener('abort', () => reject(Error('a transient heartbeat failure aborted the invocation')), { once: true });
           s.db.$transaction = ((...args: unknown[]) => {
             if (remaining-- > 0) return Promise.reject(Object.assign(Error('synthetic pooler failure'), { code: 'P2028' }));
             return Promise.resolve(Reflect.apply(transact, s.db, args)).then(result => { done(); return result; });
           }) as typeof transact;
+          // Each beat retries once inside; a swallowed transient failure is retried by the next beat.
+          beats = setTimer(() => heartbeat!(), 10);
+        });
+      } finally { clearInterval(beats); s.db.$transaction = transact; }
+      expect(signal.aborted).toBe(false);
+      return original.execute(pending, signal, guard);
+    } };
+    const result = await s.invoke(async r => { await r.call(prepared); });
+    expect(result).toMatchObject({ kind: 'progress' });
+    expect(s.execute).toHaveBeenCalledTimes(1);
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 1, knownEstimateMicroUsd: 20 });
+  });
+
+  it('a non-transient heartbeat failure still aborts before dispatch (no claim, no call)', async () => {
+    const s = await setup(), original = s.plan();
+    let heartbeat: (() => void) | undefined;
+    const setTimer = globalThis.setInterval;
+    vi.spyOn(globalThis, 'setInterval').mockImplementation(((callback: () => void, delay: number) => {
+      if (delay === 20_000) heartbeat = callback;
+      return setTimer(callback, delay);
+    }) as typeof setInterval);
+    const prepared: PreparedEngineCall = { ...original, async execute(pending, signal, guard) {
+      const transact = s.db.$transaction;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timeout = setTimeout(() => reject(Error('heartbeat control did not complete')), 2500);
+          signal.addEventListener('abort', () => { clearTimeout(timeout); resolve(); }, { once: true });
+          s.db.$transaction = (() => Promise.reject(Object.assign(Error('synthetic definitive failure'), { code: 'P2002' }))) as unknown as typeof transact;
           heartbeat!();
         });
       } finally { s.db.$transaction = transact; }
       return original.execute(pending, signal, guard);
     } };
-    const result = await s.invoke(async r => { await r.call(prepared); });
-    if (failures === 1) {
-      expect(result).toMatchObject({ kind: 'progress' });
-    } else {
-      expect(result).toMatchObject({ kind: 'held', code: 'engine_worker_cancelled', operatorParked: false,
-        diagnosis: { chain: [{ name: 'EngineSiteError', code: 'engine_worker_cancelled' }, { name: 'Error', code: 'P2028' }] } });
-      expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 0 });
-      expect(await s.invoke(async r => { await r.call(original); })).toMatchObject({ kind: 'progress' });
-    }
-    expect(s.execute).toHaveBeenCalledTimes(1);
-    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 1, knownEstimateMicroUsd: 20 });
+    expect(await s.invoke(async r => { await r.call(prepared); })).toMatchObject({ kind: 'held', code: 'engine_worker_cancelled', operatorParked: false });
+    expect(s.execute).not.toHaveBeenCalled();
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 0 });
   });
 
   it('never submits an older orphaned claim with a missing job checkpoint call', async () => {
