@@ -278,6 +278,10 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     {data.frameSweepAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('collect_illustration_diagnostics')}>
       השלמת האיורים והצגת הממצאים לכל הספר
     </button></p>}
+    {/* The generic same-order chain parents on non-storyboard holds too (engine_worker_saved_result_unusable); the server decides. */}
+    {data.sameOrderContinuationAvailable && <p><button disabled={busy} onClick={() => void continueQualityHold('continue_same_order')}>
+      להמשיך את אותה הזמנה מהקבלות השמורות
+    </button></p>}
     {data.pageHold && <section aria-label="פרטי האיור">
       <h2>{data.pageHold.pageNumber === 0 ? 'כריכה' : 'עמוד ' + data.pageHold.pageNumber}</h2>
       <p>{pageHoldReasons[data.pageHold.reason]}</p>

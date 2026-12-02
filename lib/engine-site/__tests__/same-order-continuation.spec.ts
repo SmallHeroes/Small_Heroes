@@ -525,6 +525,20 @@ describe('the classified storyboard view for the generic chain, from the server 
     const again = await (await handleEngineOperator(new NextRequest(url), orderId, ports)).json();
     expect(again.sameOrderContinuationAvailable).toBeUndefined();
   });
+
+  it('renders the one button on the generic infrastructure view too (a non-storyboard parent hold such as engine_worker_saved_result_unusable)', () => {
+    const base = { kind: 'infrastructure', code: 'engine_worker_saved_result_unusable', canResume: false, actions: [], paymentCases: [] };
+    const render = (view: Record<string, unknown>) => {
+      vi.stubGlobal('React', React);
+      vi.mocked(React.useState).mockReset().mockReturnValueOnce([view, vi.fn()]).mockReturnValueOnce(['', vi.fn()])
+        .mockReturnValueOnce(['', vi.fn()]).mockReturnValueOnce([false, vi.fn()]);
+      return buttons(PersonalBookReview({ orderId })).filter(b => label(b.children).trim() === target);
+    };
+    const offered = render({ ...base, sameOrderContinuationAvailable: true });
+    expect(offered).toHaveLength(1);
+    expect(offered[0].disabled).toBe(false);
+    expect(render(base)).toHaveLength(0);
+  });
 });
 
 describe('storyboard-population-supplement/v1 on the generic chain (shape only; admission is storyboard-binding\'s)', () => {
