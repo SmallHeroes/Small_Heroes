@@ -26,6 +26,8 @@ import { readStoryReviewContinuationRecord } from './story-review-continuation-r
 import { storyReviewContinuationKey } from './story-review-continuation-policy';
 import { readStoryboardContinuationRecord } from './storyboard-continuation-record';
 import { storyboardContinuationKey } from './storyboard-continuation-policy';
+import { readStoryboardRepairContinuationRecord } from './storyboard-repair-continuation-record';
+import { storyboardRepairContinuationKey } from './storyboard-repair-continuation-policy';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
 import { landmarkReviewContinuationKey } from './landmark-review-continuation-policy';
 import { frameReviewContinuationKey, isFrameReviewSuccessorStep } from './frame-review-materiality';
@@ -80,6 +82,9 @@ export function engineCallAuthorityDigest(authority: EngineOrderAuthority, step:
   // storyboard successor: story steps not carried by a kept story-review binding belong to the held parent's authority.
   if ((authority.storyboardContinuation?.historicalSteps as readonly string[] | undefined)?.includes(step))
     return authority.storyboardContinuation!.parentAuthoritySha256;
+  // storyboard-repair successor: a carried step not bound by an inherited binding above (the first planner answer) is the held parent's.
+  if ((authority.storyboardRepairContinuation?.historicalSteps as readonly string[] | undefined)?.includes(step))
+    return authority.storyboardRepairContinuation!.parentAuthoritySha256;
   if (authority.landmarkReviewContinuation?.historicalSteps.includes(step)) return authority.landmarkReviewContinuation.parentAuthoritySha256;
   if (authority.frameReviewContinuation?.historicalSteps.includes(step)) return authority.frameReviewContinuation.parentAuthoritySha256;
   if (authority.qaFrameSweep?.historicalSteps.includes(step)) return authority.qaFrameSweep.parentAuthoritySha256;
@@ -92,9 +97,11 @@ export const isCarriedEngineCall = (authority: EngineOrderAuthority, step: strin
   authority.coverContinuation?.historicalSteps.includes(step) ||
   !!authority.appearanceContinuation && APPEARANCE_PARENT_STEPS.includes(step) ||
   !!(authority.storyReviewContinuation?.historicalSteps as readonly string[] | undefined)?.includes(step) ||
-  !!(authority.storyboardContinuation?.historicalSteps as readonly string[] | undefined)?.includes(step);
+  !!(authority.storyboardContinuation?.historicalSteps as readonly string[] | undefined)?.includes(step) ||
+  !!(authority.storyboardRepairContinuation?.historicalSteps as readonly string[] | undefined)?.includes(step);
 
-export const carriedHistoryError = (authority: EngineOrderAuthority) => authority.storyboardContinuation
+export const carriedHistoryError = (authority: EngineOrderAuthority) => authority.storyboardRepairContinuation
+  ? 'engine_storyboard_repair_continuation_history_changed' : authority.storyboardContinuation
   ? 'engine_storyboard_continuation_history_changed' : authority.storyReviewContinuation
   ? 'engine_story_review_continuation_history_changed' : authority.qaFrameSweep
   ? 'engine_qa_frame_sweep_history_changed' : authority.frameReviewContinuation
@@ -102,7 +109,8 @@ export const carriedHistoryError = (authority: EngineOrderAuthority) => authorit
   ? 'engine_landmark_review_continuation_history_changed'
   : authority.coverContinuation ? 'engine_cover_continuation_history_changed' : 'engine_appearance_continuation_history_changed';
 
-const carriedWriteError = (authority: EngineOrderAuthority) => authority.storyboardContinuation
+const carriedWriteError = (authority: EngineOrderAuthority) => authority.storyboardRepairContinuation
+  ? 'engine_storyboard_repair_continuation_parent_closed' : authority.storyboardContinuation
   ? 'engine_storyboard_continuation_parent_closed' : authority.storyReviewContinuation
   ? 'engine_story_review_continuation_parent_closed' : authority.qaFrameSweep
   ? 'engine_qa_frame_sweep_parent_closed' : authority.frameReviewContinuation
@@ -172,6 +180,13 @@ async function requireAuthority(tx: Tx, authority: EngineOrderAuthority): Promis
   }
   if (authority.appearanceContinuation) {
     const record = await readAppearanceContinuationRecord(tx, authority.orderId);
+    if (!record || authorityDigest(record.authority) !== authorityDigest(authority))
+      engineSiteFail('engine_authority_missing_or_changed');
+    await requireAuthority(tx, record.parentCheckpoint.authority);
+    return;
+  }
+  if (authority.storyboardRepairContinuation) {
+    const record = await readStoryboardRepairContinuationRecord(tx, authority.orderId);
     if (!record || authorityDigest(record.authority) !== authorityDigest(authority))
       engineSiteFail('engine_authority_missing_or_changed');
     await requireAuthority(tx, record.parentCheckpoint.authority);
@@ -256,9 +271,10 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   const continuation = authority.storyContinuation;
   // A storyboard successor pins every carried story row (its own and a kept story-review binding's) in its one ledger pin.
   const carried = authority.landmarkReviewContinuation ?? authority.coverContinuation ?? authority.appearanceContinuation ??
-    authority.storyboardContinuation ?? authority.storyReviewContinuation;
+    authority.storyboardRepairContinuation ?? authority.storyboardContinuation ?? authority.storyReviewContinuation;
   const carriedSteps: readonly string[] = authority.landmarkReviewContinuation?.historicalSteps ?? authority.coverContinuation?.historicalSteps ??
-    (authority.appearanceContinuation ? APPEARANCE_PARENT_STEPS : authority.storyboardContinuation?.historicalSteps ??
+    (authority.appearanceContinuation ? APPEARANCE_PARENT_STEPS : authority.storyboardRepairContinuation?.historicalSteps ??
+      authority.storyboardContinuation?.historicalSteps ??
       authority.storyReviewContinuation?.historicalSteps ?? []);
   const frameReview = authority.frameReviewContinuation;
   const sweep = authority.qaFrameSweep;
@@ -300,6 +316,7 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
         !results.get(step)?.privateResultAssetId)))
     engineSiteFail(authority.landmarkReviewContinuation ? 'engine_landmark_review_continuation_parent_ledger_changed'
       : authority.coverContinuation ? 'engine_cover_continuation_parent_ledger_changed'
+        : authority.storyboardRepairContinuation ? 'engine_storyboard_repair_continuation_parent_ledger_changed'
         : authority.storyboardContinuation ? 'engine_storyboard_continuation_parent_ledger_changed'
         : authority.storyReviewContinuation ? 'engine_story_review_continuation_parent_ledger_changed' : 'engine_appearance_continuation_parent_ledger_changed');
   if (frameReview && (storyContinuationLedgerPin(frameReviewRows) !== frameReview.parentLedgerSha256 ||
@@ -430,6 +447,8 @@ export async function reserveEngineCall(db: PrismaClient, input: {
         engineSiteFail('engine_story_review_continuation_parent_closed');
       if (!authority.storyboardContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: storyboardContinuationKey(authority.orderId) } }))
         engineSiteFail('engine_storyboard_continuation_parent_closed');
+      if (!authority.storyboardRepairContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: storyboardRepairContinuationKey(authority.orderId) } }))
+        engineSiteFail('engine_storyboard_repair_continuation_parent_closed');
       if (!authority.landmarkReviewContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: landmarkReviewContinuationKey(authority.orderId) } }))
         engineSiteFail('engine_landmark_review_continuation_parent_closed');
       if (!authority.frameReviewContinuation && await tx.atomicOperationReceipt.findUnique({ where: { operationKey: frameReviewContinuationKey(authority.orderId) } }))

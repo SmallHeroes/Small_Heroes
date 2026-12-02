@@ -44,6 +44,7 @@ const checkpointSchema = z.object({
   appearanceParentAuthority: engineOrderAuthoritySchema.optional(),
   storyReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   storyboardParentAuthority: engineOrderAuthoritySchema.optional(),
+  storyboardRepairParentAuthority: engineOrderAuthoritySchema.optional(),
   landmarkReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   frameReviewParentAuthority: engineOrderAuthoritySchema.optional(),
   qaFrameSweepParentAuthority: engineOrderAuthoritySchema.optional(),
@@ -62,7 +63,14 @@ const checkpointSchema = z.object({
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
   outputs: z.record(z.string().uuid()), waiting: z.object({ step: z.string(), requiredMs: z.number() }).strict().nullable(),
-}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, storyReviewParentAuthority, storyboardParentAuthority, landmarkReviewParentAuthority, frameReviewParentAuthority, qaFrameSweepParentAuthority, qaFrameRepairParentAuthority }, ctx) => {
+}).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, storyReviewParentAuthority, storyboardParentAuthority, storyboardRepairParentAuthority, landmarkReviewParentAuthority, frameReviewParentAuthority, qaFrameSweepParentAuthority, qaFrameRepairParentAuthority }, ctx) => {
+  // The storyboard-repair successor's parent is the exact held storyboard successor; both its bindings are inherited unchanged.
+  if (authority.storyboardRepairContinuation ? !storyboardRepairParentAuthority || storyboardRepairParentAuthority.storyboardRepairContinuation ||
+      !storyboardRepairParentAuthority.storyboardContinuation || storyboardRepairParentAuthority.orderId !== authority.orderId ||
+      canonicalHash(storyboardRepairParentAuthority.storyboardContinuation) !== canonicalHash(authority.storyboardContinuation ?? null) ||
+      canonicalHash(storyboardRepairParentAuthority.storyReviewContinuation ?? null) !== canonicalHash(authority.storyReviewContinuation ?? null) ||
+      authorityDigest(storyboardRepairParentAuthority) !== authority.storyboardRepairContinuation.parentAuthoritySha256 : storyboardRepairParentAuthority !== undefined)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRepairParentAuthority'], message: 'storyboard_repair_continuation_parent_changed' });
   // The storyboard successor's parent is the exact held authority; a story-review binding it carried is kept unchanged by the successor.
   if (authority.storyboardContinuation ? !storyboardParentAuthority || storyboardParentAuthority.storyboardContinuation ||
       storyboardParentAuthority.orderId !== authority.orderId ||

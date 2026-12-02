@@ -20,7 +20,8 @@ import {STORYBOARD_BOUND_REPAIR_VERSION} from '@/lib/personal-wizard/storyboard-
 import {ENGINE_BOUND_REPAIR_STEP,ENGINE_BOUND_REPAIR_REVIEW_STEP} from '../storyboard-binding-policy';
 import {engineBoundRepairAvailable} from '../storyboard-binding';
 import {localInitialRepairBody,prepareEngineStoryboard,engineStoryboardRequest} from '../story-preparation';
-import {ENGINE_STORYBOARD_PACKET_LIMIT} from '../contract';
+import {ENGINE_STORYBOARD_PACKET_LIMIT,engineOrderAuthoritySchema} from '../contract';
+import {STORYBOARD_REPAIR_CAPACITY,storyboardRepairReserveMicroUsd} from '../local-trial-recovery-policy';
 import {engineErrorChain} from '../failure-diagnosis';
 import {personalBookOutputLimits} from '@/lib/personal-wizard/book-config';
 
@@ -106,6 +107,27 @@ describe('local rehearsal of the current customer engine',()=>{
   // A test authority keeps the historical generation timer.
   const test={...authority(),purpose:'test' as const};now=10_000;const old=responsesPlan(test,null),u=runtime(test as any,{now:()=>now,pause:async()=>{now+=60_000;}});
   await expect(u.r.call(old.plan as any)).rejects.toThrow('local_trial_pending_deadline');expect(now).toBeLessThan(10_000+600_000);
+ });
+ it('storyboard-repair-capacity/v1: a complete repair just over the historical 120 KB whole wire is measured by its slot reserve; without the opt-in, unchanged',()=>{
+  const a=currentV2(),withCapacity={...a,storyboardRepairCapacityPolicy:STORYBOARD_REPAIR_CAPACITY} as typeof a;
+  const call=(bytes:number):any=>({stage:'storyboard',instructions:'Synthetic planner instructions.',input:'x'.repeat(bytes),schema:z.object({}).strict(),
+   maxOutputTokens:personalBookOutputLimits(8).storyboardOutputTokens,context:{narrativeSpreads:8,sourceDigest:'a'.repeat(64)}});
+  const repair={parentStoryboardDigest:'a'.repeat(64),draft:{},review:{}};
+  const wireOf=(b:any)=>Buffer.byteLength(JSON.stringify({...b,background:true,store:false}));
+  const overhead=wireOf(localInitialRepairBody(a,call(1_000),repair,'initial_storyboard_repair_1'))-1_000,big=call(121_000-overhead);
+  // The live shape (cmx5bnkqc): the whole escaped wire is over 120 KB, the request is complete and well inside the $1.20 slot's reserve.
+  expect(()=>localInitialRepairBody(a,big,repair,'initial_storyboard_repair_1')).toThrow('engine_initial_repair_wire_limit');
+  const body=localInitialRepairBody(withCapacity,big,repair,'initial_storyboard_repair_1');
+  const wire=Buffer.byteLength(JSON.stringify({...body,background:true,store:false}));
+  expect(wire).toBeGreaterThan(120_000);expect(body.input).toBe(big.input);
+  expect(storyboardRepairReserveMicroUsd(wire,body.max_output_tokens)).toBeLessThanOrEqual(1_200_000);
+  // The same body as without the opt-in (nothing truncated, compacted or added): only the size rule differs.
+  const small=call(1_000);expect(localInitialRepairBody(withCapacity,small,repair,'initial_storyboard_repair_1')).toEqual(localInitialRepairBody(a,small,repair,'initial_storyboard_repair_1'));
+  // Over the slot reserve the request is still refused before any reservation; the reserve formula is the platform's (1 token per byte, 10%).
+  expect(storyboardRepairReserveMicroUsd(300_000,50_000)).toBeGreaterThan(1_200_000);
+  expect(storyboardRepairReserveMicroUsd(120_287,50_000)).toBe(814_632);
+  // Opt-in is current-engine only.
+  expect(engineOrderAuthoritySchema.safeParse({...authority(),storyboardRepairCapacityPolicy:STORYBOARD_REPAIR_CAPACITY}).success).toBe(false);
  });
  it('a storyboard repair request over a real build fence (provider body, route ceiling) is the named packet hold, before any plan or reservation',()=>{
   const a=currentV2(),p={fetch:vi.fn() as unknown as typeof globalThis.fetch,openAIKey:()=>'unused',anthropicKey:()=>'unused'};

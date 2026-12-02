@@ -29,6 +29,8 @@ import { appearanceContinuationAuthoritySchema, APPEARANCE_CLOSED_SLOTS, APPEARA
   APPEARANCE_REPLACEMENTS, APPEARANCE_NEW_STEPS } from './appearance-continuation-policy';
 import { storyReviewContinuationAuthoritySchema } from './story-review-continuation-policy';
 import { storyboardContinuationAuthoritySchema } from './storyboard-continuation-policy';
+import { storyboardRepairContinuationAuthoritySchema } from './storyboard-repair-continuation-policy';
+import { STORYBOARD_REPAIR_CAPACITY } from './local-trial-recovery-policy';
 import { LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewContinuationAuthoritySchema, landmarkReviewSuccessorStep } from './landmark-review-continuation-policy';
 import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinuationAuthoritySchema,
   frameReviewSuccessorStep, isFrameReviewSuccessorStep } from './frame-review-materiality';
@@ -127,6 +129,10 @@ export const engineOrderAuthoritySchema = z.object({
   storyReviewContinuation: storyReviewContinuationAuthoritySchema.optional(),
   /** QA same-order successor after a deterministic storyboard-preparation stop that followed a fully settled story (storyboard-continuation). */
   storyboardContinuation: storyboardContinuationAuthoritySchema.optional(),
+  /** QA same-order successor after the first planner answer settled and its repair request was refused by a size fence (storyboard-repair-continuation). */
+  storyboardRepairContinuation: storyboardRepairContinuationAuthoritySchema.optional(),
+  /** Opt-in (current engine): storyboard repair requests are measured by the provider text fence and the slot reserve (storyboard-repair-capacity/v1). */
+  storyboardRepairCapacityPolicy: z.literal(STORYBOARD_REPAIR_CAPACITY).optional(),
   landmarkReviewContinuation: landmarkReviewContinuationAuthoritySchema.optional(),
   landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
   frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
@@ -318,6 +324,14 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyReviewContinuation'], message: 'story_review_continuation_bundle_incomplete' });
   // The storyboard successor keeps the parent's exact slots; it composes only with the parent's own story-review binding, whose carried
   // steps are a subset of its own (those keep their original authority).
+  if (value.storyboardRepairCapacityPolicy !== undefined && (!current || !value.responseSchemaPolicy))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRepairCapacityPolicy'], message: 'repair_capacity_current_engine_only' });
+  // The storyboard-repair successor inherits its parent's storyboard binding (and a story-review binding that one kept), whose carried steps
+  // are a subset of its own, and adds the measured repair capacity; it composes with no other continuation.
+  if (value.storyboardRepairContinuation && (!current || !value.storyboardContinuation || value.storyboardRepairCapacityPolicy !== STORYBOARD_REPAIR_CAPACITY ||
+      value.storyboardContinuation.historicalSteps.some(step => !(value.storyboardRepairContinuation!.historicalSteps as readonly string[]).includes(step)) ||
+      value.storyboardRepairContinuation.historicalSteps.some(step => !value.budget.steps.some(slot => slot.id === step))))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRepairContinuation'], message: 'storyboard_repair_continuation_bundle_incomplete' });
   if (value.storyboardContinuation && (!current || value.appearanceContinuation || value.storyContinuation || value.coverContinuation ||
       value.landmarkReviewContinuation || value.frameReviewContinuation || value.qaFrameSweep || value.qaFrameRepair ||
       value.storyboardContinuation.historicalSteps.some(step => !value.budget.steps.some(slot => slot.id === step)) ||

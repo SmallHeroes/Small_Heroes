@@ -36,7 +36,7 @@ import { engineSiteFail, ENGINE_STORY_COMPARISON_RETRY_HELD, ENGINE_STORY_CONTEN
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { engineRefusalOutsideCalls } from './failure-policy';
 import {compactSchemaDefinitions} from '@/scripts/personal-opus-storyboard-transport';
-import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD} from './local-trial-recovery-policy';
+import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD,STORYBOARD_REPAIR_CAPACITY,storyboardRepairReserveMicroUsd} from './local-trial-recovery-policy';
 import type {SimpleStoryboardDiagnosticCall} from '@/lib/personal-wizard/simple-storyboard-diagnostic';
 import { enginePreparationContracts, engineStoryboardContracts } from './storyboard-concurrency-policy';
 import { withStoryboardAppearanceSource } from './storyboard-appearance-source';
@@ -64,7 +64,14 @@ export function localInitialRepairBody(authority:EngineOrderAuthority,call:Simpl
  if(!(['initial_storyboard_repair_1','initial_storyboard_repair_2'].includes(step)&&repair?.binding===undefined||extended||bound)||!repair||call.stage!=='storyboard'||call.maxOutputTokens>50_000||(authority.purpose!=='test'&&!isCurrentCustomerEngine(authority))||authority.budget.steps.find(s=>s.id===step)?.maximumMicroUsd!==LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD)engineSiteFail('engine_initial_repair_authority');
  }
  const body=personalBookProviderPayload(call,'gpt-6.1-sol');body.text.format.schema=compactSchemaDefinitions(body.text.format.schema);
- if(Buffer.byteLength(JSON.stringify({...body,background:true,store:false}))>LOCAL_INITIAL_REPAIR_WIRE_BYTES)engineSiteFail('engine_initial_repair_wire_limit');return body;
+ const wireBytes=Buffer.byteLength(JSON.stringify({...body,background:true,store:false}));
+ // storyboard-repair-capacity/v1: the complete request must fit this slot's own reserve (the provider-plan text fence still applies after);
+ // without the opt-in, exactly the historical whole-wire constant.
+ if(authority.storyboardRepairCapacityPolicy===STORYBOARD_REPAIR_CAPACITY){
+  const slot=authority.budget.steps.find(s=>s.id===step)?.maximumMicroUsd;
+  if(slot===undefined||storyboardRepairReserveMicroUsd(wireBytes,body.max_output_tokens)>slot)engineSiteFail('engine_initial_repair_wire_limit');
+ }else if(wireBytes>LOCAL_INITIAL_REPAIR_WIRE_BYTES)engineSiteFail('engine_initial_repair_wire_limit');
+ return body;
 }
 /** The size fences a storyboard request is built against, each named by an engine code (the provider builder's own codes are not trusted ids). */
 function requestFence(error:unknown){
@@ -413,6 +420,17 @@ export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:Sto
     prefix==='prep'?(call.stage==='storyboard'?'prep_storyboard_0':'prep_storyboard_0_review'):
     prefix==='bound_repair'?(call.stage==='storyboard'?ENGINE_BOUND_REPAIR_STEP:ENGINE_BOUND_REPAIR_REVIEW_STEP):
      (call.stage==='storyboard'?repairStep:`${repairStep}_review`);
+   // storyboard-repair successor: a stage call the held parent settled (the first planner answer) is rebuilt with that parent's authority
+   // and served only from its settled receipt (the meter refuses to reserve it again); the repair and everything later are the successor's.
+   const repairSuccessor=runtime.checkpoint.authority.storyboardRepairContinuation;
+   const carried=!!repairSuccessor&&(repairSuccessor.historicalSteps as readonly string[]).includes(step);
+   let callAuthority=runtime.checkpoint.authority;
+   if(carried){
+    const parent=runtime.checkpoint.storyboardRepairParentAuthority,saved=runtime.checkpoint.calls[step];
+    if(!parent||authorityDigest(parent)!==repairSuccessor!.parentAuthoritySha256)engineSiteFail('engine_storyboard_repair_continuation_parent_changed');
+    if(!saved?.settled||!saved.resultAssetId)engineSiteFail('engine_storyboard_repair_continuation_history_changed');
+    callAuthority=parent;
+   }
    // The complete request is built and checked against every size fence before runtime.call reserves anything.
    const plan=engineStoryboardRequest(()=>{
     let body;
@@ -420,7 +438,7 @@ export async function prepareEngineStoryboard(runtime:EngineRuntime,snapshot:Sto
      body=localInitialRepairBody(runtime.checkpoint.authority,call,anyRepair,repairStep);
     }else if(call.stage==='storyboard'&&prefix==='bound_repair')body=localInitialRepairBody(runtime.checkpoint.authority,call,repair,ENGINE_BOUND_REPAIR_STEP);
     else body=call.stage==='storyboard'?prepareSolWritingWire(call).payload:personalBookProviderPayload(call,'gpt-6.1-sol');
-    return prepareEngineResponse(runtime.checkpoint.authority,step,body,x=>decodePersonalBookProviderOutput(call,x),ports);
+    return prepareEngineResponse(callAuthority,step,body,x=>decodePersonalBookProviderOutput(call,x),ports);
    });
    const answer=await runtime.call(plan);
    if(call.stage==='storyboard'){draft=answer.output;planned.draft=answer.output;planned.sourceDigest=call.context.sourceDigest;}return answer.output;

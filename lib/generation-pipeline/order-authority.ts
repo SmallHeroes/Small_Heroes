@@ -21,7 +21,9 @@ export async function executeQaQualityContinuationCas(tx: Pick<Prisma.Transactio
   orderId: string; ownerId: string; deliveryFence: number; inputVersion: number; paymentId: string;
   qualityHold: 'engine_story_reading_held' | 'engine_illustration_page_held' | 'engine_storyboard_preparation_refused' | 'engine_qa_frame_sweep_complete' |
     /** Only the story-review successor, after its own exact parent-hold checks (story-review-continuation.ts). */
-    'engine_infrastructure_unavailable';
+    'engine_infrastructure_unavailable' |
+    /** Only the storyboard-repair successor, after its own exact parent-hold checks (storyboard-repair-continuation.ts). */
+    'engine_storyboard_packet_limit';
 }) {
   const updated = await tx.order.updateMany({
     where: {

@@ -38,6 +38,7 @@ function renderHold(data: {
   storyboardReviews?: QaStoryboardReview[];
   diagnosis?: Pick<EngineFailureDiagnosis, 'chain' | 'at'>;
   storyboardContinuationAvailable?: boolean;
+  storyboardRepairContinuationAvailable?: boolean;
   appearanceContinuationAvailable?: boolean;
 }) {
   vi.stubGlobal('React', React);
@@ -85,6 +86,17 @@ describe('operator quality hold view', () => {
     // Not offered in an unrelated domain's view.
     expect(renderHold({ code: 'engine_illustration_page_held', qualityHoldDomain: 'illustration', storyboardContinuationAvailable: true }))
       .not.toContain('להמשיך את אותה הזמנה לתכנון האיורים');
+  });
+
+  // Live order cmx5bnkqc (12/02 01:31Z): the repair-request size stop is a storyboard-domain hold; its same-order continuation renders there.
+  it('offers the same-order storyboard-repair continuation in the storyboard hold view only when the server says it is available', () => {
+    const held = { code: 'engine_storyboard_packet_limit', qualityHoldDomain: 'storyboard' as const, diagnosis };
+    const offered = renderHold({ ...held, storyboardRepairContinuationAvailable: true });
+    expect(offered).toContain('להמשיך את אותה הזמנה לתיקון לוח האיורים');
+    expect(offered).not.toContain('הזמנה שממתינה לטיפול בתקלת תשתית');
+    expect(offered).not.toContain('להמשיך את אותה הזמנה לתכנון האיורים');
+    for (const html of [renderHold(held), renderHold({ ...held, storyboardRepairContinuationAvailable: false })])
+      expect(html).not.toContain('להמשיך את אותה הזמנה לתיקון לוח האיורים');
   });
 
   it('leaves infrastructure holds in the ordinary operator view', () => {
