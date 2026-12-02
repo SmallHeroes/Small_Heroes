@@ -539,6 +539,28 @@ describe('the classified storyboard view for the generic chain, from the server 
     expect(offered[0].disabled).toBe(false);
     expect(render(base)).toHaveLength(0);
   });
+
+  it('the terminal stop asks once and sends nothing when declined', async () => {
+    const view = { kind: 'infrastructure', code: 'engine_worker_saved_result_unusable', canResume: false, actions: [], paymentCases: [], holdSha256: 'a'.repeat(64) };
+    const stop = (confirm: () => boolean) => {
+      vi.stubGlobal('React', React);
+      vi.mocked(React.useState).mockReset().mockReturnValueOnce([view, vi.fn()]).mockReturnValueOnce(['pasted text', vi.fn()])
+        .mockReturnValueOnce(['', vi.fn()]).mockReturnValueOnce([false, vi.fn()]);
+      const sent = vi.fn(async () => new Response('{}', { status: 409 }));
+      vi.stubGlobal('fetch', sent); vi.stubGlobal('window', { confirm: vi.fn(confirm), location: { assign: vi.fn() } });
+      const button = buttons(PersonalBookReview({ orderId })).find(b => label(b.children).trim() === 'עצירה והעברה להחזר')!;
+      expect(button.disabled).toBe(false);
+      button.onClick?.();
+      return sent;
+    };
+    const declined = stop(() => false);
+    await new Promise(r => setTimeout(r, 0));
+    expect((window.confirm as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect(declined).not.toHaveBeenCalled();
+    const accepted = stop(() => true);
+    await vi.waitFor(() => expect(accepted).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(String((accepted.mock.calls[0] as unknown as [string, RequestInit])[1].body))).toMatchObject({ action: 'fail' });
+  });
 });
 
 describe('storyboard-population-supplement/v1 on the generic chain (shape only; admission is storyboard-binding\'s)', () => {

@@ -138,7 +138,11 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
     } finally { setBusy(false); }
   }
   async function act(decision: 'approve' | 'reject' | 'off' | 'required' | 'resume' | 'fail') {
-    if (!data || data.kind==='payment_proof' || data.kind==='frame_diagnostic' || !reason.trim() || busy) return; setBusy(true); setMessage('');
+    if (!data || data.kind==='payment_proof' || data.kind==='frame_diagnostic' || !reason.trim() || busy) return;
+    // A terminal stop cannot be undone: ask once, naming the consequence (12/02 an order was failed by text pasted into the reason box).
+    if (decision === 'fail' && typeof window !== 'undefined' && typeof window.confirm === 'function' &&
+        !window.confirm('עצירה סופית: ההזמנה תועבר למסלול החזר ולא ניתן יהיה להמשיך אותה. לעצור?')) return;
+    setBusy(true); setMessage('');
     const policy = decision === 'off' || decision === 'required';
     try {
       const res = await fetch(policy ? '/api/engine-site/v1/review-policy' : `/api/engine-site/v1/review/${encodeURIComponent(orderId)}`, {
