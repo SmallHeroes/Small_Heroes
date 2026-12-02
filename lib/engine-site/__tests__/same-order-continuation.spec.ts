@@ -561,6 +561,23 @@ describe('the classified storyboard view for the generic chain, from the server 
     await vi.waitFor(() => expect(accepted).toHaveBeenCalledTimes(1));
     expect(JSON.parse(String((accepted.mock.calls[0] as unknown as [string, RequestInit])[1].body))).toMatchObject({ action: 'fail' });
   });
+
+  it.each([
+    ['infrastructure hold, no confirm function', { code: 'engine_worker_saved_result_unusable' }, {}],
+    ['story hold, non-callable confirm', { code: 'engine_story_reading_held', qualityHoldDomain: 'story' }, { confirm: null }],
+    ['infrastructure hold, a non-true answer', { code: 'engine_worker_saved_result_unusable' }, { confirm: () => 'yes' }],
+  ])('the terminal stop fails closed without an explicit true (%s)', async (_label, hold, dialog) => {
+    const view = { kind: 'infrastructure', canResume: false, actions: [], paymentCases: [], holdSha256: 'a'.repeat(64), ...hold };
+    vi.stubGlobal('React', React);
+    vi.mocked(React.useState).mockReset().mockReturnValueOnce([view, vi.fn()]).mockReturnValueOnce(['pasted text', vi.fn()])
+      .mockReturnValueOnce(['', vi.fn()]).mockReturnValueOnce([false, vi.fn()]);
+    const sent = vi.fn(async () => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', sent); vi.stubGlobal('window', { ...dialog, location: { assign: vi.fn() } });
+    const button = buttons(PersonalBookReview({ orderId })).find(b => label(b.children).trim() === 'עצירה והעברה להחזר')!;
+    button.onClick?.();
+    await new Promise(r => setTimeout(r, 0));
+    expect(sent).not.toHaveBeenCalled();
+  });
 });
 
 describe('storyboard-population-supplement/v1 on the generic chain (shape only; admission is storyboard-binding\'s)', () => {
