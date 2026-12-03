@@ -711,6 +711,43 @@ describe('deployment-bound hosted QA queue', () => {
     expect(([...pending.values()][before] as { wake: { epoch?: number } }).wake.epoch).toBe(Date.parse(resumed.action.decidedAt));
   });
 
+  it('seals the book before scheduling acceptance in its own signed queue callback', async () => {
+    const { parent } = await setup();
+    const pending = queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const { enqueueEngineQaOrder } = await import('../qa-queue');
+    const binding = engineQaQueueBinding(configuredEngineSpendPolicy())!;
+    await confirmEngineQaFakePayment(db(), orderId, parent.id, binding);
+    await enqueueEngineQaOrder(orderId, binding);
+    await handleEngineQaQueueWake(db(), [...pending.values()][0]);
+    const recipe = vi.fn<EngineRecipe>(async runtime => {
+      await runtime.save('materialized_book', { synthetic: 'sealed book' });
+      await runtime.advance('accept');
+    });
+    route.recipe = recipe;
+    route.reconcile.mockResolvedValueOnce({ status: 'retry_scheduled' }).mockResolvedValueOnce({ status: 'operator_review' });
+
+    await handleEngineQaQueueWake(db(), [...pending.values()][1]);
+    expect(route.reconcile).not.toHaveBeenCalled();
+    expect(recipe).toHaveBeenCalledTimes(1);
+    expect(pending.size).toBe(3);
+    const job = (await db().generationJob.findUnique({ where: { orderId } }))!;
+    expect(job).toMatchObject({ currentStage: 'engine_site_accept', lockedBy: null });
+    const sealed = parseEngineCheckpoint(job.pipelineCache);
+    expect(sealed.phase).toBe('accept');
+    expect(sealed.outputs.materialized_book).toBeTruthy();
+
+    await handleEngineQaQueueWake(db(), [...pending.values()][2]);
+    expect(route.reconcile).toHaveBeenCalledTimes(1);
+    expect(pending.size).toBe(4); // A transient, free acceptance failure gets its normal retry.
+    await handleEngineQaQueueWake(db(), [...pending.values()][3]);
+    expect(route.reconcile).toHaveBeenCalledTimes(2);
+    expect(recipe).toHaveBeenCalledTimes(1);
+    expect(pending.size).toBe(4);
+    expect(parseEngineCheckpoint((await db().generationJob.findUnique({ where: { orderId } }))!.pipelineCache)).toEqual(sealed);
+    expect(await db().atomicOperationReceipt.findMany({ where: { orderId, kind: 'engine_site_call_claim_v1' } })).toEqual([]);
+  });
+
   // Codex QA F3 reproducer: a sealed book whose last wake was lost gets one free acceptance wake; no generation, no provider claim.
   it('recovers a runnable acceptance checkpoint when the last wake was lost, through the queued finalization entry', async () => {
     const { parent } = await setup();

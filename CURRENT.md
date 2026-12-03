@@ -1,5 +1,11 @@
 # SmallHeroes — Current Technical State
 
+## 2026-12-03 — Give hosted QA acceptance its own queue callback
+
+- The existing Bar order sealed nine illustrated scenes, nine verified Dad recordings and a valid Linux PDF. The Vercel queue callback subsequently timed out at 800 seconds while checking the sealed book for automatic acceptance. The Reader and PDF opened through the protected operator view.
+- The local follow-up uses the already signed queue continuation after the worker reaches `accept`. The next callback performs the same free acceptance checks with a fresh runtime window. The non-queue worker keeps its existing entry point and acceptance sequence.
+- The new synthetic queue case fails on the prior code and passes on the fix. It checks the sealed checkpoint, an acceptance retry, the end of the queue chain and zero new provider claims. Four related suites pass 38 tests and TypeScript passes. The change is local pending independent review. [Decision gate and runtime evidence](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/book-defects-resilience-20261130/dispatch-unknown-cmx64vmh/CODEX-DECISION-GATE-ACCEPT-QUEUE.md>)
+
 ## 2026-12-03 — Worker recovery after a fully reserved page review
 
 - The protected QA continuation at `16b61a6e` resumed the existing order with 49 verified saved results. The original unanswered page review retained its full reserve. A different, previously unused review slot sent the same request for the same saved illustration once.

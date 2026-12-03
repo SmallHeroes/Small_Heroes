@@ -48,7 +48,7 @@ async function runWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 
     const result = await reconcileEngineBook(db, orderId, { storage, origin: engineSiteOrigin() });
     return ['retry_scheduled', 'busy'].includes(result.status);
   };
-  // Queue redelivery can resume free acceptance after the worker sealed the book.
+  // A fresh queue callback can complete free acceptance after the worker sealed the book.
   if (queued && engineFulfillmentEnabled() && checkpoint?.phase === 'accept')
     return await reconcile() ? { kind: 'pending' as const, phase: 'accept' as const } :
       { kind: 'progress' as const, phase: 'accept' as const };
@@ -85,8 +85,9 @@ async function runWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 
   if (engineFulfillmentEnabled()) {
     if (result.kind === 'held' && result.terminalWritten) await failEngineOrder(db, orderId, result.code);
     else if (result.kind === 'progress' && result.phase === 'accept') {
-      const retry = await reconcile();
-      if (queued && retry) return { kind: 'pending' as const, phase: 'accept' as const };
+      // Readmission verifies the entire archive. Give it a new invocation instead of the time left after generation.
+      if (queued) return { kind: 'pending' as const, phase: 'accept' as const };
+      await reconcile();
     }
   }
   return result;
