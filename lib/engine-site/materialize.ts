@@ -8,7 +8,7 @@ import type { PersonalWizardOptions } from '@/lib/personal-wizard/options';
 import type { SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { attemptStatus, localEvaluationEligible, pageDeliverable } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { authorityDigest, boundBookManifest, engineBookManifestSchema, engineSiteFail } from './contract';
-import { assetBytesSha256, loadEnginePrivateAsset, persistEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
+import { assetBytesSha256, loadEnginePrivateAsset, persistEnginePrivateAsset, readEnginePrivateBytes, type EnginePrivateAsset } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
 import type { EngineRuntime } from './durable-worker';
 import {localEntitiesPreparedSource,localMediaRecovery,type LocalEntitiesPreparation} from './local-current-entities';
@@ -84,11 +84,11 @@ export function validateEngineMaterializedBook(runtime: Pick<EngineRuntime, 'che
   return book;
 }
 export async function verifyEngineBookAsset(db: PrismaClient, storage: EnginePrivateStorage, runtime: Pick<EngineRuntime, 'checkpoint'>,
-  ref: z.infer<typeof assetRef>, kind: 'page' | 'audio' | 'pdf') {
+  ref: z.infer<typeof assetRef>, kind: 'page' | 'audio' | 'pdf', onVerified?: (asset: EnginePrivateAsset) => void) {
   const a = await loadEnginePrivateAsset(db, ref.assetId), c = runtime.checkpoint;
   if (a.ownerId !== c.ownerId || a.draftId !== c.draftId || a.orderId !== c.authority.orderId || a.kind !== kind || a.sha256 !== ref.sha256 ||
       a.contentType !== ({ page: 'image/png', audio: 'audio/mpeg', pdf: 'application/pdf' } as const)[kind]) engineSiteFail('engine_reader_asset_changed');
-  return readEnginePrivateBytes(storage, a);
+  return readEnginePrivateBytes(storage, a, onVerified);
 }
 
 async function materializeQaFrameRepair(runtime: EngineRuntime, args: { db: PrismaClient; storage: EnginePrivateStorage; pdf?: typeof buildEngineBookPdf; assets?: EngineMaterializationAssets }) {

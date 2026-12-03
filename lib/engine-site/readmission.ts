@@ -22,7 +22,7 @@ import { frameReviewModel, nativeReviewReceiptStep } from './frame-review-materi
 import { nativePlanningAuthority } from './landmark-review-continuation-record';
 import { engineDispatchUnknownSpent, engineRecordedBoundCut, engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
 import { sameOrderBoundDepartureFailedWire, sameOrderDispatchUnknown } from './same-order-continuation-policy';
-import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
+import { assetBytesSha256, loadEnginePrivateAsset, readEnginePrivateBytes, type EnginePrivateAsset } from './private-assets';
 import { engineCallAuthorityDigest, hasEngineCallClaim, readEngineCallPending, readEngineCallResult } from './order-meter';
 import type { EnginePrivateStorage } from './private-storage';
 import type { EngineReaderContext } from './reader';
@@ -31,7 +31,6 @@ import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
 import { evaluatePageChildResemblanceVision, planPageChildResemblanceVisionRequest, PAGE_CHILD_RESEMBLANCE_MIN_THRESHOLD } from '@/lib/generation-pipeline/page-child-resemblance-vision';
 import { callEngineNarration } from './narration';
 import { narrationVoice, prepareNarrationWire } from '@/scripts/personal-book-narration';
-import { assetBytesSha256 } from './private-assets';
 import type {AdmittedEngineInitialPreparation} from './story-preparation';
 import type {AdmittedEngineChildBindingPreparation} from './local-trial-child-binding';
 import type {AdmittedEngineLocationRepairPreparation} from './local-trial-location-repair';
@@ -40,13 +39,14 @@ import {checkLocalEntitiesPreparation,localEntitiesPreparedSource,localSettledMe
 
 /** Rebuild the entire producer through its real compilers, raw saved provider answers and native resume gates.
  * No grant, lease, provider execute(), key, mutation or replacement answer is available in this runtime. */
-export async function admitEngineBookEvidence(db: PrismaClient, storage: EnginePrivateStorage, context: EngineReaderContext) {
+export async function admitEngineBookEvidence(db: PrismaClient, storage: EnginePrivateStorage, context: EngineReaderContext,
+  onVerified?: (asset: EnginePrivateAsset) => void) {
   const checkpoint = context.checkpoint;
   const readJson = async (id: string) => {
     const asset = await loadEnginePrivateAsset(db, id);
     if (asset.kind !== 'receipt' || asset.orderId !== context.order.id || asset.ownerId !== checkpoint.ownerId || asset.draftId !== checkpoint.draftId)
       engineSiteFail('engine_readmission_asset_changed');
-    return JSON.parse((await readEnginePrivateBytes(storage, asset)).toString('utf8'));
+    return JSON.parse((await readEnginePrivateBytes(storage, asset, onVerified)).toString('utf8'));
   };
   const result = async (step: string): Promise<EngineProviderResult> => {
     const r = await readEngineCallResult(db, checkpoint.authority, step), c = checkpoint.calls[step];

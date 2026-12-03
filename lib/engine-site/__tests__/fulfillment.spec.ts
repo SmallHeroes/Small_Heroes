@@ -122,6 +122,35 @@ describe('page-delivery-ladder/v1 reaches the customer through the real material
 });
 
 describe('personal automatic path + audited launch gate + existing readiness/outbox/refund (synthetic only)', () => {
+  it('uses the verified final media once during a single acceptance invocation', async () => {
+    const s = await setup();
+    const refs = [...s.c.book.pages.flatMap(p => [p.image, p.audio]), s.c.book.pdf];
+    const assets = await Promise.all(refs.map(ref => loadEnginePrivateAsset(s.db, ref.assetId)));
+    const reads = vi.spyOn(s.storage, 'read');
+
+    expect(await s.reconcile()).toMatchObject({ status: 'operator_review' });
+    for (const asset of assets) expect(reads.mock.calls.filter(([key]) => key === asset.key)).toHaveLength(1);
+    expect(await s.db.atomicOperationReceipt.findMany({ where: { orderId: 'synthetic_order', kind: 'engine_site_admission_v1' } })).toHaveLength(1);
+  });
+  it('still refuses unread archive bytes or changed metadata from a previously verified file', async () => {
+    const unread = await setup();
+    const archived = await loadEnginePrivateAsset(unread.db, unread.c.checkpoint.outputs.native_book);
+    unread.objects.set(archived.key, Buffer.from('changed unread archive'));
+    expect(await unread.reconcile()).toMatchObject({ status: 'failed' });
+    expect(await unread.db.atomicOperationReceipt.findMany({ where: { kind: 'engine_site_admission_v1' } })).toEqual([]);
+
+    const changed = await setup();
+    const pdf = await loadEnginePrivateAsset(changed.db, changed.c.book.pdf.assetId);
+    const read = changed.storage.read;
+    changed.storage.read = async key => {
+      if (key === pdf.key) await changed.db.wizardSession.update({ where: { sessionId: `engine-site-asset/v1/${pdf.assetId}` },
+        data: { data: { ...pdf, bytes: pdf.bytes + 1 } } });
+      return read(key);
+    };
+    expect(await changed.reconcile()).toMatchObject({ status: 'failed' });
+    expect(await changed.db.atomicOperationReceipt.findMany({ where: { kind: 'engine_site_admission_v1' } })).toEqual([]);
+  });
+
   it('M15 a delivered book cannot acquire a new infrastructure hold after a storage outage', async () => {
     const s = await setup(), policy = await readEngineLaunchPolicy(s.db);
     await changeEngineLaunchPolicy(s.db, { expectedPolicySha256: policyDigest(policy), idempotencyKey: 'm15_delivery_off',

@@ -66,9 +66,11 @@ export async function verifyEngineOrderPhoto(db: AssetDb, assetId: string, owner
     engineSiteFail('engine_private_photo_access_denied');
   return asset;
 }
-export async function readEnginePrivateBytes(storage: EnginePrivateStorage, asset: EnginePrivateAsset) {
+export async function readEnginePrivateBytes(storage: EnginePrivateStorage, asset: EnginePrivateAsset,
+  onVerified?: (asset: EnginePrivateAsset) => void) {
   const bytes = await storage.read(asset.key);
   if (bytes.length !== asset.bytes || assetBytesSha256(bytes) !== asset.sha256) engineSiteFail('engine_private_bytes_changed');
+  onVerified?.(asset);
   return bytes;
 }
 export async function persistEnginePrivateAsset(db: AssetDb, storage: EnginePrivateStorage,

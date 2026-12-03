@@ -15,7 +15,7 @@ import { inspectEngineOrderMeter, lockEngineOrder, requireRegisteredEngineAuthor
 import { parseEngineCheckpoint } from './durable-worker';
 import { admitEngineBookEvidence } from './readmission';
 import { engineDeterministicFailure, recordEngineInfrastructureFault, engineRecoveryDue, clearEngineInfrastructureFault } from './failure-policy';
-import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
+import { loadEnginePrivateAsset, readEnginePrivateBytes, type EnginePrivateAsset } from './private-assets';
 import { decodeEngineAudio,validateEngineNarrationAudio } from './narration';
 import { verifyEngineBookAsset } from './materialize';
 import { loadEngineReaderBook, type EngineReaderContext } from './reader';
@@ -91,9 +91,36 @@ export type EngineFulfillmentPorts = { storage: EnginePrivateStorage; origin: st
   admit?: typeof admitEngineBookEvidence; decodeAudio?: typeof decodeEngineAudio };
 const admissionSchema = z.object({ version: z.literal('engine-site-admission/v1'), automatic: automaticSchema,
   bindings: z.array(z.object({ assetId: z.string().uuid(), sha256: digestSchema, bytes: z.number().int().positive() }).strict()).max(1000) }).strict();
+
+async function checkArchiveInBatches<Item, Result>(items: readonly Item[], check: (item: Item) => Promise<Result>) {
+  const results: Result[] = [];
+  for (let offset = 0; offset < items.length; offset += 4) {
+    // Cap simultaneous private downloads and preserve the previous archive order for refusals.
+    const batch = await Promise.allSettled(items.slice(offset, offset + 4).map(check));
+    for (const checked of batch) {
+      if (checked.status === 'rejected') throw checked.reason;
+      results.push(checked.value);
+    }
+  }
+  return results;
+}
+
 async function admittedAutomatic(db: PrismaClient, c: EngineReaderContext, ports: EngineFulfillmentPorts) {
   const cp = c.checkpoint, inputHash = canonicalHash({ authority: authorityDigest(cp.authority), bookSha256: c.bookSha256,
     outputs: cp.outputs, calls: cp.calls }), operationKey = `engine-site/v1/${c.order.id}/admission/${c.bookSha256}`;
+  const ids = [...new Set([...Object.values(cp.outputs), ...Object.values(cp.calls).flatMap(x => [x.requestAssetId, ...(x.resultAssetId ? [x.resultAssetId] : [])]),
+    ...c.book.pages.flatMap(p => [p.image.assetId, p.audio.assetId]), c.book.pdf.assetId])];
+  // Proofs are small binding digests scoped to this invocation. Any later invocation checks the bytes afresh.
+  const verified = new Map<string, string>();
+  const rememberVerified = (asset: EnginePrivateAsset) => {
+    const binding = canonicalHash(asset), previous = verified.get(asset.assetId);
+    if (previous && previous !== binding) engineSiteFail('engine_readmission_asset_changed');
+    verified.set(asset.assetId, binding);
+  };
+  const confirmArchiveBytes = async (asset: EnginePrivateAsset) => {
+    if (verified.has(asset.assetId)) rememberVerified(asset);
+    else await readEnginePrivateBytes(ports.storage, asset, rememberVerified);
+  };
   const existing = await db.atomicOperationReceipt.findUnique({ where: { operationKey } });
   let admitted: z.infer<typeof admissionSchema>;
   if (existing) {
@@ -102,40 +129,38 @@ async function admittedAutomatic(db: PrismaClient, c: EngineReaderContext, ports
     if (!parsed.success) engineSiteFail('engine_readmission_admission_changed'); admitted = parsed.data;
   } else {
     const meter = await inspectEngineOrderMeter(db, cp.authority);
-    const pages = await (ports.admit ?? admitEngineBookEvidence)(db, ports.storage, c);
+    const pages = ports.admit ? await ports.admit(db, ports.storage, c) :
+      await admitEngineBookEvidence(db, ports.storage, c, rememberVerified);
     for (const page of c.book.pages) {
-      const image = await verifyEngineBookAsset(db, ports.storage, c, page.image, 'page'), metadata = await sharp(image).metadata();
+      const image = await verifyEngineBookAsset(db, ports.storage, c, page.image, 'page', rememberVerified), metadata = await sharp(image).metadata();
       if (metadata.format !== 'png' || metadata.width !== 1024 || metadata.height !== 1536) engineSiteFail('engine_final_image_invalid');
-      const audio = await verifyEngineBookAsset(db, ports.storage, c, page.audio, 'audio'); await (ports.decodeAudio ?? validateEngineNarrationAudio)(audio);
+      const audio = await verifyEngineBookAsset(db, ports.storage, c, page.audio, 'audio', rememberVerified); await (ports.decodeAudio ?? validateEngineNarrationAudio)(audio);
     }
-    const pdf = await PDFDocument.load(await verifyEngineBookAsset(db, ports.storage, c, c.book.pdf, 'pdf'));
+    const pdf = await PDFDocument.load(await verifyEngineBookAsset(db, ports.storage, c, c.book.pdf, 'pdf', rememberVerified));
     if (pdf.getPageCount() !== 9) engineSiteFail('engine_final_pdf_invalid');
     const automatic = evaluateAutomaticAcceptance({ authority: cp.authority, manifest: c.book.manifest,
       frames: pages.map(p => ({ pageNumber: p.pageNumber, attempt: p.chosen, ...(p.delivery ? { delivery: p.delivery } : {}) })), prerequisiteHolds: meter.blocked ? ['engine_meter_blocked'] : [] });
     if (automatic.status !== 'accepted') engineSiteFail('engine_automatic_acceptance_held');
-    const ids = [...new Set([...Object.values(cp.outputs), ...Object.values(cp.calls).flatMap(x => [x.requestAssetId, ...(x.resultAssetId ? [x.resultAssetId] : [])]),
-      ...c.book.pages.flatMap(p => [p.image.assetId, p.audio.assetId]), c.book.pdf.assetId])];
-    const bindings = [];
-    for (const id of ids) {
+    const bindings = await checkArchiveInBatches(ids, async id => {
       const asset = await loadEnginePrivateAsset(db, id);
       if (asset.ownerId !== cp.ownerId || asset.orderId !== c.order.id || asset.draftId !== cp.draftId) engineSiteFail('engine_readmission_asset_changed');
-      await readEnginePrivateBytes(ports.storage, asset); bindings.push({ assetId: id, sha256: asset.sha256, bytes: asset.bytes });
-    }
+      await confirmArchiveBytes(asset);
+      return { assetId: id, sha256: asset.sha256, bytes: asset.bytes };
+    });
     admitted = admissionSchema.parse({ version: 'engine-site-admission/v1', automatic, bindings });
     admitted = admissionSchema.parse(await runAtomicOperation(db, { operationKey, orderId: c.order.id, kind: 'engine_site_admission_v1', payloadHash: canonicalHash({ inputHash, admitted }),
       beforeReceipt: async tx => { await currentBinding(tx, c); }, run: async () => admitted }));
   }
-  const expected = [...new Set([...Object.values(cp.outputs), ...Object.values(cp.calls).flatMap(x => [x.requestAssetId, ...(x.resultAssetId ? [x.resultAssetId] : [])]),
-    ...c.book.pages.flatMap(p => [p.image.assetId, p.audio.assetId]), c.book.pdf.assetId])].sort();
+  const expected = [...ids].sort();
   if (canonicalHash(admitted.bindings.map(x => x.assetId).sort()) !== canonicalHash(expected) || admitted.automatic.orderId !== c.order.id ||
       admitted.automatic.bookSha256 !== c.bookSha256 || admitted.automatic.authoritySha256 !== authorityDigest(cp.authority) || admitted.automatic.status !== 'accepted')
     engineSiteFail('engine_readmission_admission_changed');
-  for (const pin of admitted.bindings) {
+  await checkArchiveInBatches(admitted.bindings, async pin => {
     const asset = await loadEnginePrivateAsset(db, pin.assetId);
     if (asset.sha256 !== pin.sha256 || asset.bytes !== pin.bytes || asset.orderId !== c.order.id || asset.ownerId !== cp.ownerId)
       engineSiteFail('engine_readmission_asset_changed');
-    await readEnginePrivateBytes(ports.storage, asset);
-  }
+    await confirmArchiveBytes(asset);
+  });
   if ((await inspectEngineOrderMeter(db, cp.authority)).blocked) engineSiteFail('engine_automatic_acceptance_held');
   return admitted.automatic;
 }

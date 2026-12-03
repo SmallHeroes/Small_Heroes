@@ -1,5 +1,11 @@
 # SmallHeroes — Current Technical State
 
+## 2026-12-03 — Reuse verified bytes during one acceptance invocation
+
+- A fresh hosted callback for the sealed Bar book also exceeded 800 seconds. The materialized book remained available in protected QA. A subsequent invocation wrote the real automatic acceptance receipt for all 216 bound files on the pinned deployment.
+- Acceptance downloads private objects during semantic replay, during archive admission, and during the final pin check. The local correction reuses exact registry-binding digests for bytes verified in the current invocation. It keeps fresh metadata checks and reads every unverified object in groups of four, preserving failure order. Later invocations verify the bytes again.
+- Fulfillment, raw readmission and materialization pass all 69 tests. The media regression shows three reads before and one after. Altered metadata and unread corrupt archive bytes still prevent admission. TypeScript passes. The correction awaits independent QA and a hosted runtime measurement. [Decision gate and evidence](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/book-defects-resilience-20261130/dispatch-unknown-cmx64vmh/CODEX-DECISION-GATE-ACCEPTANCE-ARCHIVE.md>)
+
 ## 2026-12-03 — Give hosted QA acceptance its own queue callback
 
 - The existing Bar order sealed nine illustrated scenes, nine verified Dad recordings and a valid Linux PDF. The Vercel queue callback subsequently timed out at 800 seconds while checking the sealed book for automatic acceptance. The Reader and PDF opened through the protected operator view.
