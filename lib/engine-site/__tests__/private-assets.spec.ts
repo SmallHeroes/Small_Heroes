@@ -74,6 +74,31 @@ describe('private photo lifecycle with synthetic pixels', () => {
   });
 });
 describe('real Supabase SDK boundary, synthetic injected client', () => {
+  it('shares only an in-flight privacy check across reads, and refuses a later public bucket', async () => {
+    const keyPrefix = `${'a'.repeat(64)}/${'b'.repeat(64)}/`;
+    const keys = Array.from({ length: 4 }, () => `${keyPrefix}${randomUUID()}/${'c'.repeat(64)}`);
+    const privateBucket = { error: null, data: { id: ENGINE_PRIVATE_BUCKET, public: false } };
+    const getBucket = vi.fn(async () => privateBucket);
+    const download = vi.fn(async (key: string) => ({ error: null, data: new Blob([key]) }));
+    const client = { storage: { getBucket, from: () => ({ download }) } } as unknown as SupabaseClient;
+    const privateStore = enginePrivateStorage(client);
+
+    const pending = keys.map(key => privateStore.read(key));
+    await expect(privateStore.read('../invalid')).rejects.toThrow('key_invalid');
+    expect(await Promise.all(pending)).toEqual(keys.map(key => Buffer.from(key)));
+    expect(getBucket).toHaveBeenCalledTimes(1);
+    expect(download.mock.calls.map(([key]) => key)).toEqual(keys);
+
+    getBucket.mockResolvedValueOnce({ ...privateBucket, data: { id: ENGINE_PRIVATE_BUCKET, public: true } });
+    const blocked = await Promise.allSettled(keys.map(key => privateStore.read(key)));
+    expect(blocked).toEqual(keys.map(() => ({ status: 'rejected', reason: new Error('engine_private_bucket_required') })));
+    expect(getBucket).toHaveBeenCalledTimes(2);
+    expect(download).toHaveBeenCalledTimes(4);
+
+    await expect(privateStore.read(keys[0])).resolves.toEqual(Buffer.from(keys[0]));
+    expect(getBucket).toHaveBeenCalledTimes(3);
+  });
+
   it('refuses public/missing buckets and never asks for a public URL or upsert', async () => {
     const upload = vi.fn(async () => ({ error: null })); const sign = vi.fn(async () => ({ error: null,
       data: { signedUrl: `https://storage.invalid/storage/v1/object/sign/${ENGINE_PRIVATE_BUCKET}/synthetic?token=fixture` } }));

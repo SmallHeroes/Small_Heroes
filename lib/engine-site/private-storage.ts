@@ -13,25 +13,30 @@ const safeKey = (key: string) => {
 };
 /** No public URL, bucket creation, upsert or default-bucket fallback. SDK injection keeps tests key-free. */
 export function enginePrivateStorage(client: SupabaseClient): EnginePrivateStorage {
-  async function bucket(key: string) {
-    safeKey(key);
+  async function privateBucket() {
     const result = await client.storage.getBucket(ENGINE_PRIVATE_BUCKET);
     if (result.error || !result.data || result.data.public !== false || result.data.id !== ENGINE_PRIVATE_BUCKET)
       throw Error('engine_private_bucket_required');
     return client.storage.from(ENGINE_PRIVATE_BUCKET);
   }
+  let pendingReadBucket: ReturnType<typeof privateBucket> | undefined;
   return {
     async put(key, bytes, contentType) {
-      const result = await (await bucket(key)).upload(key, bytes, { contentType, upsert: false, cacheControl: '0' });
+      safeKey(key);
+      const result = await (await privateBucket()).upload(key, bytes, { contentType, upsert: false, cacheControl: '0' });
       if (result.error) throw Error('engine_private_upload_failed');
     },
     async read(key) {
-      const result = await (await bucket(key)).download(key);
+      safeKey(key);
+      // Share only the in-flight lookup. A later read must check the bucket again.
+      pendingReadBucket ??= privateBucket().finally(() => { pendingReadBucket = undefined; });
+      const result = await (await pendingReadBucket).download(key);
       if (result.error || !result.data) throw Error('engine_private_read_failed');
       return Buffer.from(await result.data.arrayBuffer());
     },
     async sign(key, downloadName) {
-      const result = await (await bucket(key)).createSignedUrl(key, 60, ...(downloadName ? [{ download: downloadName }] as const : []));
+      safeKey(key);
+      const result = await (await privateBucket()).createSignedUrl(key, 60, ...(downloadName ? [{ download: downloadName }] as const : []));
       if (result.error || !result.data?.signedUrl) throw Error('engine_private_sign_failed');
       const url = new URL(result.data.signedUrl);
       if (url.protocol !== 'https:' || !url.pathname.includes(`/object/sign/${ENGINE_PRIVATE_BUCKET}/`))
