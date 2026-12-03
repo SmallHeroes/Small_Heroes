@@ -1,5 +1,14 @@
 # SmallHeroes — Current Technical State
 
+## 2026-12-03 — Camera coverage measurement and in-place correction
+
+- Claude's preliminary read of `cb333449` identified the need to measure planned coverage, retain visible setting identity, and quantify the continuity-reference trade-off before a visual test. The prior implementation and this local follow-up await an independent technical disposition.
+- The opt-in storyboard diagnostic now reports per scene visit the count of distinct combinations of shot, angle and visible landmark IDs, the number and longest run of wide body frames, and the longest run of identical wide signatures. It reports the cover separately. A held storyboard still reports these measurements. The planner/reviewer payloads receive no metrics, no new steps or admission criteria.
+- The planner carries forward visible materials and established lighting in its existing per-frame scene description. The first draw uses that setting with the approved atlas. A bound in-place edit uses the edited image and the same scoped scene and physical state. Only location IDs from the visible area enter its render data. The judge still has the full design and the original evidence.
+- Bar's archived board has 6 distinct planned signatures over 8 body frames, with 5 wide frames, a three-wide run, and a two-frame identical wide run. The archived comparison control gives 7 eligible recipient pages under the previous reference rule and 0 under exact-camera matching when every potential earlier page is hypothetically supported. These values measure plan coverage and reference selection, not the rendered appearance. All 9 unflagged drawing prompt and context hashes still match the pinned original.
+- Preserve the current portrait composition targets for this milestone. A larger close-up requires an owner decision. For the proposed pages 6–8 proof, measure confirmed continuity findings and inspect recurring physical details against Bar's matched previous images. R17 pages 4–7 carry a separate historical HOLD. [Dry comparison and sample plan](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/book-defects-resilience-20261130/dispatch-unknown-cmx64vmh/CINEMATIC-THREE-FRAME-PROOF-PLAN.md>)
+- `codex/cinematic-coverage` remains local, based on `cb333449` for this follow-up. Six focused suites passed 626 tests. TypeScript passed. The combined Windows check's ordinary phase again failed to launch. Its specialist phase had 633 passing tests, the same three baseline guard failures, and two test-runner reporting timeouts. Local checks and archive replay spent $0. Visual production, authorization and deployment are pending their own gates.
+
 ## 2026-12-03 — Camera coverage within a shared location
 
 - Guy approved a general camera fix. A story for a five-year-old can stay in one setting. Each illustration can reveal a different part of it while the world, action and visual continuity follow the source.

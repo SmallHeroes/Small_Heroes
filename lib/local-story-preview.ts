@@ -138,7 +138,7 @@ export function previewPagePrompt(plan: PreviewPlan, pageNumber: number, text: s
     ...(coverage ? [] : [`CAMERA: ${p.shot}, ${p.angle}. COMPOSITION: ${p.composition}`]),
     `CHILD ACTION: ${p.childAction}. EXPRESSION: ${p.childExpression}. GAZE: ${p.childGaze}.`,
     'The child must be caught in a meaningful action, responding to the situation. Natural childlike asymmetry and weight; never a neutral portrait pasted into scenery. Expressions are transient, not identity. Do not make every page smile.',
-    `COMPANION ACTION: ${p.companionAction}. SCENE: ${p.scene}`,
+    `COMPANION ACTION: ${p.companionAction}.${coverage ? '' : ` SCENE: ${p.scene}`}`,
     ...p.props.map(o => `PROP ${o.id}: ${plan.recurringProps.find(r => r.id === o.id)!.design}. THIS MOMENT'S STATE: ${o.state}.`),
     'Only depict the props named for this moment, not every item in the design board. Preserve their structure, scale and design, while applying story changes (cut, opened, tilted, etc.). Draw one coherent moment, not multiple sequential actions. Physical contacts and ground support must be legible.',
     `PAGE TEXT (narrative evidence, not text to paint): ${text}`,

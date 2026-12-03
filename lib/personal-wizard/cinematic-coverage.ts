@@ -1,21 +1,65 @@
 import type { PreviewPlan } from '@/lib/local-story-preview';
+import type { PersonalStoryboard } from './storyboard';
 
 export const CINEMATIC_COVERAGE = 'cinematic-coverage/v1' as const;
 
 export const CINEMATIC_STORYBOARD_DIRECTION = `Plan camera coverage across the book, including successive pages in one location. Keep the set geography fixed.
-- For each page's composition, choose a physical camera position and viewing direction in relation to the main action. Describe the area it reveals and what occupies the foreground, focal area and background. Change the visible area, focus or perspective when the dramatic beat changes. Switching the height label alone can leave the same view.
-- Let a wide shot establish a space or make a movement legible. Within the same scene, use a side view, a tighter view of the action, a look along the child's gaze, a reaction or a view from another side when it helps this beat. Reserve reuse of the same view for an intentional comparison the reader needs to see. Keep important faces and actions readable.
-- In each frame's scene and composition, describe the area visible to that camera. Use visibleEntityIds for the cast, objects and landmarks actually in frame, including a meaningful visible part. A landmark elsewhere on the set can be behind the camera, behind another object or beyond the edge. Keep source-required actions, landmarks, cast, clues, concealments and physical relationships legible. A moving camera never moves the objects or changes the story.`;
+- In composition, name the camera's position, viewing direction, focal action and visible area. Change what the reader sees as the beat changes. Use a wide view to establish the space, then a side or reaction view, a closer view of the action or a look along the child's gaze when it helps. Repeat a view for an intentional visual comparison. Keep required faces, gestures and objects legible.
+- In scene, describe the visible setting briefly. Carry stable surfaces, materials and established light or palette across views. Include only the visible part of a secondary location.
+- Use visibleCastIds for the story-page cast and visibleEntityIds for the registered entities the frame actually shows. Keep source-required landmark parts, clues, concealments and physical relationships legible. Other landmarks can sit beyond the frame or behind an occluder. Camera movement preserves the world's geometry and the selected story instant.`;
 
 export const CINEMATIC_REFERENCE_DIRECTION =
-  'Keep fixed geography and the construction of visible objects. The location atlas, when attached, supplies geography. Render the area this frame sees. Keep landmarks outside the frame’s visible-entity list out of view, including partial and distant copies. Keep all source-required visual elements, action and story relationships legible. Use ordinary set dressing for depth in the selected view.';
+  'Keep fixed geography and the construction of visible objects. Use the location atlas or, for an in-place correction, the image being edited as the geography reference. Follow the current frame’s visible setting and physical state. Keep landmarks outside its visible-entity list out of view, including partial and distant copies. Keep all source-required visual elements, action and story relationships legible. Use ordinary set dressing for depth in the selected view.';
 
 export function cinematicFrameDirection(page: PreviewPlan['pages'][number], visibleLocationIds: readonly string[], visibleLandmarkIds: readonly string[]) {
   return [
     `CURRENT CAMERA AND COVERAGE — ${page.shot}, ${page.angle}. ${page.composition}`,
     `Location views in frame: ${visibleLocationIds.join(', ')}. Landmark instances in frame: ${visibleLandmarkIds.join(', ') || 'none'}.`,
+    `Visible setting: ${page.scene}`,
     CINEMATIC_REFERENCE_DIRECTION,
   ].join('\n');
+}
+
+/** Descriptive storyboard measurements. The cover is reported separately and never joins a scene run. */
+export function measureStoryboardCameraCoverage({ plan, sequence }: Pick<PersonalStoryboard, 'plan' | 'sequence'>) {
+  const landmarks = new Set(plan.continuity?.entities.filter(entity => entity.kind === 'landmark').map(entity => entity.id));
+  const sceneRuns: { sceneId: string; pages: number[] }[] = [];
+  for (const { pageNumber, sceneId } of sequence.pages) {
+    const current = sceneRuns[sceneRuns.length - 1];
+    if (current?.sceneId === sceneId) current.pages.push(pageNumber);
+    else sceneRuns.push({ sceneId, pages: [pageNumber] });
+  }
+  const scenes = sceneRuns.map(({ sceneId, pages }) => {
+    const views = new Set<string>();
+    let wideFrames = 0, wideRun = 0, longestWideRun = 0;
+    let identicalWideRun = 0, longestIdenticalWideRun = 0;
+    let previousWideView: string | undefined;
+    for (const n of pages) {
+      const { shot, angle } = plan.pages[n];
+      const visibleLandmarks = plan.continuity?.pages[n].visibleEntityIds.filter(id => landmarks.has(id)).sort() ?? [];
+      const view = JSON.stringify([shot, angle, visibleLandmarks]);
+      views.add(view);
+      if (shot === 'wide') {
+        wideFrames++;
+        wideRun++;
+        identicalWideRun = view === previousWideView ? identicalWideRun + 1 : 1;
+        previousWideView = view;
+        longestWideRun = Math.max(longestWideRun, wideRun);
+        longestIdenticalWideRun = Math.max(longestIdenticalWideRun, identicalWideRun);
+      } else {
+        wideRun = 0;
+        identicalWideRun = 0;
+        previousWideView = undefined;
+      }
+    }
+    return { sceneId, locationId: plan.pages[pages[0]].locationId, firstPage: pages[0], lastPage: pages[pages.length - 1],
+      frames: pages.length, distinctViews: views.size, wideFrames, longestWideRun, longestIdenticalWideRun };
+  });
+  return { version: 'storyboard-camera-coverage/v1' as const, scope: 'planned_shots_only' as const,
+    coverShot: plan.pages[0].shot, bodyFrames: sequence.pages.length,
+    wideBodyFrames: scenes.reduce((count, scene) => count + scene.wideFrames, 0),
+    longestWideRun: Math.max(0, ...scenes.map(scene => scene.longestWideRun)),
+    longestIdenticalWideRun: Math.max(0, ...scenes.map(scene => scene.longestIdenticalWideRun)), scenes };
 }
 
 export const CINEMATIC_REVIEW_DIRECTION =

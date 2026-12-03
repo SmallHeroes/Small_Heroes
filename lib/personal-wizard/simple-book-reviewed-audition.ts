@@ -1416,10 +1416,15 @@ function currentSceneRenderSource(context: unknown) {
   const c = context as { packet?: Record<string, unknown>; referenceStatus?: unknown;
     checks?: Pick<ReturnType<typeof auditionPageChecks>, 'castIdentity' | 'instances' | 'notYetRevealed'> };
   const packet = c.packet ?? {}, marked = auditionInstanceDistinction(context);
+  const visual = packet.visual as { locations?: { id: string }[] } | undefined;
+  // Edit prompts inherit geography from the target image and the current frame's scene. Keep the full set designs in judge evidence.
+  const visibleSetting = packet.cinematicCoverage === CINEMATIC_COVERAGE && visual?.locations
+    ? { ...visual, locations: visual.locations.map(({ id }) => ({ id })) }
+    : packet.visual;
   const instances = marked ? c.checks?.instances : undefined;
   if (marked && !instances) fail('audition_instance_contract');
   return { sourceDigest: packet.sourceDigest, storyboardDigest: packet.storyboardDigest, pageNumber: packet.pageNumber,
-    text: packet.text, visual: packet.visual, sequence: packet.sequence, moment: packet.moment,
+    text: packet.text, visual: visibleSetting, sequence: packet.sequence, moment: packet.moment,
     ...(packet.sourceConcurrency!==undefined?{sourceConcurrency:sourceConcurrencyFromContext(context)}:{}),
     ...(packet.sceneRelations !== undefined ? { sceneRelations: sceneRelationsFromContext(context) } : {}),
     castIdentity: c.checks?.castIdentity, referenceStatus: c.referenceStatus,

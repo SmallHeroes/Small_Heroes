@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { planGPTImageRequest } from '@/lib/generate-image';
 import { previewQualityContextSha } from '@/lib/local-preview-quality';
 import { READER_PORTRAIT_FRAMING_VERSION } from '@/lib/storybook-scene-framing';
-import { CINEMATIC_COVERAGE, CINEMATIC_REVIEW_DIRECTION } from '../cinematic-coverage';
+import { CINEMATIC_COVERAGE, CINEMATIC_REVIEW_DIRECTION, measureStoryboardCameraCoverage } from '../cinematic-coverage';
 import { frameContinuityDraw } from '../frame-continuity-draw';
 import { pageReviewRules } from '../page-review-rules';
 import { auditionPageChecks } from '../simple-book-reviewed-audition';
@@ -27,6 +27,8 @@ describe('cinematic coverage in the storyboard-to-draw path', () => {
     draft.sequence.initialStates.push({ entityId: 'windmill', value: { relation: 'at', targetId: 'garden' } });
     draft.plan.pages[1].composition = 'View from the room toward the open window, with a distant windmill beyond the sill.';
     draft.plan.pages[2].composition = "Look back from the window toward the child's reaction, with the hut's inner wall behind her.";
+    draft.plan.pages[2].scene = 'Amber light on the rough wooden wall and a dusty strip of the stone lane through the side window.';
+    draft.plan.continuity.pages[2].visibleLocationIds.push('lane');
     const { options } = fixture.current;
     const source = preparePersonalStoryboard(fixture.request, fixture.result, options,
       undefined, undefined, undefined, undefined,
@@ -53,6 +55,10 @@ describe('cinematic coverage in the storyboard-to-draw path', () => {
     expect(first.render.prompt).toContain('Landmark instances in frame: hut, windmill.');
     expect(second.render.prompt).toContain('Landmark instances in frame: hut.');
     expect(second.render.prompt).toContain("Look back from the window toward the child's reaction");
+    expect(second.render.prompt).toContain('Visible setting: Amber light on the rough wooden wall and a dusty strip of the stone lane');
+    expect(second.render.prompt).toContain('Location views in frame: garden, lane.');
+    expect(second.render.prompt).not.toContain('stone lane beside the garden');
+    expect(second.qa.context.visual.locations).toContainEqual({ id: 'lane', design: 'stone lane beside the garden' });
     expect(second.render.prompt).toContain('1024x1536');
     expect(second.render.prompt).not.toContain(distantDesign);
     expect(second.render.prompt).not.toContain('Pull the CAMERA BACK');
@@ -66,6 +72,30 @@ describe('cinematic coverage in the storyboard-to-draw path', () => {
     expect(request.finalPrompt).toContain('Image 4: canonical locations');
     expect(request.finalPrompt).toContain('CURRENT CAMERA AND COVERAGE');
     expect(request.finalPrompt).not.toContain(distantDesign);
+  });
+
+  it('counts planned views and wide streaks per visit, ignoring the cover and landmark list order', () => {
+    const { plan, sequence } = run(true).book;
+    const sample = { plan: structuredClone(plan), sequence: structuredClone(sequence) };
+    for (const n of [0, 1, 2, 3]) {
+      sample.plan.pages[n].shot = 'wide';
+      sample.plan.pages[n].angle = 'eye_level';
+      sample.plan.continuity!.pages[n].visibleEntityIds = n === 2 ? ['windmill', 'ribbon', 'hut'] : ['hut', 'windmill'];
+    }
+    // A different visit to the same geographical location must start its own count.
+    const original = structuredClone(sample);
+    const report = measureStoryboardCameraCoverage(sample);
+    expect(report).toMatchObject({ scope: 'planned_shots_only', coverShot: 'wide', bodyFrames: 8, wideBodyFrames: 5, longestIdenticalWideRun: 2 });
+    expect(report.scenes.slice(0, 2)).toEqual([
+      expect.objectContaining({ sceneId: 'hut_first', locationId: 'garden', firstPage: 1, lastPage: 2, frames: 2,
+        distinctViews: 1, wideFrames: 2, longestWideRun: 2, longestIdenticalWideRun: 2 }),
+      expect.objectContaining({ sceneId: 'garden_first', locationId: 'garden', firstPage: 3, lastPage: 3, frames: 1, distinctViews: 1 }),
+    ]);
+    expect(sample).toEqual(original);
+    sample.plan.continuity!.pages[2].visibleEntityIds = ['hut'];
+    expect(measureStoryboardCameraCoverage(sample).scenes[0]).toMatchObject({
+      distinctViews: 2, longestWideRun: 2, longestIdenticalWideRun: 1,
+    });
   });
 
   it('keeps physical continuity and checks while removing the competing prior image from a changed view', () => {

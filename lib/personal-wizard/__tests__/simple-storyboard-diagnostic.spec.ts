@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { personalStoryboardFixture } from './personal-storyboard-fixture';
+import { CINEMATIC_COVERAGE } from '../cinematic-coverage';
 import { resolvePersonalWizardOptions } from '../options';
 import { canonicalJson } from '../request-acceptance';
 import { prepareSimpleStory, writeSimpleStory, type SimpleStoryCall, type SimpleStoryDraft } from '../simple-story-engine';
@@ -90,6 +91,7 @@ describe('unchanged supplied storyboard compile and fresh review', () => {
     expect(bound.framePackets).toEqual(legacy.framePackets);
     expect(bound.draftOrigin).toEqual({ version: 'unchanged-compiled-draft/v1', canonicalSha256: sha(before), plannerInvoked: false });
     expect(legacy).not.toHaveProperty('draftOrigin');
+    expect(legacy).not.toHaveProperty('cameraCoverage');
     expect(canonicalJson(f.draft)).toBe(before);
   });
   it('refuses an invalid supplied draft before any review', async () => {
@@ -126,6 +128,28 @@ describe('unchanged supplied storyboard compile and fresh review', () => {
 });
 
 describe('simple storyboard diagnostic over existing current seams', () => {
+  it.each(['supported', 'contradiction'] as const)('reports repeated shots with a %s review and makes only the original two calls', async verdict => {
+    const f = await fixture(), draft = structuredClone(f.draft), engineContinuity = { cinematicCoverage: CINEMATIC_COVERAGE };
+    draft.plan.pages[2].shot = draft.plan.pages[1].shot;
+    draft.plan.pages[2].angle = draft.plan.pages[1].angle;
+    const source = prepareCurrentPersonalStoryboard(f.request, f.writerResult, options,
+      undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, engineContinuity);
+    const book = compilePersonalStoryboard(source, draft);
+    const bookChecks = f.review.bookChecks.map((check, index) => index === 0 ? { ...check, verdict } : check);
+    const review = { ...f.review, bookChecks, sourceDigest: book.sourceDigest, storyboardDigest: book.storyboardDigest };
+    const generate = vi.fn(async (call: SimpleStoryboardDiagnosticCall) => structuredClone(call.stage === 'storyboard' ? draft : review));
+    const result = await runSimpleStoryboardDiagnostic({ ...f.args, engineContinuity, generate });
+    expect(result.status).toBe(verdict === 'supported' ? 'review_supported' : 'held_contradiction');
+    expect(result.cameraCoverage?.scenes[0]).toMatchObject({
+      firstPage: 1, lastPage: 2, frames: 2, distinctViews: 1, longestWideRun: 2, longestIdenticalWideRun: 2,
+    });
+    expect(generate.mock.calls.map(([call]) => call.stage)).toEqual(['storyboard', 'review']);
+    expect(generate.mock.calls[1][0].input).not.toContain('planned_shots_only');
+  });
+
   it.each(['short', 'medium', 'long'])('binds actor-owned appearance separately from unchanged canon for %s, across every actual frame', async length => {
     const f = await fixture(length), old = structuredClone(f.draft), draft: any = structuredClone(f.draft);
     delete draft.plan.wardrobe;

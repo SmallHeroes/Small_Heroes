@@ -1,6 +1,7 @@
 import { SCALE_REVIEW_ADDENDUM } from './companion-scale';
 import { createHash } from 'node:crypto';
 import type { EngineContinuityOptions } from './engine-continuity-contracts';
+import { CINEMATIC_COVERAGE, measureStoryboardCameraCoverage } from './cinematic-coverage';
 import { materialReviewInstruction } from './storyboard-material-function';
 import 'server-only';
 import {existingChildAppearanceData,type ExistingChildAppearance} from './existing-child-appearance';
@@ -258,6 +259,7 @@ async function runStoryboardDiagnostic(args: SimpleStoryboardDiagnosticArgs, sup
       canonicalSha256: createHash('sha256').update(suppliedCanonical!).digest('hex'), plannerInvoked: false as const } } : {}),
     sourceDigest: source.sourceDigest, storyboardDigest: storyboard.storyboardDigest,
     writerResult: source.result, storyboard, rawReview, review, framePackets, calls,
+    ...(args.engineContinuity?.cinematicCoverage === CINEMATIC_COVERAGE ? { cameraCoverage: measureStoryboardCameraCoverage(storyboard) } : {}),
     measurementScope: 'instruction_and_input_utf8_content_not_wire_tokens_or_output_adequacy' as const,
     runtimeEligible: false as const };
 }

@@ -3440,12 +3440,15 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
 
     it('uses the planned coverage through native drawing and a correction while preserving the closed container', async () => {
       const { h, input } = await proofInput(within, BOOK);
+      const visibleSetting = 'Cool evening light on fine sand, with a strip of chalk cliff in the background.';
+      const offFrameDesign = 'A striped pier occupies the far side outside this view.';
       scenePackets.frame = (_book, _review, n) => {
         const context = continuityPacket(Number(n));
         const { page, continuity } = context.visual;
         return { context: { ...context, cinematicCoverage: CINEMATIC_COVERAGE, visual: {
-          page: { ...page, shot: n === 2 ? 'close' : 'medium', angle: 'eye_level', composition: 'View of the current action.' },
-          continuity: { ...continuity, page: { visibleLocationIds: [page.locationId] } },
+          page: { ...page, shot: n === 2 ? 'close' : 'medium', angle: 'eye_level', composition: 'View of the current action.', scene: visibleSetting },
+          locations: [{ id: page.locationId, design: offFrameDesign }, { id: 'cliff', design: 'Chalk cliff above a distant fort.' }],
+          continuity: { ...continuity, page: { visibleLocationIds: [page.locationId, 'cliff'] } },
         } }, render: { prompt: 'Current view of the chosen area.' } };
       };
       try {
@@ -3466,7 +3469,13 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(pageDraws[0][1]).not.toContain('SAME-SCENE COMPARISON');
       expect(pageDraws[1][3]).toBe('book_scene_edit');
       expect(pageDraws[1][1]).toContain('Adjust the crop or view within that plan');
+      expect(pageDraws[1][1]).toContain(visibleSetting);
+      expect(pageDraws[1][1]).toContain('"locations":[{"id":"beach"},{"id":"cliff"}]');
+      expect(pageDraws[1][1]).not.toContain(offFrameDesign);
+      expect(pageDraws[1][1]).not.toContain('distant fort');
+      expect(pageDraws[1][2]).toEqual([image('page_2_0'), ...(pageDraws[0][2] as unknown[]).slice(0, 3)]);
       const checked = h.contexts.get('page_2_0_qa');
+      expect(checked.packet.visual.locations).toContainEqual({ id: 'beach', design: offFrameDesign });
       expect(checked).toMatchObject({ packet: { cinematicCoverage: CINEMATIC_COVERAGE },
         frameContinuity: { comparison: null, closedContainers: [{ visibleContents: [expect.objectContaining({ entityId: 'letter' })] }] } });
       expect(h.contexts.get('page_2_1_qa')).toEqual(checked);
