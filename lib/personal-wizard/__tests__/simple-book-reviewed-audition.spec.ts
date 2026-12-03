@@ -1,5 +1,6 @@
 import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
 import { FRAME_CONTINUITY_DRAW } from '../frame-continuity-draw-policy';
+import { CINEMATIC_COVERAGE } from '../cinematic-coverage';
 import { COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION } from '../review-calibration-policy';
 import { REVIEW_ERROR_RECOVERY } from '../review-error-recovery-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
@@ -3435,6 +3436,40 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(draws.get('page_3_0')).toMatchObject({ mode: 'book_identity' });
       expect((run.h.contexts.get('page_3_0_qa') as any).frameContinuity.comparison).toBeNull();
       expect(draws.get('page_5_0')!.prompt).not.toContain('fitted cap');
+    });
+
+    it('uses the planned coverage through native drawing and a correction while preserving the closed container', async () => {
+      const { h, input } = await proofInput(within, BOOK);
+      scenePackets.frame = (_book, _review, n) => {
+        const context = continuityPacket(Number(n));
+        const { page, continuity } = context.visual;
+        return { context: { ...context, cinematicCoverage: CINEMATIC_COVERAGE, visual: {
+          page: { ...page, shot: n === 2 ? 'close' : 'medium', angle: 'eye_level', composition: 'View of the current action.' },
+          continuity: { ...continuity, page: { visibleLocationIds: [page.locationId] } },
+        } }, render: { prompt: 'Current view of the chosen area.' } };
+      };
+      try {
+        await runNativeBookFrames({ ...input, ...recoveryOptions, frameContinuityDraw: FRAME_CONTINUITY_DRAW,
+          judge: async (...args) => {
+            const answer = await input.judge(...args);
+            return args[0] === 'page_2_0_qa' ? findingReply(answer, 'defect') : answer;
+          },
+        });
+      } finally {
+        scenePackets.frame = null;
+      }
+      const pageDraws = h.args.render.mock.calls.filter(([step]) => step.startsWith('page_2_'));
+      expect(pageDraws.map(([step]) => step)).toEqual(['page_2_0', 'page_2_1']);
+      expect(pageDraws[0][3]).toBe('book_identity');
+      expect(pageDraws[0][2]).toHaveLength(4);
+      expect(pageDraws[0][1]).toContain('fitted cap, lid or stopper');
+      expect(pageDraws[0][1]).not.toContain('SAME-SCENE COMPARISON');
+      expect(pageDraws[1][3]).toBe('book_scene_edit');
+      expect(pageDraws[1][1]).toContain('Adjust the crop or view within that plan');
+      const checked = h.contexts.get('page_2_0_qa');
+      expect(checked).toMatchObject({ packet: { cinematicCoverage: CINEMATIC_COVERAGE },
+        frameContinuity: { comparison: null, closedContainers: [{ visibleContents: [expect.objectContaining({ entityId: 'letter' })] }] } });
+      expect(h.contexts.get('page_2_1_qa')).toEqual(checked);
     });
 
     it('Codex F11: the ladder\'s canonical-only safe redraw keeps the physical frame state but never names an earlier view it lacks', async () => {

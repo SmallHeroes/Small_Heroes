@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { previewQualityContextSha } from '@/lib/local-preview-quality';
 import { planGPTImageRequest } from '@/lib/generate-image';
 import { frameContinuityDraw, type ContinuityCandidate } from '../frame-continuity-draw';
+import { CINEMATIC_COVERAGE } from '../cinematic-coverage';
 
 // frame-continuity-draw/v1: the helper that binds a page's physical state and its same-scene earlier page, and the image mode that
 // carries that page as a fifth reference.
@@ -44,6 +45,23 @@ describe('frameContinuityDraw', () => {
     expect(frameContinuityDraw(context(4), [supported(1), supported(3, 'night')]).reference).toEqual(image(1));
     // An earlier page in this list with a later number is not "earlier": comparison refuses a non-preceding page.
     expect(frameContinuityDraw(context(2), [supported(5)]).reference).toBeNull();
+  });
+
+  it('retains a comparison for an intentional repeat of the same shot, including its area and landmarks', () => {
+    function camera(n: number, composition: string, locations = ['beach'], landmark = 'sand_tower') {
+      const original = context(n);
+      return { packet: { ...original.packet, cinematicCoverage: CINEMATIC_COVERAGE,
+        visual: { page: { ...original.packet.visual.page, shot: 'medium', angle: 'eye_level', composition },
+          continuity: { page: { visibleLocationIds: locations },
+            entities: [...original.packet.visual.continuity.entities, ...(landmark === 'sand_tower' ? []
+              : [{ id: landmark, kind: 'landmark', currentState: { form: 'an independent rock' } }])] } } } };
+    }
+    const before = camera(1, 'View along the tower wall from the water.');
+    const prior = { ...supported(1), context: before, contextSha: previewQualityContextSha(before) };
+    expect(frameContinuityDraw(camera(2, 'View along the tower wall from the water.'), [prior]).reference).toEqual(prior.image);
+    expect(frameContinuityDraw(camera(2, 'View from the other side of the tower.'), [prior]).reference).toBeNull();
+    expect(frameContinuityDraw(camera(2, 'View along the tower wall from the water.', ['beach', 'cliff']), [prior]).reference).toBeNull();
+    expect(frameContinuityDraw(camera(2, 'View along the tower wall from the water.', ['beach'], 'big_rock'), [prior]).reference).toBeNull();
   });
 
   it('adds no closure the storyboard does not state', () => {

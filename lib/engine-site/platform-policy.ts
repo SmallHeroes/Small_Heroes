@@ -21,6 +21,7 @@ import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
 import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAIR_STEP, ENGINE_BOUND_REPAIR_REVIEW_STEP } from './storyboard-binding-policy';
 import { LOCATION_SHEET_PROJECTION_V2 } from '@/lib/personal-wizard/location-sheet-projection';
 import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REFUSAL_RECOVERY_V1, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
+import { CINEMATIC_COVERAGE } from '@/lib/personal-wizard/cinematic-coverage';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { storyContentRepairPolicySchema, type StoryContentRepairPolicy } from '@/lib/personal-wizard/story-content-repair-policy';
 import { ENGINE_STORY_REPAIR_SLOTS } from './story-content-repair-policy';
@@ -62,6 +63,7 @@ export const engineSpendPolicySchema = z.object({
     storyboardRequirementShapePolicy: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
     storyboardRefusalRepairPolicy: z.literal(STORYBOARD_REFUSAL_REPAIR_VERSION).optional(),
     storyboardRefusalRecoveryPolicy: z.literal(STORYBOARD_REFUSAL_RECOVERY_V1).optional(),
+    cinematicCoveragePolicy: z.literal(CINEMATIC_COVERAGE).optional(),
     storyboardAppearanceSource: z.literal(STORYBOARD_APPEARANCE_SOURCE).optional(),
     landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
     frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
@@ -81,7 +83,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
   if (!policy.engineProfile) return {};
   const { hostedResponsesWaitPolicy, hostedLocationsRepairPolicy, locationsSheetDirectionPolicy, hostedSheetRepairPolicy, materialFunctionPolicy, storyComparisonPolicy, storyContentRepairPolicy,
     storyComparisonOutputRetryPolicy, savedPageRecoveryPolicy, pageRedrawRecoveryPolicy, narrationRetryPolicy,
-    storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy, storyboardRefusalRecoveryPolicy, storyboardAppearanceSource, coverCameraRecoveryPolicy,
+    storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy, storyboardRefusalRecoveryPolicy, cinematicCoveragePolicy, storyboardAppearanceSource, coverCameraRecoveryPolicy,
     landmarkReviewCatalogue, frameReviewMateriality, frameContinuityDrawPolicy, reviewCalibrationPolicy, reviewErrorRecoveryPolicy,
     pageDeliveryPolicy, pageEvidenceRecoveryPolicy, storyboardRepairCapacityPolicy, storyboardSpanCapacityPolicy, materialEvidenceSpanPolicy } = policy.engineProfile;
   return { currentEngine: policy.engineProfile.version, authorTransport: ENGINE_AUTHOR_BATCH,
@@ -103,6 +105,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
     ...(storyboardRequirementShapePolicy ? { storyboardRequirementShapePolicy } : {}),
     ...(storyboardRefusalRepairPolicy ? { storyboardRefusalRepairPolicy } : {}),
     ...(storyboardRefusalRecoveryPolicy ? { storyboardRefusalRecoveryPolicy } : {}),
+    ...(cinematicCoveragePolicy ? { cinematicCoveragePolicy } : {}),
     ...(storyboardAppearanceSource ? { storyboardAppearanceSource } : {}),
     ...(landmarkReviewCatalogue ? { landmarkReviewCatalogue } : {}),
     ...(frameReviewMateriality ? { frameReviewMateriality } : {}),
@@ -226,6 +229,8 @@ export function configuredEngineSpendPolicy(env: Readonly<Record<string, string 
     engineSiteFail('engine_refusal_repair_qa_scope_required');
   if (policy.engineProfile?.storyboardRefusalRecoveryPolicy && !policy.qaWorkerDispatch)
     engineSiteFail('engine_refusal_recovery_qa_scope_required');
+  if (policy.engineProfile?.cinematicCoveragePolicy && !policy.qaWorkerDispatch)
+    engineSiteFail('engine_cinematic_coverage_qa_scope_required');
   if (policy.engineProfile?.storyboardAppearanceSource && !policy.qaWorkerDispatch)
     engineSiteFail('engine_appearance_source_qa_scope_required');
   if (policy.engineProfile?.landmarkReviewCatalogue && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy))
@@ -272,6 +277,7 @@ export function assertEnginePolicyCurrent(authority: EngineOrderAuthority, env: 
     engineSiteFail('engine_runtime_policy_changed');
   const profile = engineProfileAuthority(policy) as Record<string, unknown>;
   if (authority.coverCameraRecoveryPolicy !== profile.coverCameraRecoveryPolicy) engineSiteFail('engine_runtime_policy_changed');
+  if (authority.cinematicCoveragePolicy !== profile.cinematicCoveragePolicy) engineSiteFail('engine_runtime_policy_changed');
   if (authority.frameReviewMateriality !== profile.frameReviewMateriality) engineSiteFail('engine_runtime_policy_changed');
   if (authority.frameContinuityDrawPolicy !== profile.frameContinuityDrawPolicy) engineSiteFail('engine_runtime_policy_changed');
   if (authority.reviewCalibrationPolicy !== profile.reviewCalibrationPolicy) engineSiteFail('engine_runtime_policy_changed');

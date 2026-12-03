@@ -7,6 +7,7 @@ import { STYLE_01_SHARED, STYLE_01_RENDERING_CORRECTION, STYLE_01_CANONICAL_CHIL
 import { buildStyle01AnatomyIntegrityLock } from './style01-visual-polish';
 import { previewContinuitySchema, previewContinuityContext } from './local-preview-quality';
 import { readerSafeSceneFraming, readerSafeSceneFramingPrompt, type ReaderSafeFramingVersion } from './storybook-scene-framing';
+import { CINEMATIC_COVERAGE, cinematicFrameDirection } from './personal-wizard/cinematic-coverage';
 
 // This is an audition artifact, deliberately not a VisualPackage or runtime authority.
 export const PREVIEW_VERSION = 'local-story-preview/v1';
@@ -108,27 +109,33 @@ export function validatePreviewPlan(value: unknown, pageCount: number): PreviewP
 /** The positional reference line of the v1 page prompt (exact bytes); native-cde-book/v2 replaces it with role names. */
 export const PREVIEW_REFERENCE_ROLES_LINE = 'Reference roles: image 1 = exact child identity and watercolor technique ONLY; image 2 = exact companion design ONLY; image 3, when attached = recurring PROP design board ONLY. Never copy their pose, expression, composition or blank backdrop. No panels, collage, captions, words or typography.';
 export function previewPagePrompt(plan: PreviewPlan, pageNumber: number, text: string, childAge: number, gender: string, companionDescription: string,
-  readerFraming?: ReaderSafeFramingVersion) {
+  readerFraming?: ReaderSafeFramingVersion, cinematicCoverage?: typeof CINEMATIC_COVERAGE) {
   const p = plan.pages[pageNumber];
   if (!p || p.pageNumber !== pageNumber) throw Error('unknown_page');
+  const continuity = plan.continuity;
+  const frame = continuity?.pages[pageNumber];
+  const coverage = cinematicCoverage === CINEMATIC_COVERAGE && continuity && frame ? cinematicFrameDirection(p,
+    frame.visibleLocationIds, continuity.entities.filter(e => e.kind === 'landmark' && frame.visibleEntityIds.includes(e.id)).map(e => e.id)) : null;
   return [
+    ...(coverage ? [coverage] : []),
     STYLE_01_SHARED, STYLE_01_RENDERING_CORRECTION, STYLE_01_CANONICAL_CHILD_ANCHOR_RULE,
     buildStyle01ChildAnatomicalLock({ childAge, allowDistinctSupportingChildren: true }), buildStyle01AnatomyIntegrityLock(),
     readerFraming === undefined ? (p.shot === 'close' ? STYLE_01_FRAMING_RULE_CLOSE_UP : STYLE_01_FRAMING_RULE)
-      : readerSafeSceneFramingPrompt(readerSafeSceneFraming(readerFraming, p.shot, plan.continuity?.pages[pageNumber].childHeightFraction)),
+      : readerSafeSceneFramingPrompt(readerSafeSceneFraming(readerFraming, p.shot, frame?.childHeightFraction), coverage !== null),
     PREVIEW_REFERENCE_ROLES_LINE,
     `CHILD: ${childAge}-year-old ${gender}; same face/hair/skin identity. ${plan.actorAppearance ? 'CHILD-OWNED CLOTHING ONLY' : 'BOOK WARDROBE LOCK'}: ${plan.wardrobe}`,
     `COMPANION: ${companionDescription}`,
     ...(plan.actorAppearance ? ['Actor-owned appearance: child clothing belongs ONLY to the child. The companion keeps ONLY its registered design/accessories and companion reference. Never transfer clothing, colours, anatomy or accessories between these roles.'] : []),
     `VISUAL LANGUAGE: ${plan.visualLanguage}`,
-    `LOCATION LOCK: ${plan.locations.find(l => l.id === p.locationId)!.design}`,
+    // The hosted atlas still carries the world design. The current scene, camera and visible entities select its visible portion.
+    ...(coverage ? [] : [`LOCATION LOCK: ${plan.locations.find(l => l.id === p.locationId)!.design}`]),
     ...(plan.continuity ? [
       `STRUCTURED CONTINUITY (same identity; only source-supported state changes): ${JSON.stringify(previewContinuityContext(plan.continuity, pageNumber))}`,
-      ...plan.continuity.pages[pageNumber].visibleLocationIds.filter(id => id !== p.locationId)
-        .map(id => `VISIBLE BACKGROUND LOCATION ${id}: ${plan.locations.find(l => l.id === id)!.design}`),
+      ...(coverage ? [] : plan.continuity.pages[pageNumber].visibleLocationIds.filter(id => id !== p.locationId)
+        .map(id => `VISIBLE BACKGROUND LOCATION ${id}: ${plan.locations.find(l => l.id === id)!.design}`)),
       'Canonical standing-height ratio is independent of posture and perspective. A crouching child does not make the companion grow. Numeric frame occupancy is a drawing target, not text to paint.',
     ] : []),
-    `CAMERA: ${p.shot}, ${p.angle}. COMPOSITION: ${p.composition}`,
+    ...(coverage ? [] : [`CAMERA: ${p.shot}, ${p.angle}. COMPOSITION: ${p.composition}`]),
     `CHILD ACTION: ${p.childAction}. EXPRESSION: ${p.childExpression}. GAZE: ${p.childGaze}.`,
     'The child must be caught in a meaningful action, responding to the situation. Natural childlike asymmetry and weight; never a neutral portrait pasted into scenery. Expressions are transient, not identity. Do not make every page smile.',
     `COMPANION ACTION: ${p.companionAction}. SCENE: ${p.scene}`,

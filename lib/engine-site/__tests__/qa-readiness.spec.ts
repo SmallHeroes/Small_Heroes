@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GET } from '@/app/api/engine-site/v1/qa/readiness/route';
 import { SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { CINEMATIC_COVERAGE } from '@/lib/personal-wizard/cinematic-coverage';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
 import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineOrderSteps, enginePolicyDigest, engineProfileAuthority,
   ENGINE_QA_QUEUE_DISPATCH } from '../platform-policy';
@@ -207,6 +208,39 @@ describe('isolated Wizard QA read-only readiness', () => {
     runtime.bucket.mockResolvedValue({ data: { public: false } });
     expect(await (await GET()).json()).toMatchObject({ qaScope: true, payment: 'fake', maxOrders: 6, availableOrders: 1,
       spendPolicy: { storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1 } });
+  });
+
+  it('binds cinematic coverage at order admission without changing the recipe or allowing unscoped activation', async () => {
+    setQaEnvironment();
+    const parsed = JSON.parse(process.env.ENGINE_SITE_SPEND_POLICY!);
+    const previous = configuredEngineSpendPolicy();
+    const next = { ...parsed, qaWorkerDispatch: ENGINE_QA_QUEUE_DISPATCH,
+      engineProfile: { ...parsed.engineProfile, cinematicCoveragePolicy: CINEMATIC_COVERAGE } };
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_synthetic');
+    vi.stubEnv('ENGINE_SITE_SPEND_POLICY', JSON.stringify(next));
+    const policy = configuredEngineSpendPolicy();
+    expect(engineOrderSteps(policy)).toEqual(engineOrderSteps(previous));
+    expect(policy.maximumMicroUsd).toBe(previous.maximumMicroUsd);
+    expect(policy.maximumCalls).toBe(previous.maximumCalls);
+    expect(engineProfileAuthority(previous)).not.toHaveProperty('cinematicCoveragePolicy');
+    const base = authority();
+    const admitted = engineOrderAuthoritySchema.parse({ ...base, ...engineProfileAuthority(policy),
+      sourceRevision: policy.sourceRevision, policySha256: enginePolicyDigest(policy),
+      budget: { ...base.budget, maximumCalls: policy.maximumCalls, maximumMicroUsd: policy.maximumMicroUsd, steps: engineOrderSteps(policy) } });
+    expect(enginePreparationContracts(admitted).engineContinuity).toMatchObject({ cinematicCoverage: CINEMATIC_COVERAGE });
+    const historical = { ...base, ...engineProfileAuthority(previous) };
+    expect(enginePreparationContracts(historical).engineContinuity).not.toHaveProperty('cinematicCoverage');
+    expect(() => assertEnginePolicyCurrent(admitted)).not.toThrow();
+    expect(() => assertEnginePolicyCurrent({ ...admitted, cinematicCoveragePolicy: undefined })).toThrow('engine_runtime_policy_changed');
+    expect(engineOrderAuthoritySchema.safeParse({ ...admitted, cinematicCoveragePolicy: 'cinematic-coverage/v0' }).success).toBe(false);
+    expect(engineOrderAuthoritySchema.safeParse({ ...base, cinematicCoveragePolicy: CINEMATIC_COVERAGE }).success).toBe(false);
+    runtime.query.mockResolvedValue([{ safe: true }]);
+    runtime.slots.mockResolvedValue(1);
+    runtime.parents.mockResolvedValue(1);
+    runtime.bucket.mockResolvedValue({ data: { public: false } });
+    expect(await (await GET()).json()).toMatchObject({ spendPolicy: { valid: true, cinematicCoveragePolicy: CINEMATIC_COVERAGE } });
+    vi.stubEnv('ENGINE_SITE_SPEND_POLICY', JSON.stringify({ ...next, qaWorkerDispatch: undefined }));
+    expect(() => configuredEngineSpendPolicy()).toThrow('engine_cinematic_coverage_qa_scope_required');
   });
 
   it('pins the compile-refusal repair to the queue-scoped QA profile: same slots and limits, a new digest, only new orders get it', async () => {

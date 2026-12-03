@@ -1,6 +1,7 @@
 import { companionScaleAuthority } from './companion-scale-authority';
 import { COMPANION_SCALE_VERSION, SCALE_STORYBOARD_ADDENDUM, validateCompanionScale, type CompanionScaleAuthority } from './companion-scale';
 import { assertEngineContinuityOptions, type EngineContinuityOptions } from './engine-continuity-contracts';
+import { CINEMATIC_STORYBOARD_DIRECTION } from './cinematic-coverage';
 import { SOURCE_CONCURRENCY_VERSION, SOURCE_CONCURRENCY_PLANNER_ADDENDUM, SOURCE_CONCURRENCY_DRAWN_RULE, withSourceConcurrency, validateSourceConcurrency,
   concurrencyKeys, concurrencyClaimRef, sourceConcurrencyRender, type SourceConcurrency } from './storyboard-source-concurrency';
 import { ENTITY_MATERIAL_FUNCTION_VERSION, materialStoryboardInstruction, withMaterialFunction, splitMaterialFunction, compileMaterialFunction, type EntityMaterialFunction,
@@ -156,7 +157,7 @@ const contractVersions = (f: ContractFlags) => [f.actorOwnedAppearance && 'actor
   f.presenceContract && STORYBOARD_PRESENCE_VERSION, f.stateParityContract && STORYBOARD_STATE_PARITY_VERSION,
   f.instanceDistinctionContract && INSTANCE_DISTINCTION_VERSION, f.engineContinuity?.materialFunction && (f.engineContinuity.materialFunctionPolicy ?? ENTITY_MATERIAL_FUNCTION_VERSION), f.engineContinuity?.companionScale && COMPANION_SCALE_VERSION,
   f.engineContinuity?.sourceConcurrency && SOURCE_CONCURRENCY_VERSION, f.engineContinuity?.sceneRelations && sceneRelationsVersion(f.engineContinuity.workpieceEdges),
-  f.engineContinuity?.requirementShape, f.engineContinuity?.refusalRecovery]
+  f.engineContinuity?.requirementShape, f.engineContinuity?.refusalRecovery, f.engineContinuity?.cinematicCoverage]
   .filter((v): v is string => typeof v === 'string').sort();
 /** An attempt's context: its contracts, the held candidate and review it corrects (none for a first plan) and the diagnosis it consumes. */
 const contextDigestOf = (contracts: string[], target: { parentStoryboardDigest: string; review: unknown } | undefined, diagnosis: string | null) =>
@@ -919,6 +920,7 @@ export function personalStoryboardFrame(book: PersonalStoryboard, rawReview: unk
   if (opening && (opening.sourceDigest !== book.sourceDigest || opening.storyboardDigest !== book.storyboardDigest))
     fail('locations_opening_state_binding');
   const plan = opening ? projectFrameLocations(drawnPlan, opening, pageNumber) : drawnPlan;
+  const cinematicCoverage = source.engineContinuity?.cinematicCoverage;
   // Explicit prospective presentation only. The historical plan and saved frame packets are never rewritten.
   const readerFraming = current.readerFraming === undefined ? undefined : readerSafeSceneFraming(current.readerFraming,
     plan.pages[pageNumber].shot, plan.continuity?.pages[pageNumber].childHeightFraction);
@@ -932,6 +934,7 @@ export function personalStoryboardFrame(book: PersonalStoryboard, rawReview: unk
     companion: { id: source.request.companion.id, description: source.companionDescription },
     ...(book.existingChildAppearance?{existingChildAppearance:book.existingChildAppearance}:{}),
     visual: selectedDraftQaContext(plan, pageNumber), sequence, ...(readerFraming ? { readerFraming } : {}),
+    ...(cinematicCoverage ? { cinematicCoverage } : {}),
     ...(opening ? { locationsOpeningState: opening.sha256 } : {}),
     ...(book.stateParity ? { stateParity: stateParityRules() } : {}),
     ...(book.sourceConcurrency?{sourceConcurrency:{version:book.sourceConcurrency.version,...book.sourceConcurrency.frames[pageNumber]}}:{}),
@@ -942,7 +945,8 @@ export function personalStoryboardFrame(book: PersonalStoryboard, rawReview: unk
     ...(decision.impact ? { reviewImpact: { version: decision.impact.version, disposition: decision.disposition, notes: decision.impact.notes } } : {}),
     ...(book.claimBasis ? { claimBasis: { version: book.claimBasis.version, citations } } : {}) };
   const packetDigest = digest(context);
-  const base = previewPagePrompt(plan, pageNumber, text, source.brief.child.age, source.brief.child.address, source.companionDescription, current.readerFraming) +
+  const base = previewPagePrompt(plan, pageNumber, text, source.brief.child.age, source.brief.child.address, source.companionDescription,
+    current.readerFraming, cinematicCoverage) +
     (opening ? '\nUse the location reference for fixed geography. Apply only the location and landmark state specified for this drawn instant.' : '');
   // No prior pixels are being claimed reviewed or attached by this offline bridge.
   const sequenced = sequence ? sequenceRenderPrompt(base, { ...sequence, predecessor: null }, null) : base;
@@ -995,6 +999,7 @@ export const storyboardInstructions = (source: { actorOwnedAppearance?: true; mo
   + (source.stateParityContract ? '\n' + STATE_PARITY_PLANNER_ADDENDUM : '')
   + (source.engineContinuity?.sourceConcurrency?'\n'+SOURCE_CONCURRENCY_PLANNER_ADDENDUM:'')
   + (source.engineContinuity?.sceneRelations ? '\n' + sceneRelationsPlannerInstructions(source.engineContinuity.workpieceEdges) : '')
+  + (source.engineContinuity?.cinematicCoverage ? '\n' + CINEMATIC_STORYBOARD_DIRECTION : '')
   + (source.existingChildAppearance ? '\n' + EXISTING_CHILD_APPEARANCE_INSTRUCTION : '')
   + (source.repair ? '\n' + REPAIR_STORYBOARD_ADDENDUM + (source.boundRepairScope ? '\n' + BOUND_REPAIR_SCOPE_ADDENDUM : '') : '')
   + (source.refusalRepair ? '\n' + REFUSAL_REPAIR_STORYBOARD_ADDENDUM : '');

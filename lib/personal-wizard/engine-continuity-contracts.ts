@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CINEMATIC_COVERAGE } from './cinematic-coverage';
 
 export const ENTITY_MATERIAL_FUNCTION_V2 = 'entity-material-function/v2' as const;
 export type MaterialFunctionPolicy = typeof ENTITY_MATERIAL_FUNCTION_V2;
@@ -21,6 +22,7 @@ export type RefusalRecoveryPolicy = typeof STORYBOARD_REFUSAL_RECOVERY_V1;
 export const engineContinuityOptionsSchema = z.object({ materialFunction: z.literal(true).optional(), companionScale: z.literal(true).optional(),
   materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(), requirementShape: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
   refusalRecovery: z.literal(STORYBOARD_REFUSAL_RECOVERY_V1).optional(),
+  cinematicCoverage: z.literal(CINEMATIC_COVERAGE).optional(),
   sourceConcurrency:z.literal(true).optional(), sceneRelations:z.literal(true).optional(), workpieceEdges:z.literal(true).optional() })
   .strict().refine(v => Object.keys(v).length > 0 && (!v.materialFunctionPolicy || v.materialFunction === true) && (!v.workpieceEdges || v.sceneRelations === true && v.sourceConcurrency === true));
 export type EngineContinuityOptions = z.infer<typeof engineContinuityOptionsSchema>;

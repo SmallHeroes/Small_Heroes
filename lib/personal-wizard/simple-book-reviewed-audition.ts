@@ -30,6 +30,7 @@ import type { AuditionImage } from './simple-book-illustrations';
 import { AUDITION_FRAME_SWEEP_REVIEW_FILTERED, FRAME_ART_LETTERING, frameDrawingBrief, frameSweepDrawKey, frameSweepImageSchema, frameSweepRowKey, frameSweepRowSchema,
   frameSweepRowsSchema, type FrameSweepRow } from './frame-review-sweep';
 import { FRAME_CONTINUITY_DRAW, frameContinuityDraw, type ContinuityCandidate } from './frame-continuity-draw';
+import { CINEMATIC_COVERAGE, CINEMATIC_REFERENCE_DIRECTION } from './cinematic-coverage';
 import { frameContinuityCorrections } from './frame-continuity';
 import { CALIBRATED_SCALE_REVIEW_RULES, COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
 import { candidateVisualIdentityGap, identityCorrectionLine, PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE, referenceNotAssessable } from './page-evidence-recovery-policy';
@@ -1563,14 +1564,18 @@ export function planBoundPageCorrection(prior: AuditionAttempt, context: unknown
   const decision = pageRetryDecision(prior, context, contextSha, savedPageRecovery);
   if (decision.action !== 'edit_once') return { decision, render: null };
   const parent = prior.candidate!;
-  const c = context as { references: AuditionImage[] };
+  const c = context as { references: AuditionImage[]; packet?: { cinematicCoverage?: unknown } };
+  const cinematicCoverage = c.packet?.cinematicCoverage === CINEMATIC_COVERAGE;
   const relations = sceneRelationsFromContext(context);
   const orientationEdit = relations && decision.requirements.some(id => id.startsWith('work_orientation:'));
   const scaleEdit = savedPageRecovery && decision.requirements.includes('companion_scale');
   if (canonical.length !== 4 || canonicalJson(c.references) !== canonicalJson(canonical) ||
       new Set([parent, ...canonical].map(r => r.imageSha)).size !== 5) fail('audition_page_retry_binding');
   const prompt = [
-    'Edit the first image in place. Preserve its camera, composition, characters, style, proportions and all unaffected details. Keep the source-required action and the child design.',
+    cinematicCoverage
+      ? 'Edit the first image in place. Keep the planned camera and action. Adjust the crop or view within that plan if the cited defect comes from what the frame includes. Preserve the character designs, style, proportions and unaffected details.'
+      : 'Edit the first image in place. Preserve its camera, composition, characters, style, proportions and all unaffected details. Keep the source-required action and the child design.',
+    ...(cinematicCoverage ? [CINEMATIC_REFERENCE_DIRECTION] : []),
     'The accepted references give character and object designs. Do not copy their framing. Correct only the cited requirements, using the exact written scene state below.',
     'When part of a scene is confused with another place, state or object, make the required separation readable using the spatial relationships and visible changes in the frozen frame. Show only the source-required visible parts; keep intentionally off-frame parts outside the crop.',
     'Keep the source geometry and physical functions clear where visible. Do not change limb counts, add characters or invent an intermediate event. No labels or text.',

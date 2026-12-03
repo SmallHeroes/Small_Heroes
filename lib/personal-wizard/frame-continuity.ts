@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { canonicalize } from '@/lib/canonical-json';
+import { CINEMATIC_COVERAGE } from './cinematic-coverage';
 import { previewQualityContextSha } from '@/lib/local-preview-quality';
 import { FRAME_ART_LETTERING, frameDrawingBrief, type FrameSweepRow } from './frame-review-sweep';
 
@@ -16,6 +17,21 @@ const frame = z.object({ sourceDigest: sha, storyboardDigest: sha, pageNumber: z
     value: z.object({ relation: z.string(), targetId: id.nullable() }),
   })) }).nullable(),
 });
+
+const cameraPacket = z.object({
+  cinematicCoverage: z.literal(CINEMATIC_COVERAGE),
+  visual: z.object({
+    page: z.object({ shot: z.string().min(1), angle: z.string().min(1), composition: z.string().trim().min(1) }),
+    continuity: z.object({ page: z.object({ visibleLocationIds: z.array(id) }) }),
+  }),
+});
+
+function cameraKey(packet: z.infer<typeof cameraPacket>) {
+  return JSON.stringify(canonicalize({
+    ...packet.visual.page,
+    visibleLocationIds: [...packet.visual.continuity.page.visibleLocationIds].sort(),
+  }));
+}
 
 type Packet = z.infer<typeof frame>;
 type ApprovedComparison = { row: FrameSweepRow; context: unknown };
@@ -43,8 +59,16 @@ export function frameContinuityComparison(context: unknown, earlier: ApprovedCom
   if (!current.sequence || !prior.sequence || prior.pageNumber >= current.pageNumber ||
       current.sourceDigest !== prior.sourceDigest || current.storyboardDigest !== prior.storyboardDigest ||
       current.sequence.sceneId !== prior.sequence.sceneId || current.visual.page.locationId !== prior.visual.page.locationId) return null;
+  const currentIds = shownLandmarks(current).map(item => item.id);
   const earlierIds = new Set(shownLandmarks(prior).map(item => item.id));
-  const sameInstances = shownLandmarks(current).map(item => item.id).filter(item => earlierIds.has(item));
+  const currentRaw = (context as { packet: { cinematicCoverage?: unknown } }).packet;
+  if (currentRaw.cinematicCoverage === CINEMATIC_COVERAGE) {
+    const view = cameraPacket.safeParse(currentRaw);
+    const previousView = cameraPacket.safeParse((earlier.context as { packet: unknown }).packet);
+    if (!view.success || !previousView.success || cameraKey(view.data) !== cameraKey(previousView.data) ||
+        currentIds.length !== earlierIds.size || currentIds.some(id => !earlierIds.has(id))) return null;
+  }
+  const sameInstances = currentIds.filter(id => earlierIds.has(id));
   return sameInstances.length ? { pageNumber: row.pageNumber, image: row.image, contextSha: row.contextSha, sameInstances } : null;
 }
 
