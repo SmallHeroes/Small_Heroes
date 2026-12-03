@@ -86,23 +86,32 @@ export function previewStory(raw: string, childName: string, gender: 'boy' | 'gi
   return story;
 }
 
+export function previewDirectionFits(text: string) {
+  return text.trim().length > 0 && text.length <= 1800;
+}
+
+export function hasPreviewCameraVariety(body: readonly Pick<PreviewPlan['pages'][number], 'shot' | 'angle'>[]) {
+  return body.length < 6 || (new Set(body.map(page => page.shot)).size >= 3 && new Set(body.map(page => page.angle)).size >= 3);
+}
+
 export function validatePreviewPlan(value: unknown, pageCount: number): PreviewPlan {
   const owned = !!value && typeof value === 'object' && 'actorAppearance' in value;
   const plan: PreviewPlan = (owned ? previewPlanSchema.extend({ actorAppearance: actorAppearanceSchema }) : previewPlanSchema).parse(value);
   if (plan.actorAppearance && plan.wardrobe !== plan.actorAppearance.child.clothing.join('; ')) throw Error('visual_wardrobe_owner_binding');
-  const nonempty = (s: string) => s.trim().length > 0 && s.length <= 1800;
-  if (!nonempty(plan.wardrobe) || !nonempty(plan.visualLanguage)) throw Error('empty_visual_lock');
+  if (!previewDirectionFits(plan.wardrobe) || !previewDirectionFits(plan.visualLanguage)) throw Error('empty_visual_lock');
   if (plan.recurringProps.length > 8 || plan.locations.length < 1 || plan.locations.length > 16) throw Error('invalid_lock_inventory');
   for (const list of [plan.recurringProps, plan.locations]) {
-    if (new Set(list.map(p => p.id)).size !== list.length || list.some(p => !/^[a-z][a-z0-9_]{0,49}$/.test(p.id) || !nonempty(p.design))) throw Error('invalid_visual_lock');
+    if (new Set(list.map(p => p.id)).size !== list.length || list.some(p => !/^[a-z][a-z0-9_]{0,49}$/.test(p.id) || !previewDirectionFits(p.design))) throw Error('invalid_visual_lock');
   }
   if (plan.pages.length !== pageCount + 1) throw Error('plan_page_count');
   plan.pages.forEach((p, i) => {
     if (p.pageNumber !== i || !plan.locations.some(l => l.id === p.locationId)) throw Error('plan_page_binding');
-    if ([p.composition, p.childAction, p.childExpression, p.childGaze, p.companionAction, p.scene].some(s => !nonempty(s))) throw Error('empty_page_direction');
-    if (new Set(p.props.map(o => o.id)).size !== p.props.length || p.props.some(o => !nonempty(o.state) || !plan.recurringProps.some(r => r.id === o.id))) throw Error('unknown_or_duplicate_prop');
+    if ([p.composition, p.childAction, p.childExpression, p.childGaze, p.companionAction, p.scene].some(s => !previewDirectionFits(s))) throw Error('empty_page_direction');
+    if (new Set(p.props.map(o => o.id)).size !== p.props.length || p.props.some(o => !previewDirectionFits(o.state) || !plan.recurringProps.some(r => r.id === o.id))) throw Error('unknown_or_duplicate_prop');
   });
-  if (pageCount >= 6 && (new Set(plan.pages.slice(1).map(p => p.shot)).size < 3 || new Set(plan.pages.slice(1).map(p => p.angle)).size < 3 || new Set(plan.pages.slice(1).map(p => p.childExpression.trim().toLowerCase())).size < 5)) throw Error('insufficient_visual_variety');
+  const body = plan.pages.slice(1);
+  if (!hasPreviewCameraVariety(body) || (pageCount >= 6 && new Set(body.map(p => p.childExpression.trim().toLowerCase())).size < 5))
+    throw Error('insufficient_visual_variety');
   return plan;
 }
 

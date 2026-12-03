@@ -46,6 +46,19 @@ export const previewContinuitySchema = z.object({
 }).strict();
 export type PreviewContinuity = z.infer<typeof previewContinuitySchema>;
 
+export function previewFrameFramingIssue(shot: string, layout: Pick<PreviewContinuity['pages'][number], 'childHeightFraction' | 'environmentAreaFraction'>) {
+  if (shot !== 'close' && (layout.childHeightFraction > PREVIEW_FRAMING_RULES.nonClose.childHeightFractionMax ||
+      layout.environmentAreaFraction < PREVIEW_FRAMING_RULES.nonClose.environmentAreaFractionMin)) return 'continuity_framing_too_tight';
+  if (shot === 'wide' && layout.childHeightFraction > PREVIEW_FRAMING_RULES.wide.childHeightFractionMax) return 'continuity_wide_too_tight';
+}
+
+export function previewBodyMeetsFramingQuota(body: readonly { shot: string }[]) {
+  const quota = PREVIEW_FRAMING_RULES.bodyQuota;
+  return body.length < quota.appliesFromBodyCount ||
+    (body.filter(page => page.shot === 'wide').length >= Math.ceil(body.length / quota.wideMinimum.divisor) &&
+      body.filter(page => page.shot === 'close').length <= Math.floor(body.length / quota.closeMaximum.divisor));
+}
+
 type PlanLike = { recurringProps: { id: string }[]; locations: { id: string }[];
   pages: { pageNumber: number; locationId: string; shot: string; props: { id: string }[] }[] };
 export function validatePreviewContinuity(value: unknown, plan: PlanLike, texts: string[]): PreviewContinuity {
@@ -73,14 +86,10 @@ export function validatePreviewContinuity(value: unknown, plan: PlanLike, texts:
         !texts[i].includes(change.storyEvidence)) throw Error('unsupported_continuity_change');
       changed.add(key);
     }
-    if (page.shot !== 'close' && (p.childHeightFraction > PREVIEW_FRAMING_RULES.nonClose.childHeightFractionMax ||
-      p.environmentAreaFraction < PREVIEW_FRAMING_RULES.nonClose.environmentAreaFractionMin)) throw Error('continuity_framing_too_tight');
-    if (page.shot === 'wide' && p.childHeightFraction > PREVIEW_FRAMING_RULES.wide.childHeightFractionMax) throw Error('continuity_wide_too_tight');
+    const framingIssue = previewFrameFramingIssue(page.shot, p);
+    if (framingIssue) throw Error(framingIssue);
   });
-  const body = c.pages.slice(1);
-  if (body.length >= PREVIEW_FRAMING_RULES.bodyQuota.appliesFromBodyCount &&
-    (plan.pages.slice(1).filter(p => p.shot === 'wide').length < Math.ceil(body.length / PREVIEW_FRAMING_RULES.bodyQuota.wideMinimum.divisor) ||
-    plan.pages.slice(1).filter(p => p.shot === 'close').length > Math.floor(body.length / PREVIEW_FRAMING_RULES.bodyQuota.closeMaximum.divisor))) throw Error('continuity_book_framing_quota');
+  if (!previewBodyMeetsFramingQuota(plan.pages.slice(1))) throw Error('continuity_book_framing_quota');
   return c;
 }
 

@@ -2,7 +2,8 @@ import 'server-only';
 import { z } from 'zod';
 import { zodTextFormat } from 'openai/helpers/zod';
 import { canonicalHash } from '@/lib/canonical-json';
-import { previewAngleSchema, previewShotSchema, type PreviewPlan } from '@/lib/local-story-preview';
+import { previewBodyMeetsFramingQuota, previewFrameFramingIssue, type PreviewContinuity } from '@/lib/local-preview-quality';
+import { hasPreviewCameraVariety, previewAngleSchema, previewDirectionFits, previewShotSchema, type PreviewPlan } from '@/lib/local-story-preview';
 import { personalBookProviderPayload, decodePersonalBookProviderOutput } from '@/lib/personal-wizard/book-openai';
 import { CINEMATIC_COVERAGE } from '@/lib/personal-wizard/cinematic-coverage';
 import type { EngineContinuityOptions } from '@/lib/personal-wizard/engine-continuity-contracts';
@@ -83,6 +84,49 @@ function withCamera(
     ].join('\n') };
 }
 
+function storyboardCameraIssue(frames: PreviewPlan['pages']) {
+  const body = frames.slice(1);
+  if (!hasPreviewCameraVariety(body)) return 'insufficient_visual_variety';
+  if (!previewBodyMeetsFramingQuota(body)) return 'continuity_book_framing_quota';
+}
+
+function applyCameraProposal(rawDraft: unknown, continuity: PreviewContinuity, proposal: z.infer<typeof proposalSchema>) {
+  const draft = structuredClone(rawDraft) as { plan: { pages: PreviewPlan['pages'] } };
+  const frames = draft.plan.pages;
+  const proposed = [...frames];
+  const changed: number[] = [];
+  const retainedCameras: { pageNumber: number; reason: string }[] = [];
+  for (const { pageNumber, camera } of proposal.frames) {
+    if (camera === null) continue;
+    const original = frames[pageNumber];
+    const revised = withCamera(original, camera);
+    if (revised === original) continue;
+    const issue = previewDirectionFits(revised.composition)
+      ? previewFrameFramingIssue(revised.shot, continuity.pages[pageNumber]) : 'empty_page_direction';
+    if (issue) {
+      retainedCameras.push({ pageNumber, reason: issue });
+      continue;
+    }
+    proposed[pageNumber] = revised;
+    changed.push(pageNumber);
+  }
+  // Check the complete proposal first. Two valid changes may swap shot sizes while preserving the book's coverage together.
+  if (!storyboardCameraIssue(proposed)) draft.plan.pages = proposed;
+  else {
+    // Recover from an invalid combination using the approved book as the starting point.
+    for (const pageNumber of changed) {
+      const original = frames[pageNumber];
+      frames[pageNumber] = proposed[pageNumber];
+      const issue = storyboardCameraIssue(frames);
+      if (issue) {
+        frames[pageNumber] = original;
+        retainedCameras.push({ pageNumber, reason: issue });
+      }
+    }
+  }
+  return { draft, retainedCameras: retainedCameras.sort((a, b) => a.pageNumber - b.pageNumber) };
+}
+
 // A check on the actual compiled review input as well as the raw-draft edit. Non-target frames retain their entire plan.
 function storyEvidenceSha(input: ReturnType<typeof personalStoryboardReviewInput>, pages: ReadonlySet<number>) {
   const { sourceDigest: _source, storyboardDigest: _board, plan, sequence, ...evidence } = input;
@@ -160,7 +204,7 @@ export async function prepareEngineStoryboardCameraReframe(args: {
     engineSiteFail('engine_camera_reframe_parent_changed');
 
   const board = approved.diagnostic.storyboard;
-  if (!board.moments || board.narrativeSpreads !== authority.narrativePages)
+  if (!board.moments || !board.plan.continuity || board.narrativeSpreads !== authority.narrativePages)
     engineSiteFail('engine_camera_reframe_parent_stage');
   const moments = board.moments;
   const target = new Set(pages), evidenceSha256 = storyEvidenceSha(personalStoryboardReviewInput(board), target);
@@ -188,10 +232,7 @@ export async function prepareEngineStoryboardCameraReframe(args: {
   const answer = await runtime.call(engineStoryboardRequest(() => prepareEngineResponse(authority, CAMERA_STEP, body, decode, ports)));
   const proposal = decode(answer.output);
   // The provider cannot edit free-form instructions, moments, scene, props, visibility, or the sequence.
-  const draft = structuredClone(approved.draft) as { plan: { pages: PreviewPlan['pages'] } };
-  for (const { pageNumber, camera } of proposal.frames) {
-    if (camera) draft.plan.pages[pageNumber] = withCamera(draft.plan.pages[pageNumber], camera);
-  }
+  const { draft, retainedCameras } = applyCameraProposal(approved.draft, board.plan.continuity, proposal);
 
   runtime.check();
   const diagnostic = await reviewSimpleStoryboardDraft({
@@ -207,5 +248,5 @@ export async function prepareEngineStoryboardCameraReframe(args: {
       return (await runtime.call(plan)).output;
     },
   }, draft);
-  return { diagnostic, draft, lock, proposal };
+  return { diagnostic, draft, lock, proposal, retainedCameras };
 }
