@@ -12,8 +12,8 @@ import { CINEMATIC_COVERAGE, cinematicFrameDirection } from './personal-wizard/c
 // This is an audition artifact, deliberately not a VisualPackage or runtime authority.
 export const PREVIEW_VERSION = 'local-story-preview/v1';
 export const previewSha = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
-const camera = z.enum(['wide', 'medium', 'close']);
-const angle = z.enum(['eye_level', 'low', 'high', 'over_shoulder']);
+export const previewShotSchema = z.enum(['wide', 'medium', 'close']);
+export const previewAngleSchema = z.enum(['eye_level', 'low', 'high', 'over_shoulder']);
 export const previewPlanSchema = z.object({
   wardrobe: z.string(),
   visualLanguage: z.string(),
@@ -21,7 +21,7 @@ export const previewPlanSchema = z.object({
   locations: z.array(z.object({ id: z.string(), design: z.string() }).strict()),
   pages: z.array(z.object({
     pageNumber: z.number().int(), locationId: z.string(),
-    shot: camera, angle, composition: z.string(),
+    shot: previewShotSchema, angle: previewAngleSchema, composition: z.string(),
     childAction: z.string(), childExpression: z.string(), childGaze: z.string(),
     companionAction: z.string(), scene: z.string(),
     props: z.array(z.object({ id: z.string(), state: z.string() }).strict()),
