@@ -42,6 +42,22 @@ describe('cinematic coverage in the storyboard-to-draw path', () => {
     return { source, book, frame: (page: number) => currentPersonalStoryboardFrame(book, review, page, current) };
   }
 
+  it('selects the manuscript moment before the camera and allows repeating a view to preserve it', () => {
+    const instructions = storyboardInstructions(run(true).source);
+    const moment = instructions.indexOf('First choose each story page’s depicted instant from its manuscript text');
+    expect(moment).toBeGreaterThanOrEqual(0);
+    expect(instructions.indexOf('Then choose camera coverage')).toBeGreaterThan(moment);
+    expect(instructions).toContain('the central action, climax or punchline the page needs the reader to see');
+    expect(instructions).toContain('Keep the selected sentence, action and timing fixed');
+    expect(instructions).toContain('Reuse a suitable view when a different view would change or obscure the selected moment');
+  });
+
+  it('limits the pixel reviewer’s camera detail rule to the same readable action and instant', () => {
+    const [instructions] = pageReviewRules({ cinematicCoveragePolicy: CINEMATIC_COVERAGE });
+    expect(instructions).toContain('Treat camera and backdrop variation as detail only when the selected story moment and its required action remain intact and readable');
+    expect(instructions).toContain('Judge a missing, obscured or substituted story action under the existing story-moment checks');
+  });
+
   it('plans changing coverage in one scene and sends the second view, without reprinting the full set design', () => {
     const on = run(true), off = run(false), first = on.frame(1), second = on.frame(2);
     expect(storyboardInstructions(on.source)).toContain('successive pages in one location');

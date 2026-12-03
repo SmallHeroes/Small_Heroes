@@ -3,8 +3,9 @@ import type { PersonalStoryboard } from './storyboard';
 
 export const CINEMATIC_COVERAGE = 'cinematic-coverage/v1' as const;
 
-export const CINEMATIC_STORYBOARD_DIRECTION = `Plan camera coverage across the book, including successive pages in one location. Keep the set geography fixed.
-- In composition, name the camera's position, viewing direction, focal action and visible area. Change what the reader sees as the beat changes. Use a wide view to establish the space, then a side or reaction view, a closer view of the action or a look along the child's gaze when it helps. Repeat a view for an intentional visual comparison. Keep required faces, gestures and objects legible.
+export const CINEMATIC_STORYBOARD_DIRECTION = `First choose each story page’s depicted instant from its manuscript text, using the existing moment-selection rules. Choose the central action, climax or punchline the page needs the reader to see before considering any shot or angle.
+- Then choose camera coverage across the book, including successive pages in one location. Keep the selected sentence, action and timing fixed, and preserve the set geography. Reuse a suitable view when a different view would change or obscure the selected moment, or when the existing view serves it better.
+- In composition, name the camera's position, viewing direction, focal action and visible area. Use a different viewpoint or framing only when it helps show the same selected moment. Consider a wide view to establish the space, a side view, a closer view of the action or a look along the child's gaze. Keep required faces, gestures and objects legible.
 - In scene, describe the visible setting briefly. Carry stable surfaces, materials and established light or palette across views. Include only the visible part of a secondary location.
 - Use visibleCastIds for the story-page cast and visibleEntityIds for the registered entities the frame actually shows. Keep source-required landmark parts, clues, concealments and physical relationships legible. Other landmarks can sit beyond the frame or behind an occluder. Camera movement preserves the world's geometry and the selected story instant.`;
 
@@ -63,4 +64,4 @@ export function measureStoryboardCameraCoverage({ plan, sequence }: Pick<Persona
 }
 
 export const CINEMATIC_REVIEW_DIRECTION =
-  'Read the current frame’s camera, composition and visible entities together. The full set design and older views describe physical continuity. An off-frame landmark can be absent, and an allowed partial landmark needs only its source-required visible parts. Treat camera and backdrop variety alone as detail. Apply the existing checks for source-required action and concealment, safety, identity, anatomy, geometry and real duplicate landmarks.';
+  'Read the current frame’s camera, composition and visible entities together. The full set design and older views describe physical continuity. An off-frame landmark can be absent, and an allowed partial landmark needs only its source-required visible parts. Treat camera and backdrop variation as detail only when the selected story moment and its required action remain intact and readable. Judge a missing, obscured or substituted story action under the existing story-moment checks. Apply the other existing checks for concealment, safety, identity, anatomy, geometry and real duplicate landmarks.';

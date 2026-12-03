@@ -1,5 +1,14 @@
 # SmallHeroes — Current Technical State
 
+## 2026-12-03 — Choose the manuscript moment before camera coverage
+
+- The Bar pages 6–8 sample on `03fb2097` stopped at storyboard review. The new page 8 draft selected the departure after the acorn-cap shower and lost the page’s comic payoff. The storyboard decision recorded the same story issue at book and frame level. The two settled calls cost $0.293050 against the combined sample cap of $2.50.
+- The opt-in cinematic planner now selects the central action, climax or punchline under the existing manuscript rules before it selects a camera. The selected sentence, action and timing stay fixed during framing. Repeating a view is valid when a change would obscure or replace that moment.
+- The opt-in pixel-review addendum limits its camera/backdrop detail treatment to an intact, readable story moment and its required action. The storyboard reviewer still uses its existing instructions and decision logic.
+- A provider-denied proof using Bar’s archived manuscript and a synthetic review rejects the departure with `held_contradiction` and admits zero frame packets. A repeat view is accepted, and a camera change preserving the shower is accepted with a detail note. The rejected-draft storyboard review wire and the disabled planner prompt match the archived bytes.
+- Both TypeScript configurations and 644 focused tests across eight suites passed. The Windows full check repeated the ordinary-phase launch failure and the same three baseline assertions in delivery and order-authority guards. Its specialist phase recorded 633 passing tests and test-runner RPC timeouts. [Full check log](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/book-defects-resilience-20261130/dispatch-unknown-cmx64vmh/cinematic-story-moment-20261203/FULL-CHECK.log>)
+- This milestone is local on `codex/cinematic-story-moment`, based on `03fb2097`, with $0 spent. Guy’s independent review precedes the next sample. The cumulative remaining allowance is $2.206950 using the existing fixed step reservations. [Independent review and offline evidence](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/book-defects-resilience-20261130/dispatch-unknown-cmx64vmh/cinematic-story-moment-20261203/REVIEW.md>)
+
 ## 2026-12-03 — Camera coverage measurement and in-place correction
 
 - Claude's preliminary read of `cb333449` identified the need to measure planned coverage, retain visible setting identity, and quantify the continuity-reference trade-off before a visual test. The prior implementation and this local follow-up await an independent technical disposition.
