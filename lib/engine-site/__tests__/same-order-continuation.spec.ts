@@ -476,7 +476,11 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
     await reserveEngineCall(s.db, { authority: gen6.authority, call: { step: 'prep_child_bound_repair_review', wireSha256: '4'.repeat(64),
       maximumMicroUsd: slot('prep_child_bound_repair_review').maximumMicroUsd } });
   }, 120_000);
-  it.each(['exact_retry', 'late_pending_before_reserve', 'late_pending_before_dispatch', 'late_result_before_dispatch', 'ineligible_before_final_fence'] as const)('dispatch-unknown-spent/v1 on the durable path: a page review cut between its claim and its provider id carries its reserve once and is repeated once, exactly, under its _qa2 (%s)', async mode => {
+  it.each([
+    'exact_retry', 'transient_archive_read', 'archive_read_with_late_pending', 'archive_read_with_late_result',
+    'archive_read_with_changed_claim', 'persistent_archive_read', 'late_pending_before_reserve',
+    'late_pending_before_dispatch', 'late_result_before_dispatch', 'ineligible_before_final_fence',
+  ] as const)('dispatch-unknown-spent/v1 on the durable path: a page review cut between its claim and its provider id carries its reserve once and is repeated once, exactly, under its _qa2 (%s)', async mode => {
     const s = await heldChainParent();
     await s.activateChain();
     const carried = async (runtime: EngineRuntime) => {
@@ -565,24 +569,67 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
     // The successor replays every carried call with zero posts; the recorded review raises the typed unknown outcome; its _qa2 repeats the
     // exact wire once (one POST), and nothing else is re-sent.
     await s.drive(s.reading, () => !!s.admitted());
-    let codes: unknown[] = [];
     const posted = s.posts.editor;
-    await s.drive(async runtime => {
+    const runAt = (recipe: (runtime: EngineRuntime) => Promise<void>, now: number) =>
+      runEngineDurableInvocation(s.db, orderId, { storage: s.storage, executor: 'chunk', recipe, assertAdmission: async () => {}, now: () => now });
+    const late = () => recordEngineCallPending(s.db, gen5.authority, REVIEW, record.wireSha256, 'resp_late_dispatch_review', Date.now() + 60_000);
+    const lateResult = () => s.db.atomicOperationReceipt.create({ data: { operationKey: `engine-site/v1/${orderId}/call/${REVIEW}/result`,
+      orderId, kind: 'engine_site_call_result_v1', payloadHash: '6'.repeat(64), result: { value: { step: REVIEW } } } });
+    let resumeAt: number | undefined;
+    if (mode.includes('archive_read')) {
+      if (mode === 'archive_read_with_late_pending') await late();
+      if (mode === 'archive_read_with_late_result') await lateResult();
+      if (mode === 'archive_read_with_changed_claim') {
+        await s.pg.query('UPDATE "AtomicOperationReceipt" SET "payloadHash"=$1 WHERE "operationKey"=$2',
+          ['1'.repeat(64), claimRow.operationKey]);
+      }
+      const expectedHold = mode === 'archive_read_with_changed_claim' ? 'engine_same_order_dispatch_unknown_changed'
+        : mode.startsWith('archive_read_with_late_') ? 'engine_same_order_dispatch_unknown_late_evidence' : undefined;
+      const beforeFailure = await s.ledger();
+      const storageRead = s.storage.read;
+      s.storage.read = async () => { throw Error('engine_private_read_failed'); };
+      try {
+        const tick = await runAt(carried, Date.now());
+        expect(tick).toMatchObject({ kind: 'held', code: expectedHold ?? 'engine_private_read_failed',
+          terminalWritten: false, operatorParked: expectedHold !== undefined });
+        const during = await s.checkpoint();
+        expect(during.phase).toBe(expectedHold ? 'operator' : 'native');
+        expect(during.recovery).toMatchObject({ failures: 1, resumePhase: 'native' });
+        if (mode === 'persistent_archive_read') {
+          expect(await runAt(carried, during.recovery!.nextAt - 1)).toEqual({ kind: 'busy' });
+          expect(await runAt(carried, during.recovery!.nextAt + 1)).toMatchObject({ kind: 'held', operatorParked: false });
+          const second = await s.checkpoint();
+          expect(second.recovery).toMatchObject({ failures: 2, resumePhase: 'native' });
+          expect(await runAt(carried, second.recovery!.nextAt + 1)).toMatchObject({ kind: 'held',
+            code: 'engine_private_read_failed', terminalWritten: false, operatorParked: true });
+          expect((await s.checkpoint()).recovery).toMatchObject({ failures: 3 });
+        }
+        resumeAt = during.recovery!.nextAt + 1;
+      } finally { s.storage.read = storageRead; }
+      expect(s.posts.editor).toBe(posted);
+      expect(await s.ledger()).toEqual(beforeFailure);
+      if (expectedHold || mode === 'persistent_archive_read') {
+        expect(await s.db.order.findUniqueOrThrow({ where: { id: orderId } })).toMatchObject({ status: 'needs_human_qa',
+          lastError: expectedHold ?? 'engine_private_read_failed', deliveryHoldReason: 'engine_site_hold:infrastructure' });
+        return;
+      }
+      expect((await s.db.order.findUniqueOrThrow({ where: { id: orderId } })).status).toBe('generating');
+    }
+    let codes: unknown[] = [];
+    const recipe = async (runtime: EngineRuntime) => {
       await carried(runtime); await runtime.advance('native');
       const parent = runtime.checkpoint.sameOrderParentAuthorities![1];
       await runtime.call(prepareEngineResponse(parent, 'prep_child_bound_review', BOARD_BODY, x => x, s.ports));
       const review = prepareEngineResponse(parent, REVIEW, BOARD_BODY, x => x, s.ports);
       try { await runtime.call(review); } catch (error) { codes = engineErrorChain(error).map(e => (e as { code?: unknown }).code); }
-      const late = () => recordEngineCallPending(s.db, parent, REVIEW, record.wireSha256, 'resp_late_dispatch_review', Date.now() + 60_000);
       // Codex HOLD on 06f7128c: the old authority records a late provider id after the recheck, before the replacement reserve.
       if (mode === 'late_pending_before_reserve') await late();
       const retry = { ...review, call: { ...review.call, step: RETRY, maximumMicroUsd: slot(RETRY).maximumMicroUsd } };
-      if (mode === 'exact_retry' || mode === 'late_pending_before_reserve') return void await runtime.call(retry);
+      if (mode === 'exact_retry' || mode === 'transient_archive_read' || mode === 'late_pending_before_reserve') return void await runtime.call(retry);
       // ... or after the replacement reserve commits, before the final fenced lease write (which now also holds the late-evidence check):
       // a late provider id, a late result, or a concurrent hold that makes the order ineligible (Codex R2 P1).
       const inject = mode === 'late_pending_before_dispatch' ? late
-        : mode === 'late_result_before_dispatch' ? () => s.db.atomicOperationReceipt.create({ data: { operationKey: `engine-site/v1/${orderId}/call/${REVIEW}/result`,
-          orderId, kind: 'engine_site_call_result_v1', payloadHash: '6'.repeat(64), result: { value: { step: REVIEW } } } })
+        : mode === 'late_result_before_dispatch' ? lateResult
         : () => s.db.order.update({ where: { id: orderId }, data: { status: 'needs_human_qa', manualReviewRequired: true,
           deliveryHoldReason: 'engine_site_hold:infrastructure' } });
       await runtime.call({ ...retry, async execute(pending: string | undefined, signal: AbortSignal, assertDispatch: () => Promise<void>) {
@@ -594,9 +641,11 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
         try { await assertDispatch(); } finally { s.db.$transaction = transact; }
         return retry.execute(pending, signal, async () => {});
       } });
-    }, () => false);
+    };
+    if (resumeAt !== undefined) await runAt(recipe, resumeAt);
+    else await s.drive(recipe, () => false);
     expect(codes).toEqual(['engine_worker_saved_result_unusable', 'engine_dispatch_outcome_unknown_spent']);
-    if (mode !== 'exact_retry') {
+    if (mode !== 'exact_retry' && mode !== 'transient_archive_read') {
       // No replacement POST; the late evidence is preserved; the order stops instead of guessing.
       expect(s.posts.editor - posted).toBe(0);
       const row = (key: string) => s.db.atomicOperationReceipt.findUnique({ where: { operationKey: `engine-site/v1/${orderId}/call/${key}` } });

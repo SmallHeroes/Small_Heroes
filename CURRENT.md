@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-12-03 — Worker recovery after a fully reserved page review
+
+- The protected QA continuation at `16b61a6e` resumed the existing order with 49 verified saved results. The original unanswered page review retained its full reserve. A different, previously unused review slot sent the same request for the same saved illustration once.
+- A later private storage read failed during page 7. The worker parked on its first error because its reconciliation scan treated the already-accounted claim as another unresolved purchase. The signed QA operator resumed the order through the existing audited action on the pinned deployment.
+- Local follow-up on `codex/bar-storage-recovery` verifies the recorded claim against the checkpoint, original buyer, wire, reserve and payload hash under the Order lock. A matching claim with no late evidence leaves unrelated read failures on the existing bounded retry schedule. A changed claim or a late provider id or result requires operator reconciliation.
+- The continuation and durable-worker suites pass all 81 tests. The archived replay demonstrates zero new calls on the failed read and one replacement review after recovery. TypeScript passes. This follow-up is local and awaiting independent review. [Decision gate and evidence](<C:/GNart/Work/Small_Heroes/_review/engine-e2e-20261123/book-defects-resilience-20261130/dispatch-unknown-cmx64vmh/CODEX-DECISION-GATE-STORAGE-CLASSIFICATION.md>)
+
 ## 2026-12-02 — Page evidence recovery (doubt is rechecked or reported, never redrawn)
 
 - **Why.** The held QA book `cmx4mzj8d` redrew 7 of its 9 frames and held at page 8 after three drawings. Guy found the judging too strict and the retries illogical.

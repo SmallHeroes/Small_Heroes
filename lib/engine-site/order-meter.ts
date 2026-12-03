@@ -29,7 +29,8 @@ import { storyboardContinuationKey } from './storyboard-continuation-policy';
 import { readStoryboardRepairContinuationRecord } from './storyboard-repair-continuation-record';
 import { storyboardRepairContinuationKey } from './storyboard-repair-continuation-policy';
 import { readSameOrderContinuationRecord } from './same-order-continuation-record';
-import { ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE, sameOrderBoundDepartureFailedWire, sameOrderContinuationKey, sameOrderDispatchUnknown, sameOrderOwner } from './same-order-continuation-policy';
+import { ENGINE_DISPATCH_UNKNOWN_CHANGED, ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE, sameOrderBoundDepartureFailedWire, sameOrderContinuationKey,
+  sameOrderDispatchUnknown, sameOrderOwner, type DispatchUnknownRecord } from './same-order-continuation-policy';
 import { readLandmarkReviewContinuationRecord } from './landmark-review-continuation-record';
 import { landmarkReviewContinuationKey } from './landmark-review-continuation-policy';
 import { frameReviewContinuationKey, isFrameReviewSuccessorStep } from './frame-review-materiality';
@@ -536,21 +537,28 @@ export async function reserveEngineCall(db: PrismaClient, input: {
   return { dispatchGranted: claim.invocationId === invocationId, claim };
 }
 
-/** Presence is enough to forbid a second submission, even if checkpoint repair is still outstanding. */
 /**
- * dispatch-unknown-spent/v1, the final dispatch confirmation of the recorded review's `_qa2`. The caller runs it INSIDE its final fenced
- * lease write (the same transaction that locked the Order, re-checked its eligibility and the lease; Codex R2 P1), so nothing commits between
- * this check and the dispatch gate. A late provider id or result is the typed late-evidence refusal (immediate operator reconciliation);
- * the evidence itself is never touched.
+ * Check the accounted-for claim while holding the Order lock, both at the final dispatch fence and when deciding whether an unrelated
+ * worker failure needs call reconciliation. Late receipts are checked by key so they remain evidence even if they cannot be replayed.
  */
-export async function assertEngineDispatchUnknownAloneLocked(tx: Tx, orderId: string, step: string) {
+export async function readEngineDispatchUnknownIssueLocked(tx: Tx, authority: EngineOrderAuthority, record: DispatchUnknownRecord) {
+  const { orderId } = authority;
+  const { step, wireSha256, reserveMicroUsd: maximumMicroUsd, claimPayloadHash } = record;
   const late = await tx.atomicOperationReceipt.findMany({ where: { orderId,
     operationKey: { in: [callKey(orderId, step, 'pending'), callKey(orderId, step, 'result')] } }, select: { operationKey: true } });
-  if (late.length) engineSiteFail(ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE);
-  if (!await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(orderId, step, 'claim') } }))
-    engineSiteFail('engine_same_order_dispatch_unknown_changed');
+  if (late.length) return ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE;
+  const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey: callKey(orderId, step, 'claim') } });
+  const authoritySha256 = engineCallAuthorityDigest(authority, step);
+  if (!row || row.kind !== KINDS.claim || row.orderId !== orderId || row.payloadHash !== claimPayloadHash ||
+      claimPayloadHash !== hashOperationPayload({ authoritySha256, step, wireSha256, maximumMicroUsd }))
+    return ENGINE_DISPATCH_UNKNOWN_CHANGED;
+  const claim = z.object({ value: claimSchema }).strict().safeParse(row.result);
+  if (!claim.success || claim.data.value.step !== step || claim.data.value.wireSha256 !== wireSha256 ||
+      claim.data.value.authoritySha256 !== authoritySha256 || claim.data.value.maximumMicroUsd !== maximumMicroUsd)
+    return ENGINE_DISPATCH_UNKNOWN_CHANGED;
 }
 
+/** Presence is enough to forbid a second submission, even if checkpoint repair is still outstanding. */
 export async function hasEngineCallClaim(db: Pick<Tx, 'atomicOperationReceipt'>, orderId: string, step: string) {
   const claim = await db.atomicOperationReceipt.findUnique({
     where: { operationKey: callKey(orderId, step, 'claim') }, select: { operationKey: true },

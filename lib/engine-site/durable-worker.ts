@@ -5,7 +5,8 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
 import { authorityDigest, engineOrderAuthoritySchema, engineQualityHoldDomain, engineSiteFail, EngineSiteError, type EngineOrderAuthority } from './contract';
 import {
-  assertEngineDispatchUnknownAloneLocked, carriedHistoryError, lockEngineOrder, engineCallAuthorityDigest, hasEngineCallClaim, inspectEngineOrderMeter, isCarriedEngineCall, readEngineCallPending, readEngineCallPendingLocked,
+  carriedHistoryError, lockEngineOrder, engineCallAuthorityDigest, hasEngineCallClaim, inspectEngineOrderMeter, isCarriedEngineCall,
+  readEngineCallPending, readEngineCallPendingLocked, readEngineDispatchUnknownIssueLocked,
   readEngineCallResult, readEngineCallResultLocked,
   recordEngineCallPending, reserveEngineCall, settleEngineCall, type EngineCall,
 } from './order-meter';
@@ -21,7 +22,8 @@ import { pageReviewRetrySlot } from '@/lib/personal-wizard/saved-page-recovery-p
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep } from './story-comparison-retry-policy';
 import { ENGINE_NARRATION_TRANSIENT, NARRATION_RETRY_POLICY, isNarrationPageStep, narrationTransientEvidence } from './narration-retry-policy';
 import { qaFrameSweepRebasedAuthorityMatches } from './qa-frame-sweep-record';
-import { ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE, sameOrderBoundDepartureFailedWire, sameOrderDispatchUnknown } from './same-order-continuation-policy';
+import { ENGINE_DISPATCH_UNKNOWN_CHANGED, ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE, sameOrderBoundDepartureFailedWire, sameOrderDispatchUnknown,
+  type DispatchUnknownRecord } from './same-order-continuation-policy';
 import { qaFrameRepairRebasedAuthorityMatches } from './qa-frame-repair-record';
 import { QA_FRAME_SWEEP_REVIEW_FILTERED, qaFrameSweepFilteredResponse, qaFrameSweepFirstReview } from './qa-frame-sweep-policy';
 import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
@@ -186,6 +188,10 @@ export type EngineRuntime = {
 };
 export type EngineRecipe = (runtime: EngineRuntime) => Promise<void>;
 const valueHash = (input: unknown) => canonicalHash(input);
+function matchesDispatchUnknownCheckpoint(call: EngineCheckpoint['calls'][string] | undefined, record: DispatchUnknownRecord) {
+  return !!call && call.preparedBeforeClaim === true && !call.settled && call.pendingId === undefined && call.resultAssetId === undefined &&
+    call.requestAssetId === record.requestAssetId && call.wireSha256 === record.wireSha256;
+}
 function parseCache(cache: unknown): EngineCheckpoint {
   return checkpointSchema.parse(z.object({ engineSite: checkpointSchema }).passthrough().parse(cache).engineSite);
 }
@@ -354,15 +360,18 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         // existing `_qa2` slot, which repeats this exact wire once. A late provider id or result fails closed (reconciliation decides).
         const unknown = sameOrderDispatchUnknown(authority.sameOrderContinuations, step);
         if (unknown && unknown.wireSha256 === wireSha256) {
-          if (!prior || prior.settled || prior.pendingId || prior.resultAssetId || !prior.preparedBeforeClaim ||
-              prior.requestAssetId !== unknown.requestAssetId || call.maximumMicroUsd !== unknown.reserveMicroUsd ||
-              !await hasEngineCallClaim(db, orderId, step)) engineSiteFail('engine_same_order_dispatch_unknown_changed');
+          if (!matchesDispatchUnknownCheckpoint(prior, unknown) || call.maximumMicroUsd !== unknown.reserveMicroUsd)
+            engineSiteFail(ENGINE_DISPATCH_UNKNOWN_CHANGED);
           // Late evidence (a provider id or result for this claim) is the typed late-evidence refusal, read under the Order lock by key only
           // (never revalidated under this successor's authority), parked for immediate operator reconciliation (Codex R2 P2).
-          await db.$transaction(async tx => { await lockEngineOrder(tx, orderId); await assertEngineDispatchUnknownAloneLocked(tx, orderId, step); });
+          await db.$transaction(async tx => {
+            await lockEngineOrder(tx, orderId);
+            const issue = await readEngineDispatchUnknownIssueLocked(tx, authority, unknown);
+            if (issue) engineSiteFail(issue);
+          });
           const request = await readJson(unknown.requestAssetId);
           if (request.authoritySha256 !== engineCallAuthorityDigest(authority, step) || valueHash(request.wire) !== wireSha256 ||
-              valueHash(request.call) !== callSha256) engineSiteFail('engine_same_order_dispatch_unknown_changed');
+              valueHash(request.call) !== callSha256) engineSiteFail(ENGINE_DISPATCH_UNKNOWN_CHANGED);
           throw engineDispatchUnknownSpent();
         }
         if (!prior?.settled || !prior.resultAssetId || !plan.admitSaved) engineSiteFail(changed);
@@ -468,7 +477,10 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
           const finalFence = async () => {
             check(); await options.assertAdmission(authority);
             await engineLeaseWrite(db, orderId, workerId, async tx => {
-              if (unknown) await assertEngineDispatchUnknownAloneLocked(tx, orderId, unknown.step);
+              if (unknown) {
+                const issue = await readEngineDispatchUnknownIssueLocked(tx, authority, unknown);
+                if (issue) engineSiteFail(issue);
+              }
             }, new Date(now()));
             check();
           };
@@ -539,9 +551,9 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
   } catch (error) {
     if (pause) return { kind: pause === 'long' ? 'long_step_required' as const : pause === 'pending' ? 'pending' as const : 'progress' as const,
       phase: checkpoint.phase, step: checkpoint.waiting?.step };
-    const code = engineErrorCode(error);
+    let code = engineErrorCode(error);
     // The stop code is a category; the diagnosis keeps the original exception and its causes (safe fields only) with the hold.
-    const diagnosis = engineFailureDiagnosis(error);
+    let diagnosis = engineFailureDiagnosis(error);
     if (engineOwnershipLost(error) || heartbeatFailure) {
       logger.warn('Engine worker stopped without a hold write', { orderId, code, ownershipLost: true, diagnosis });
       return { kind: 'held' as const, code, terminalWritten: false, operatorParked: false, diagnosis };
@@ -556,10 +568,30 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       // An ambiguous paid call cannot be retried. Retain its reserve and park for an operator.
       let needsCallReconciliation = ['engine_worker_pending_deadline', 'engine_worker_provider_cost_unknown',
         'engine_worker_dispatch_outcome_unknown', 'engine_worker_private_result_persistence_failed', ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE,
-        'engine_worker_pending_id_changed', 'engine_worker_pending_id_invalid', 'engine_worker_pending_request_changed'].includes(code);
+        ENGINE_DISPATCH_UNKNOWN_CHANGED, 'engine_worker_pending_id_changed', 'engine_worker_pending_id_invalid',
+        'engine_worker_pending_request_changed'].includes(code);
+      // A carried claim whose full reserve was already accounted for may be skipped only if it still matches the authorized
+      // checkpoint and claim, with no late provider id or result. This leaves unrelated failures on the normal retry path.
+      const accounted = new Set<string>();
+      for (const { dispatchUnknown: record } of authority.sameOrderContinuations ?? []) {
+        if (needsCallReconciliation) break;
+        if (!record) continue;
+        const issue = matchesDispatchUnknownCheckpoint(checkpoint.calls[record.step], record)
+          ? await readEngineDispatchUnknownIssueLocked(tx, authority, record)
+          : ENGINE_DISPATCH_UNKNOWN_CHANGED;
+        if (issue) {
+          needsCallReconciliation = true;
+          if (!terminal && !qualityDomain) {
+            code = issue;
+            diagnosis = engineFailureDiagnosis(Object.assign(new EngineSiteError(issue), { cause: error }));
+          }
+          break;
+        }
+        accounted.add(record.step);
+      }
       for (const [step, call] of Object.entries(checkpoint.calls)) {
         if (needsCallReconciliation) break;
-        if (call.settled || call.pendingId) continue;
+        if (accounted.has(step) || call.settled || call.pendingId) continue;
         const claimed = await hasEngineCallClaim(tx, orderId, step);
         if (!claimed) {
           needsCallReconciliation = !call.preparedBeforeClaim;
