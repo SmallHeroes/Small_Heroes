@@ -122,6 +122,7 @@ export type SimpleStoryboardDiagnosticArgs = {
   selfCheckSourceSpans?: true;
   /** Opt-in compile-only material evidence sentence ranges (material-evidence-span-range/v1). No call, source or review-instruction change. */
   materialEvidenceSpans?: true;
+  boundPopulationDistinctions?: true;
   /** Opt-in bound-stage compile option (storyboard-terminal-departure/v1): a typed destination-less departure; the review then reads its definition. */
   terminalDeparture?: true;
   /** Opt-in claim basis (storyboard-claim-basis/v1: needs the moments, drawn-instant, self-check and typed-review contracts); absent keeps the exact existing calls. */
@@ -205,11 +206,12 @@ async function runStoryboardDiagnostic(args: SimpleStoryboardDiagnosticArgs, sup
   // Preflight outside authorPersonalStoryboard's callback-error wrapper, before any injected invocation.
   if (!supplied) measure(instructions, canonicalJson(source.planningInput));
   assertCurrent();
-  const compileOptions = args.selfCheckNames || args.stagingFields || args.selfCheckSourceSpans || args.materialEvidenceSpans || args.terminalDeparture
+  const compileOptions = args.selfCheckNames || args.stagingFields || args.selfCheckSourceSpans || args.materialEvidenceSpans || args.terminalDeparture || args.boundPopulationDistinctions
     ? { ...(args.selfCheckNames ? { selfCheckNames: true as const } : {}), ...(args.stagingFields ? { stagingFields: true as const } : {}),
       ...(args.selfCheckSourceSpans ? { selfCheckSourceSpans: true as const } : {}),
       ...(args.materialEvidenceSpans ? { materialEvidenceSpans: true as const } : {}),
-      ...(args.terminalDeparture ? { terminalDeparture: true as const } : {}) } : undefined;
+      ...(args.terminalDeparture ? { terminalDeparture: true as const } : {}),
+      ...(args.boundPopulationDistinctions ? { boundPopulationDistinctions: true as const } : {}) } : undefined;
   const storyboard = supplied ? compilePersonalStoryboard(source, supplied.draft, compileOptions)
     : await authorPersonalStoryboard(source, call => dispatch({ stage: 'storyboard',
     instructions: call.instructions, input: canonicalJson(call.input), schema: call.schema,

@@ -33,6 +33,7 @@ import { storyboardRepairContinuationAuthoritySchema } from './storyboard-repair
 import { STORYBOARD_REPAIR_CAPACITY, STORYBOARD_SPAN_CAPACITY } from './local-trial-recovery-policy';
 import { sameOrderContinuationBindingSchema } from './same-order-continuation-policy';
 import { MATERIAL_EVIDENCE_SPAN_RANGE } from '@/lib/personal-wizard/storyboard-material-function';
+import { BOUND_POPULATION_DISTINCTION_RECOVERY } from '@/lib/personal-wizard/storyboard-instance-distinction';
 import { LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewContinuationAuthoritySchema, landmarkReviewSuccessorStep } from './landmark-review-continuation-policy';
 import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinuationAuthoritySchema,
   frameReviewSuccessorStep, isFrameReviewSuccessorStep } from './frame-review-materiality';
@@ -139,6 +140,7 @@ export const engineOrderAuthoritySchema = z.object({
   storyboardSpanCapacityPolicy: z.literal(STORYBOARD_SPAN_CAPACITY).optional(),
   /** Opt-in (hosted customer current engine): compile-only material evidence sentence ranges (material-evidence-span-range/v1). */
   materialEvidenceSpanPolicy: z.literal(MATERIAL_EVIDENCE_SPAN_RANGE).optional(),
+  boundPopulationDistinctionPolicy: z.literal(BOUND_POPULATION_DISTINCTION_RECOVERY).optional(),
   /** Append-only QA same-order successors after the fixed continuations above, one entry per generation (same-order-continuation). */
   sameOrderContinuations: z.array(sameOrderContinuationBindingSchema).min(1).optional(),
   landmarkReviewContinuation: landmarkReviewContinuationAuthoritySchema.optional(),
@@ -334,6 +336,8 @@ export const engineOrderAuthoritySchema = z.object({
   // steps are a subset of its own (those keep their original authority).
   // The span capacity's scope. Its authoritative guards are the size and reserve checks of each actually assembled request; the whole-span
   // preflight (storyboardSpanPreflight) is diagnostic only and never a stop of its own.
+  if (value.boundPopulationDistinctionPolicy !== undefined && (!current || !value.storyboardBindingPolicy || value.purpose !== 'customer'))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['boundPopulationDistinctionPolicy'], message: 'bound_population_distinction_scope' });
   if (value.materialEvidenceSpanPolicy !== undefined && (!current || value.purpose !== 'customer' || !value.materialFunctionPolicy))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['materialEvidenceSpanPolicy'], message: 'material_evidence_spans_scope' });
   if (value.storyboardSpanCapacityPolicy !== undefined && (!current || !value.responseSchemaPolicy || value.purpose !== 'customer'))

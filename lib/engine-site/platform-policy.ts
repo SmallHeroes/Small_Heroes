@@ -33,6 +33,7 @@ import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-pol
 import { PAGE_EVIDENCE_RECOVERY } from '@/lib/personal-wizard/page-evidence-recovery-policy';
 import { STORYBOARD_REPAIR_CAPACITY, STORYBOARD_SPAN_CAPACITY } from './local-trial-recovery-policy';
 import { MATERIAL_EVIDENCE_SPAN_RANGE } from '@/lib/personal-wizard/storyboard-material-function';
+import { BOUND_POPULATION_DISTINCTION_RECOVERY } from '@/lib/personal-wizard/storyboard-instance-distinction';
 import { REVIEW_ERROR_RECOVERY } from '@/lib/personal-wizard/review-error-recovery-policy';
 
 export const ENGINE_RECIPE_VERSION = 'engine-site-native-production/v1';
@@ -73,6 +74,7 @@ export const engineSpendPolicySchema = z.object({
     storyboardRepairCapacityPolicy: z.literal(STORYBOARD_REPAIR_CAPACITY).optional(),
     storyboardSpanCapacityPolicy: z.literal(STORYBOARD_SPAN_CAPACITY).optional(),
     materialEvidenceSpanPolicy: z.literal(MATERIAL_EVIDENCE_SPAN_RANGE).optional(),
+    boundPopulationDistinctionPolicy: z.literal(BOUND_POPULATION_DISTINCTION_RECOVERY).optional(),
   }).strict().optional(),
 }).strict();
 export type EngineSpendPolicy = z.infer<typeof engineSpendPolicySchema>;
@@ -83,7 +85,8 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
     storyComparisonOutputRetryPolicy, savedPageRecoveryPolicy, pageRedrawRecoveryPolicy, narrationRetryPolicy,
     storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy, storyboardRefusalRecoveryPolicy, storyboardAppearanceSource, coverCameraRecoveryPolicy,
     landmarkReviewCatalogue, frameReviewMateriality, frameContinuityDrawPolicy, reviewCalibrationPolicy, reviewErrorRecoveryPolicy,
-    pageDeliveryPolicy, pageEvidenceRecoveryPolicy, storyboardRepairCapacityPolicy, storyboardSpanCapacityPolicy, materialEvidenceSpanPolicy } = policy.engineProfile;
+    pageDeliveryPolicy, pageEvidenceRecoveryPolicy, storyboardRepairCapacityPolicy, storyboardSpanCapacityPolicy, materialEvidenceSpanPolicy,
+    boundPopulationDistinctionPolicy } = policy.engineProfile;
   return { currentEngine: policy.engineProfile.version, authorTransport: ENGINE_AUTHOR_BATCH,
     responseSchemaPolicy: ENGINE_RESPONSE_SCHEMA_POLICY, storyboardBindingPolicy: ENGINE_STORYBOARD_BINDING,
     locationSheetPolicy: LOCATION_SHEET_PROJECTION_V2, storyboardConcurrencyPolicy: ENGINE_SOURCE_CONCURRENCY_POLICY,
@@ -113,7 +116,8 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
     ...(pageEvidenceRecoveryPolicy ? { pageEvidenceRecoveryPolicy } : {}),
     ...(storyboardRepairCapacityPolicy ? { storyboardRepairCapacityPolicy } : {}),
     ...(storyboardSpanCapacityPolicy ? { storyboardSpanCapacityPolicy } : {}),
-    ...(materialEvidenceSpanPolicy ? { materialEvidenceSpanPolicy } : {}) } as const;
+    ...(materialEvidenceSpanPolicy ? { materialEvidenceSpanPolicy } : {}),
+    ...(boundPopulationDistinctionPolicy ? { boundPopulationDistinctionPolicy } : {}) } as const;
 }
 /** `currentEngine`: the bundle's slots (`true` is v1). The typed correction bundles replace the legacy prep_storyboard_0 pair. */
 export function engineRecipeSteps(options?: { initialStoryboardRecovery?: true; currentEngine?: true | EngineCurrentVersion;
@@ -280,7 +284,8 @@ export function assertEnginePolicyCurrent(authority: EngineOrderAuthority, env: 
   if (authority.pageEvidenceRecoveryPolicy !== profile.pageEvidenceRecoveryPolicy) engineSiteFail('engine_runtime_policy_changed');
   if (authority.storyboardRepairCapacityPolicy !== profile.storyboardRepairCapacityPolicy) engineSiteFail('engine_runtime_policy_changed');
   if (authority.storyboardSpanCapacityPolicy !== profile.storyboardSpanCapacityPolicy) engineSiteFail('engine_runtime_policy_changed');
-  if (authority.materialEvidenceSpanPolicy !== profile.materialEvidenceSpanPolicy) engineSiteFail('engine_runtime_policy_changed');
+  if (authority.materialEvidenceSpanPolicy !== profile.materialEvidenceSpanPolicy ||
+      authority.boundPopulationDistinctionPolicy !== profile.boundPopulationDistinctionPolicy) engineSiteFail('engine_runtime_policy_changed');
   for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy', 'hostedResponsesWaitPolicy', 'hostedLocationsRepairPolicy', 'locationsSheetDirectionPolicy', 'hostedSheetRepairPolicy', 'materialFunctionPolicy', 'storyComparisonPolicy', 'storyContentRepairPolicy', 'storyComparisonOutputRetryPolicy', 'savedPageRecoveryPolicy', 'pageRedrawRecoveryPolicy', 'narrationRetryPolicy', 'storyboardRequirementShapePolicy', 'storyboardRefusalRepairPolicy', 'storyboardRefusalRecoveryPolicy', 'storyboardAppearanceSource', 'landmarkReviewCatalogue'] as const)
     if (canonicalHash(authority[key] ?? null) !== canonicalHash(profile[key] ?? null)) engineSiteFail('engine_runtime_policy_changed');
   digestSchema.parse(authority.policySha256);

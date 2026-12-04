@@ -1,5 +1,11 @@
 # SmallHeroes — Current Technical State
 
+## 2026-12-04 — Recover a distinction introduced by a bound population repair
+
+- The protected Yoav order on `4ef6208c` stopped after 15 settled calls and $1.268614 in provider estimates. The bound repair correctly added drawings to the pencil forest's population. The sun drawing now needed a distinguishing feature, but the repair was scoped to the location and the page's cited requirement. The compiler refused it before the unused bound-repair review.
+- The opt-in `bound-population-distinction-recovery/v1` compile option uses an unchanged, immutable form already on the held parent for a newly introduced population collision. It preserves the planner's raw answer and existing typed repair scope. No other entity, cue or verdict is supplied. A candidate still needs a new full review, and cached and raw readmission use the same bound compiler option.
+- Provider-denied replay of the exact order matched all 15 original request hashes. With the option off it repeated the recorded refusal. With it on it reached only the new `prep_child_bound_repair_review` and stopped before dispatch. The quote and design identify the sun by its glasses. The order remains held pending independent QA and protected activation inside the original $12 and 157-call caps.
+
 ## 2026-12-03 — Operational recovery candidate
 
 - The protected Bar order assembled a cover, eight illustrations, nine Dad tracks and a visually checked Linux PDF on the recorded `16b61a6e` deployment. It needed intervention for an unanswered paid review, then a private storage read failure. Automatic acceptance exceeded an 800-second invocation before a later attempt recorded the successful check of 216 files.

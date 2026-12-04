@@ -52,6 +52,7 @@ export function buildSameOrderContinuationAuthority(parent: EngineOrderAuthority
     ...(profile.storyboardSpanCapacityPolicy ? { storyboardSpanCapacityPolicy: profile.storyboardSpanCapacityPolicy } : {}),
     // material-evidence-span-range/v1: a compile-only option of the successor's own claims (carried calls keep their buyers' wires).
     ...(profile.materialEvidenceSpanPolicy ? { materialEvidenceSpanPolicy: profile.materialEvidenceSpanPolicy } : {}),
+    ...(profile.boundPopulationDistinctionPolicy ? { boundPopulationDistinctionPolicy: profile.boundPopulationDistinctionPolicy } : {}),
     sameOrderContinuations: [...chain, { ...binding, version: SAME_ORDER_CONTINUATION, activatedAt }] });
 }
 

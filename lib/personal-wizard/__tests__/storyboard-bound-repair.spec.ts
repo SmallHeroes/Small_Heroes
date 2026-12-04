@@ -72,10 +72,11 @@ const hold = (issues: unknown[]) => (r: any) => Object.assign(r.frames[6].checks
 const holdBook = (issues: unknown[]) => (r: any) => Object.assign(r.bookChecks[0], { verdict: 'uncertain', observation: 'bound book observation', issues });
 const RUN4 = [{ impact: 'continuity', ref: 'p6:transition:companion', note: 'the quoted action alone does not establish that the companion went inside', whyNotMaterial: '' }];
 const RUN2 = [{ impact: 'continuity', ref: 'location:garden', note: 'the location design omits the visible dressing', whyNotMaterial: '' }];
-async function setup(issues: unknown[] = [{ impact: 'continuity', ref: 'p6:requirement:0', note: 'the ribbon state is not carried', whyNotMaterial: '' }], book = false, instance?: true) {
-  const f = await replanFixture(), plain = prepare(f, undefined, undefined, instance), accepted = compilePersonalStoryboard(plain, draftOf(f, plain));
+async function setup(issues: unknown[] = [{ impact: 'continuity', ref: 'p6:requirement:0', note: 'the ribbon state is not carried', whyNotMaterial: '' }],
+  book = false, instance?: true, baseEdit?: (draft: any) => void) {
+  const f = await replanFixture(), plain = prepare(f, undefined, undefined, instance), accepted = compilePersonalStoryboard(plain, draftOf(f, plain, baseEdit));
   const existing = appearance({ requestId: accepted.requestId, sourceDigest: accepted.sourceDigest, storyboardDigest: accepted.storyboardDigest });
-  const boundSource = prepare(f, existing, undefined, instance), draft = draftOf(f, boundSource), bound = compilePersonalStoryboard(boundSource, draft);
+  const boundSource = prepare(f, existing, undefined, instance), draft = draftOf(f, boundSource, baseEdit), bound = compilePersonalStoryboard(boundSource, draft);
   const boundReview = reviewOf(f, bound, (book ? holdBook : hold)(issues));
   const repair = { parentStoryboardDigest: bound.storyboardDigest, draft: structuredClone(draft), review: boundReview, binding: STORYBOARD_BOUND_REPAIR_VERSION };
   return { f, existing, bound, boundSource, draft, boundReview, repair, instance };
@@ -90,10 +91,11 @@ function readmit(s: Awaited<ReturnType<typeof setup>>, source: ReturnType<typeof
   return { fresh, cached, raw, cachedSource };
 }
 /** The repair seam the engine's bound repair runs: the planner's answer is compiled, and only an admitted repair reaches the (denied) review. */
-async function seam(s: Awaited<ReturnType<typeof setup>>, candidate: unknown) {
+async function seam(s: Awaited<ReturnType<typeof setup>>, candidate: unknown, boundPopulationDistinctions?: true) {
   const stages: string[] = [];
   const stop = await runSimpleStoryboardDiagnostic({ request: s.f.request, writerResult: s.f.writerResult, options: s.f.options, signal: new AbortController().signal,
     actorOwnedAppearance: true, momentContract: true, selfCheckContract: true, reviewImpactPolicy: true,
+    ...(boundPopulationDistinctions ? { boundPopulationDistinctions } : {}),
     ...(s.instance ? { landmarkKindContract: true as const, instanceDistinctionContract: true as const } : {}), existingChildAppearance: s.existing, repair: s.repair as any,
     generate: async call => { stages.push(call.stage); if (call.stage === 'storyboard') return structuredClone(candidate); throw Error('synthetic_review_denied'); },
   }).then(() => 'unexpected_success', (e: Error) => e.message);
@@ -280,6 +282,45 @@ describe('the exact run2 shape: a held location finding (location:{id}), provide
     for (const [name, change, code] of cases) expect(() => compilePersonalStoryboard(source, draftOf(s.f, source, change)), name).toThrow(`personal_storyboard_${code}`);
     const childChanged = draftOf(s.f, source, garden); childChanged.plan.actorAppearance.child.clothing = ['green dress', 'blue shorts', 'teal shoes'];
     expect(() => compilePersonalStoryboard(source, childChanged)).toThrow();
+  });
+});
+
+describe('a bound repair adding a new population that collides with a story object', { timeout: 180_000 }, () => {
+  const form = 'A thatched hut with a round blue door';
+  const hut = (draft: any) => draft.plan.continuity.entities.find((entity: any) => entity.id === 'hut');
+  const garden = (draft: any) => draft.plan.locations.find((location: any) => location.id === 'garden');
+  const baseEdit = (draft: any) => hut(draft).invariants.push({ attribute: 'form', value: form });
+  const recover = { boundPopulationDistinctions: true } as const;
+
+  it('uses the earlier fixed form, preserves the raw draft and asks for a complete fresh review', async () => {
+    const s = await setup(RUN2, true, true, baseEdit);
+    const source = prepare(s.f, s.existing, s.repair, true);
+    const raw = draftOf(s.f, source, draft => { baseEdit(draft); garden(draft).population.push('hut'); });
+    const before = JSON.stringify(raw);
+    expect(() => compilePersonalStoryboard(source, raw)).toThrow('personal_storyboard_instance_distinction');
+    const board = compilePersonalStoryboard(source, raw, recover);
+    expect(board.instanceDistinction?.entities.find(entity => entity.id === 'hut')?.distinction).toBe(form);
+    expect(JSON.stringify(raw)).toBe(before);
+    const restored = prepare(s.f, s.existing, JSON.parse(JSON.stringify(s.repair)), true);
+    expect(compilePersonalStoryboard(restored, JSON.parse(before), recover)).toEqual(board);
+    expect(await seam(s, raw, true)).toEqual({
+      stages: ['storyboard', 'review'], stop: 'simple_storyboard_diagnostic_review_callback_failed',
+    });
+  });
+
+  it('refuses when there is no prior form and refuses an unsolicited change to the existing form', async () => {
+    const withoutForm = await setup(RUN2, true, true);
+    const plain = prepare(withoutForm.f, withoutForm.existing, withoutForm.repair, true);
+    const noCue = draftOf(withoutForm.f, plain, draft => { garden(draft).population.push('hut'); });
+    expect(() => compilePersonalStoryboard(plain, noCue, recover)).toThrow('personal_storyboard_instance_distinction');
+
+    const s = await setup(RUN2, true, true, baseEdit);
+    const source = prepare(s.f, s.existing, s.repair, true);
+    const invented = draftOf(s.f, source, draft => {
+      hut(draft).invariants.push({ attribute: 'form', value: 'The hut has stripes' });
+      garden(draft).population.push('hut');
+    });
+    expect(() => compilePersonalStoryboard(source, invented, recover)).toThrow('personal_storyboard_bound_repair_scope');
   });
 });
 

@@ -90,6 +90,7 @@ export async function GET() {
       ...(policy.engineProfile?.storyboardRepairCapacityPolicy ? { storyboardRepairCapacityPolicy: policy.engineProfile.storyboardRepairCapacityPolicy } : {}),
       ...(policy.engineProfile?.storyboardSpanCapacityPolicy ? { storyboardSpanCapacityPolicy: policy.engineProfile.storyboardSpanCapacityPolicy } : {}),
       ...(policy.engineProfile?.materialEvidenceSpanPolicy ? { materialEvidenceSpanPolicy: policy.engineProfile.materialEvidenceSpanPolicy } : {}),
+      ...(policy.engineProfile?.boundPopulationDistinctionPolicy ? { boundPopulationDistinctionPolicy: policy.engineProfile.boundPopulationDistinctionPolicy } : {}),
       ...(policy.engineProfile?.hostedLocationsRepairPolicy ? {
         hostedLocationsRepairPolicy: policy.engineProfile.hostedLocationsRepairPolicy,
       } : {}),

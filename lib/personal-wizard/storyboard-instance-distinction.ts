@@ -13,6 +13,7 @@ import { LANDMARK_KIND_ATTRIBUTE, isKindPhrase } from './storyboard-landmark-kin
  */
 export const INSTANCE_DISTINCTION_VERSION = 'instance-distinction/v1' as const;
 export const DISTINCTION_ATTRIBUTE = 'distinction';
+export const BOUND_POPULATION_DISTINCTION_RECOVERY = 'bound-population-distinction-recovery/v1' as const;
 
 export const INSTANCE_STORYBOARD_ADDENDUM = `INSTANCE DISTINCTION CONTRACT: every story object must stay tellable apart from look-alike set dressing.
 - Give EVERY continuity entity whose kind is "landmark" or "prop" exactly one invariant with attribute "kind": 1-3 plain words naming the
@@ -63,11 +64,38 @@ export function splitLocationPopulations(raw: unknown): { draft: unknown; popula
 export type InstanceDistinction = { version: typeof INSTANCE_DISTINCTION_VERSION;
   populations: { locationId: string; kinds: string[] }[]; entities: { id: string; kind: string; distinction: string | null }[] };
 
+const entityDesign = z.object({
+  id: z.string(), kind: z.string(), invariants: z.array(z.object({ attribute: z.string(), value: z.string() })).readonly(),
+});
+type EntityDesign = z.infer<typeof entityDesign>;
+const parentDesign = z.object({ plan: z.object({ continuity: z.object({ entities: z.array(entityDesign) }) }) });
+
+/** The repair scope has already checked the raw draft. Reuse the exact unchanged form only when the new population creates the need. */
+function recoverPopulationDistinctions(parentDraft: unknown, named: (attribute: string, name: string) => boolean,
+  mutable: (entityId: string, name: string) => boolean, entities: InstanceDistinction['entities'],
+  sourceEntities: readonly EntityDesign[], dressing: ReadonlySet<string>) {
+  const parent = parentDesign.safeParse(parentDraft);
+  const former = populationsSchema.safeParse(splitLocationPopulations(parentDraft).populations);
+  if (!parent.success || !former.success) return;
+  const formerDressing = new Set(former.data.flatMap(location => location.kinds.map(kind => kind.toLowerCase())));
+  for (const entity of entities) {
+    if (entity.distinction !== null || !dressing.has(entity.kind) || formerDressing.has(entity.kind) ||
+        entities.some(peer => peer.id !== entity.id && peer.kind === entity.kind) || mutable(entity.id, 'form')) continue;
+    const before = parent.data.plan.continuity.entities.find(e => e.id === entity.id);
+    const after = sourceEntities.find(e => e.id === entity.id);
+    if (!before || !after || before.kind !== after.kind ||
+        before.invariants.length !== after.invariants.length ||
+        before.invariants.some((value, i) => value.attribute !== after.invariants[i].attribute || value.value !== after.invariants[i].value)) continue;
+    const forms = before.invariants.filter(invariant => named(invariant.attribute, 'form'));
+    if (forms.length === 1 && forms[0].value.trim()) entity.distinction = forms[0].value.trim();
+  }
+}
+
 /** The bound instance record of a compiled plan; any structural violation fails closed. */
 export function instanceDistinction(plan: { locations: readonly { id: string }[]; continuity?: {
-  entities: readonly { id: string; kind: string; invariants: readonly { attribute: string; value: string }[] }[];
+  entities: readonly EntityDesign[];
   pages: readonly { changes: readonly { entityId: string; attribute: string }[] }[] } }, mutableAttributes: readonly { entityId: string; attribute: string }[],
-  rawPopulations: unknown): InstanceDistinction {
+  rawPopulations: unknown, repairParent?: unknown): InstanceDistinction {
   const bad = (): never => { throw Error('personal_storyboard_instance_distinction'); };
   const parsed = populationsSchema.safeParse(rawPopulations);
   const continuity = plan.continuity;
@@ -94,6 +122,7 @@ export function instanceDistinction(plan: { locations: readonly { id: string }[]
   });
   // Exact key equality only: no alias, stemming or sub-type classifier ("oak" never collides with "tree").
   const dressing = new Set(populations.flatMap(p => p.kinds));
+  if (repairParent !== undefined) recoverPopulationDistinctions(repairParent, named, mutable, entities, continuity.entities, dressing);
   for (const e of entities) {
     const peers = entities.filter(o => o.id !== e.id && o.kind === e.kind);
     if ((dressing.has(e.kind) || peers.length) && e.distinction === null) bad();

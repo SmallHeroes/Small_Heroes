@@ -558,7 +558,7 @@ These roles are distinct from supporting cast and scene props. Preserve the supp
  * and marked. Absent: exactly the existing compile.
  */
 export function compilePersonalStoryboard(source: Source, rawDraft: unknown, options?: { selfCheckNames?: true; stagingFields?: true; selfCheckSourceSpans?: true;
-  materialEvidenceSpans?: true; terminalDeparture?: true }): PersonalStoryboard {
+  materialEvidenceSpans?: true; terminalDeparture?: true; boundPopulationDistinctions?: true }): PersonalStoryboard {
   assertSource(source);
   if(source.existingChildAppearance)assertExistingChildClothing(source.existingChildAppearance,rawDraft);
   // Whitespace-only quote variants resolve to the page's exact span before every quote gate; exact drafts pass through unchanged.
@@ -574,7 +574,10 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
     if ('materialEvidenceSpans' in options && (options.materialEvidenceSpans !== true || !source.engineContinuity?.materialFunctionPolicy)) fail('material_evidence_spans_policy');
     // storyboard-terminal-departure/v1: a bound-stage compile option only (the board bound to an existing child appearance).
     if ('terminalDeparture' in options && (options.terminalDeparture !== true || !source.existingChildAppearance)) fail('terminal_departure_policy');
-    if (!keys.length || keys.some(k => k !== 'selfCheckNames' && k !== 'stagingFields' && k !== 'selfCheckSourceSpans' && k !== 'materialEvidenceSpans' && k !== 'terminalDeparture') ||
+    if ('boundPopulationDistinctions' in options && (options.boundPopulationDistinctions !== true || !source.instanceDistinctionContract))
+      fail('bound_population_distinctions_policy');
+    if (!keys.length || keys.some(k => k !== 'selfCheckNames' && k !== 'stagingFields' && k !== 'selfCheckSourceSpans' && k !== 'materialEvidenceSpans' &&
+        k !== 'terminalDeparture' && k !== 'boundPopulationDistinctions') ||
         ('selfCheckNames' in options && (options.selfCheckNames !== true || !source.selfCheckContract))) fail('self_check_names_policy');
     if ('stagingFields' in options && (options.stagingFields !== true || !source.claimBasisContract)) fail('staging_fields_policy');
     if ('selfCheckSourceSpans' in options && (options.selfCheckSourceSpans !== true || !source.selfCheckContract)) fail('self_check_source_spans_policy');
@@ -674,7 +677,8 @@ export function compilePersonalStoryboard(source: Source, rawDraft: unknown, opt
   if (source.landmarkKindContract) landmarkKinds(compiled.plan.continuity!, compiled.sequence.mutableAttributes);
   const landmarkKind = source.landmarkKindContract ? LANDMARK_KIND_CONTRACT_VERSION : undefined;
   // Instance distinction: structure checked here (populations, kinds, distinctions); completeness is the semantic review's (INSTANCE_REVIEW_ADDENDUM).
-  const instances = located ? instanceDistinction(compiled.plan, compiled.sequence.mutableAttributes, located.populations) : undefined;
+  const repairParent = options?.boundPopulationDistinctions && source.boundRepairScope ? source.repair!.draft : undefined;
+  const instances = located ? instanceDistinction(compiled.plan, compiled.sequence.mutableAttributes, located.populations, repairParent) : undefined;
   const evidenceRanges: MaterialEvidenceRange[] = [];
   const materialFunction = materialDraft ? compileMaterialFunction(compiled.plan, instances!, texts, materialDraft.annotations, source.engineContinuity?.materialFunctionPolicy,
     options?.materialEvidenceSpans ? { record: range => evidenceRanges.push(range) } : undefined) : undefined;
