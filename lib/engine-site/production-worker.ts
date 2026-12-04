@@ -45,8 +45,10 @@ async function runWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 
       checkpoint.phase === 'accept'))
     engineSiteFail('engine_qa_frame_sweep_scope');
   const reconcile = async () => {
-    const result = await reconcileEngineBook(db, orderId, { storage, origin: engineSiteOrigin() });
-    return ['retry_scheduled', 'busy'].includes(result.status);
+    const result = await reconcileEngineBook(db, orderId, {
+      storage, origin: engineSiteOrigin(), acceptanceBudgetMs: queued ? 480_000 : 180_000,
+    });
+    return ['acceptance_pending', 'retry_scheduled', 'busy'].includes(result.status);
   };
   // A fresh queue callback can complete free acceptance after the worker sealed the book.
   if (queued && engineFulfillmentEnabled() && checkpoint?.phase === 'accept')

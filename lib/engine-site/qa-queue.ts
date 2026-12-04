@@ -8,7 +8,9 @@ import { ENGINE_SITE_PROTOCOL } from './contract';
 import { parseEngineCheckpoint } from './durable-worker';
 import { ENGINE_ORDER_ABSOLUTE_DEADLINE_MS, engineAbsoluteDeadlineExpired } from './execution-deadlines';
 import { recordEngineInfrastructureFault } from './failure-policy';
-import { failEngineOrder, recoverEnginePaidJob } from './fulfillment';
+import { engineFulfillmentEnabled, engineSiteOrigin, failEngineOrder, reconcileEngineBook, recoverEnginePaidJob } from './fulfillment';
+import { productionEnginePrivateStorage } from './private-storage';
+import { mayAcceptSealedQaBook } from './qa-sealed-acceptance';
 import { reconcileEngineGeneration } from './generation-backstop';
 import { engineSiteCheckoutEnabled } from './offer';
 import { startEnginePersonalJob } from './personal-jobs';
@@ -30,6 +32,7 @@ const wakeSchema = z.object({
   hop: z.number().int().min(0).max(MAX_SECONDS),
   /** A restart of a stopped chain (operator resume or a stalled-order kick): a distinct idempotency key, the same order fences. */
   epoch: z.number().int().positive().optional(),
+  acceptanceOnly: z.literal(true).optional(),
 }).strict();
 type Wake = z.infer<typeof wakeSchema>;
 const signedWakeSchema = z.object({ wake: wakeSchema, mac: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
@@ -48,7 +51,19 @@ export function enqueueEngineQaOrder(orderId: string, binding: EngineQaQueueBind
   return publish(wakeSchema.parse({ ...binding, orderId, hop: 0, ...(epoch !== undefined ? { epoch } : {}) }), 0);
 }
 
+export function enqueueSealedQaAcceptance(orderId: string, binding: EngineQaQueueBinding, epoch: number) {
+  return publish(wakeSchema.parse({ ...binding, orderId, hop: 0, epoch, acceptanceOnly: true }), 0);
+}
+
 async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy, binding: EngineQaQueueBinding): Promise<number | null> {
+  if (wake.acceptanceOnly) {
+    if (!engineFulfillmentEnabled() || !await mayAcceptSealedQaBook(db, wake.orderId)) return null;
+    const result = await reconcileEngineBook(db, wake.orderId, {
+      storage: productionEnginePrivateStorage(), origin: engineSiteOrigin(), acceptanceBudgetMs: 160_000,
+    });
+    if (result.status === 'acceptance_pending') return 2;
+    return ['retry_scheduled', 'busy'].includes(result.status) ? BACKOFF_SECONDS : null;
+  }
   const order = await db.order.findUnique({ where: { id: wake.orderId }, include: {
     wizardSession: { select: { sessionId: true } }, generationJob: true,
   } });

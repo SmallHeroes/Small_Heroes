@@ -23,7 +23,7 @@ import { nativePlanningAuthority } from './landmark-review-continuation-record';
 import { engineDispatchUnknownSpent, engineRecordedBoundCut, engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
 import { sameOrderBoundDepartureFailedWire, sameOrderDispatchUnknown } from './same-order-continuation-policy';
 import { assetBytesSha256, loadEnginePrivateAsset, readEnginePrivateBytes, type EnginePrivateAsset } from './private-assets';
-import { engineCallAuthorityDigest, hasEngineCallClaim, readEngineCallPending, readEngineCallResult } from './order-meter';
+import { engineCallAuthorityDigest, hasEngineCallClaim, readEngineCallPending, readEngineCallResult, type EngineCallResult } from './order-meter';
 import type { EnginePrivateStorage } from './private-storage';
 import type { EngineReaderContext } from './reader';
 import { engineResponseText } from './provider-plans';
@@ -37,19 +37,31 @@ import type {AdmittedEngineLocationRepairPreparation} from './local-trial-locati
 import type {AdmittedEngineLocationV2RepairPreparation} from './local-trial-location-repair-v2';
 import {checkLocalEntitiesPreparation,localEntitiesPreparedSource,localSettledMedia, localMediaRecovery,type LocalEntitiesPreparation} from './local-current-entities';
 
+export type EngineReplayProgress = {
+  has: (step: string) => boolean;
+  save: (step: string) => Promise<void>;
+};
+type EngineAdmissionSnapshot = {
+  assets: ReadonlyMap<string, EnginePrivateAsset>;
+  results: ReadonlyMap<string, EngineCallResult>;
+  claims: ReadonlyMap<string, unknown>;
+  progress: EngineReplayProgress;
+};
+
 /** Rebuild the entire producer through its real compilers, raw saved provider answers and native resume gates.
  * No grant, lease, provider execute(), key, mutation or replacement answer is available in this runtime. */
 export async function admitEngineBookEvidence(db: PrismaClient, storage: EnginePrivateStorage, context: EngineReaderContext,
-  onVerified?: (asset: EnginePrivateAsset) => void) {
+  onVerified?: (asset: EnginePrivateAsset) => void, snapshot?: EngineAdmissionSnapshot) {
   const checkpoint = context.checkpoint;
   const readJson = async (id: string) => {
-    const asset = await loadEnginePrivateAsset(db, id);
-    if (asset.kind !== 'receipt' || asset.orderId !== context.order.id || asset.ownerId !== checkpoint.ownerId || asset.draftId !== checkpoint.draftId)
+    const asset = snapshot ? snapshot.assets.get(id) : await loadEnginePrivateAsset(db, id);
+    if (!asset || asset.kind !== 'receipt' || asset.orderId !== context.order.id || asset.ownerId !== checkpoint.ownerId || asset.draftId !== checkpoint.draftId)
       engineSiteFail('engine_readmission_asset_changed');
     return JSON.parse((await readEnginePrivateBytes(storage, asset, onVerified)).toString('utf8'));
   };
   const result = async (step: string): Promise<EngineProviderResult> => {
-    const r = await readEngineCallResult(db, checkpoint.authority, step), c = checkpoint.calls[step];
+    const r = snapshot ? snapshot.results.get(step) : await readEngineCallResult(db, checkpoint.authority, step);
+    const c = checkpoint.calls[step];
     // storyboard-terminal-departure/v1: the recorded spent, output-cut bound repair (exact step and wire) is admitted only as the worker replays it.
     const cut = !!r && !r.completed && sameOrderBoundDepartureFailedWire(checkpoint.authority.sameOrderContinuations, step) === r.wireSha256 &&
       !r.comparisonOutputLimit && !r.pageReviewOutputLimit && !r.narrationTransientFailure;
@@ -74,22 +86,30 @@ export async function admitEngineBookEvidence(db: PrismaClient, storage: EngineP
   };
   // dispatch-unknown-spent/v1: the recorded unknown review is admitted only while its claim stands alone (no provider id, no result).
   const unknownOutcome = async (step: string, wireSha256: string) => {
+    // The bulk ledger's full validation under the Order lock already refuses late pending/result evidence.
+    if (snapshot) {
+      if (!snapshot.claims.has(step) || snapshot.results.has(step)) engineSiteFail('engine_readmission_call_missing');
+      return;
+    }
     if (!await hasEngineCallClaim(db, context.order.id, step) || await readEngineCallResult(db, checkpoint.authority, step) ||
         await readEngineCallPending(db, checkpoint.authority, step, wireSha256)) engineSiteFail('engine_readmission_call_missing');
   };
-  return replayEngineRecordedBook(context, { readJson, result, unknownOutcome }, { db, storage });
+  return replayEngineRecordedBook(context, { readJson, result, unknownOutcome, progress: snapshot?.progress }, { db, storage });
 }
 
 /** The same provider-free producer/raw-review/identity/narration replay for private DB books and
  * explicit local test journals. It neither grants a paid Order nor substitutes a database privacy check. */
 export async function replayEngineRecordedBook(context: Pick<EngineReaderContext, 'checkpoint' | 'snapshot' | 'book'>,
   evidence: { readJson: (id: string) => Promise<any>; result: (step: string) => Promise<EngineProviderResult>;
-    unknownOutcome?: (step: string, wireSha256: string) => Promise<void> },
+    unknownOutcome?: (step: string, wireSha256: string) => Promise<void>; progress?: EngineReplayProgress },
   privatePhoto?: { db: PrismaClient; storage: EnginePrivateStorage },initialPreparation?:AdmittedEngineInitialPreparation,childBindingPreparation?:AdmittedEngineChildBindingPreparation,locationsRepairPreparation?:AdmittedEngineLocationRepairPreparation,locationsV2RepairPreparation?:AdmittedEngineLocationV2RepairPreparation,entitiesContinuation?:LocalEntitiesPreparation) {
   const checkpoint = structuredClone(context.checkpoint);
   const cover = checkpoint.authority.coverContinuation;
   const landmark = checkpoint.authority.landmarkReviewContinuation;
-  checkpoint.phase = entitiesContinuation || cover || landmark ? 'native' : 'story';
+  const progress = evidence.progress;
+  const preparedChecked = progress?.has('preparation') === true;
+  const nativeChecked = progress?.has('native') === true;
+  checkpoint.phase = entitiesContinuation || cover || landmark || preparedChecked ? 'native' : 'story';
   const denied = (): never => engineSiteFail('engine_readmission_dispatch_forbidden');
   if (!privatePhoto && context.snapshot.appearance.kind !== 'description') engineSiteFail('engine_readmission_private_photo_required');
   const db = privatePhoto?.db ?? new Proxy({}, { get: denied }) as PrismaClient;
@@ -111,7 +131,7 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
   const runtime: EngineRuntime = {
     checkpoint, signal: new AbortController().signal, check() {}, result,
     async load(name) {
-      if (name === 'prepared_source' && !entitiesContinuation && !cover && !landmark) return null;
+      if (name === 'prepared_source' && !entitiesContinuation && !cover && !landmark && !preparedChecked) return null;
       if (name === 'native_page_0' && cover) return null;
       // Reconstruct the carried prefix and the recovered frame from their exact archived wires, including the cover's recheck.
       if (landmark && /^native_page_[0-8]$/.test(name)) return null;
@@ -163,7 +183,10 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       }
       const prior = await load(name);
       if (prior !== null && canonicalHash(value) !== canonicalHash(prior)) engineSiteFail('engine_readmission_output_changed');
-      if (name === 'prepared_source' && prior === null) engineSiteFail('engine_readmission_source_missing');
+      if (name === 'prepared_source') {
+        if (prior === null) engineSiteFail('engine_readmission_source_missing');
+        await progress?.save('preparation');
+      }
       if (name === HOSTED_LOCATIONS_REPAIR_PARENT && prior === null) engineSiteFail('engine_readmission_locations_parent_missing');
       // A re-derived frame decision must match its recorded decision; under page-redraw-recovery an unrecorded one fails too.
       if (/^page_retry_[0-8]$/.test(name) && prior === null &&
@@ -173,11 +196,16 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
     },
     async advance(phase) { checkpoint.phase = phase; },
   };
-  await createEngineNativeRecipe({ db, storage, snapshot: context.snapshot,initialPreparation,childBindingPreparation,locationsRepairPreparation,locationsV2RepairPreparation,
+  if (nativeChecked) {
+    final = ((await load('native_book')) as { pages?: SavedPage[] } | null)?.pages ?? null;
+  } else {
+    await createEngineNativeRecipe({ db, storage, snapshot: context.snapshot,initialPreparation,childBindingPreparation,locationsRepairPreparation,locationsV2RepairPreparation,
     ...(entitiesContinuation&&entitiesContinuation.boundary!=='entities'?{currentLocationsRepair:entitiesContinuation}:{}),
     ...(landmark ? { replayLandmarkFrames: true as const } : {}),
-    ports: { fetch: denied, openAIKey: denied, anthropicKey: denied, image: denied } })(runtime);
-  if (!final || (final as SavedPage[]).length !== 9) engineSiteFail('engine_readmission_incomplete');
+      ports: { fetch: denied, openAIKey: denied, anthropicKey: denied, image: denied } })(runtime);
+  }
+  if (!final || final.length !== 9 || final.some((page, index) => page.pageNumber !== index)) engineSiteFail('engine_readmission_incomplete');
+  if (!nativeChecked) await progress?.save('native');
   const prepared = await load('prepared_source') as any, childUrl = `data:image/png;base64,${prepared.childB64}`;
   const texts = [prepared.source.manuscript.title, ...prepared.source.manuscript.pages.map((p: any) => p.text)];
   const voice = narrationVoice(context.snapshot.request.bookOptions.voiceId, context.snapshot.options.voices.map(v => v.id));
@@ -197,7 +225,9 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
     if (judged.contextSha !== page.contextSha || !Array.isArray(judged.context?.references)) engineSiteFail('engine_readmission_review_wire_changed');
     return judged.context!.references!.map(ref => ref.imageSha).filter((sha): sha is string => typeof sha === 'string');
   };
-  for (const page of final as SavedPage[]) {
+  for (const page of final) {
+    const proof = `page-${page.pageNumber}`;
+    if (progress?.has(proof)) continue;
     if (context.book.pages[page.pageNumber].text !== texts[page.pageNumber] || context.book.pages[page.pageNumber].image.sha256 !== page.chosen.candidate.imageSha)
       engineSiteFail('engine_readmission_reader_changed');
     for (const attempt of page.attempts) {
@@ -285,6 +315,7 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
     const answer = await callEngineNarration(runtime, checkpoint.authority,
       prepareNarrationWire(page.pageNumber, texts[page.pageNumber], voice), { key: denied, fetch: denied }), output = answer.output as any;
     if (output.audioSha256 !== context.book.pages[page.pageNumber].audio.sha256) engineSiteFail('engine_readmission_audio_changed');
+    await progress?.save(proof);
   }
-  return final as SavedPage[];
+  return final;
 }

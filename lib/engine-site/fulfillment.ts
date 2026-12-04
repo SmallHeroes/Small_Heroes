@@ -11,15 +11,15 @@ import { bookDigest, authorityDigest, engineSiteFail, digestSchema } from './con
 import { evaluateAutomaticAcceptance, evaluateLaunchDeliveryGate, launchDeliveryFenceDigest, policyDigest } from './delivery-gate';
 import { readEngineOperatorHistoryInTx, recordEngineOperatorDecision } from './operator-review-store';
 import { ensureEngineLaunchPolicy, readEngineLaunchPolicy } from './launch-policy';
-import { inspectEngineOrderMeter, lockEngineOrder, requireRegisteredEngineAuthority } from './order-meter';
+import { inspectEngineOrderMeter, lockEngineOrder, readEngineAdmissionLedger, requireRegisteredEngineAuthority } from './order-meter';
 import { parseEngineCheckpoint } from './durable-worker';
 import { admitEngineBookEvidence } from './readmission';
 import { engineDeterministicFailure, recordEngineInfrastructureFault, engineRecoveryDue, clearEngineInfrastructureFault } from './failure-policy';
-import { loadEnginePrivateAsset, readEnginePrivateBytes, type EnginePrivateAsset } from './private-assets';
+import { loadEnginePrivateAsset, loadEnginePrivateAssetBatch, readEnginePrivateBytes, type EnginePrivateAsset } from './private-assets';
 import { decodeEngineAudio,validateEngineNarrationAudio } from './narration';
 import { verifyEngineBookAsset } from './materialize';
 import { loadEngineReaderBook, type EngineReaderContext } from './reader';
-import type { EnginePrivateStorage } from './private-storage';
+import { ENGINE_PRIVATE_BUCKET, type EnginePrivateStorage } from './private-storage';
 import { runAtomicOperation, hashOperationPayload } from '@/lib/generation-pipeline/atomic-operation';
 import { readEngineOperatorHistory } from './operator-review-store';
 
@@ -88,7 +88,11 @@ export async function readEngineFamilyReady(db: PrismaClient, context: EngineRea
 }
 export type EngineFulfillmentPorts = { storage: EnginePrivateStorage; origin: string;
   /** Synthetic test seams; production always uses the real compiler/raw-evidence admission and media decoder. */
-  admit?: typeof admitEngineBookEvidence; decodeAudio?: typeof decodeEngineAudio };
+  admit?: typeof admitEngineBookEvidence; decodeAudio?: typeof decodeEngineAudio;
+  /** Time slice for resumable admission. The queue and cron leave headroom below their hard function limits. */
+  acceptanceBudgetMs?: number;
+  now?: () => number;
+};
 const admissionSchema = z.object({ version: z.literal('engine-site-admission/v1'), automatic: automaticSchema,
   bindings: z.array(z.object({ assetId: z.string().uuid(), sha256: digestSchema, bytes: z.number().int().positive() }).strict()).max(1000) }).strict();
 
@@ -105,11 +109,16 @@ async function checkArchiveInBatches<Item, Result>(items: readonly Item[], check
   return results;
 }
 
-async function admittedAutomatic(db: PrismaClient, c: EngineReaderContext, ports: EngineFulfillmentPorts) {
+function admissionInput(c: EngineReaderContext) {
   const cp = c.checkpoint, inputHash = canonicalHash({ authority: authorityDigest(cp.authority), bookSha256: c.bookSha256,
     outputs: cp.outputs, calls: cp.calls }), operationKey = `engine-site/v1/${c.order.id}/admission/${c.bookSha256}`;
   const ids = [...new Set([...Object.values(cp.outputs), ...Object.values(cp.calls).flatMap(x => [x.requestAssetId, ...(x.resultAssetId ? [x.resultAssetId] : [])]),
     ...c.book.pages.flatMap(p => [p.image.assetId, p.audio.assetId]), c.book.pdf.assetId])];
+  return { inputHash, operationKey, ids };
+}
+
+async function admittedAutomatic(db: PrismaClient, c: EngineReaderContext, ports: EngineFulfillmentPorts) {
+  const cp = c.checkpoint, { inputHash, operationKey, ids } = admissionInput(c);
   // Proofs are small binding digests scoped to this invocation. Any later invocation checks the bytes afresh.
   const verified = new Map<string, string>();
   const rememberVerified = (asset: EnginePrivateAsset) => {
@@ -164,6 +173,154 @@ async function admittedAutomatic(db: PrismaClient, c: EngineReaderContext, ports
   if ((await inspectEngineOrderMeter(db, cp.authority)).blocked) engineSiteFail('engine_automatic_acceptance_held');
   return admitted.automatic;
 }
+const ACCEPTANCE_PROGRESS_KIND = 'engine_site_acceptance_checkpoint_v1';
+const ACCEPTANCE_ARCHIVE_BATCH = 8;
+const ACCEPTANCE_TX = { maxWait: 10_000, timeout: 20_000 } as const;
+class AcceptanceTimeSliceEnded extends Error {}
+
+async function acceptanceSnapshot(tx: Tx, c: EngineReaderContext, ids: readonly string[]) {
+  const { order, checkpoint } = await currentBinding(tx, c);
+  if (admissionInput({ ...c, checkpoint }).inputHash !== admissionInput(c).inputHash)
+    engineSiteFail('engine_readmission_admission_changed');
+  if (!await enginePaymentAcceptedInTx(tx, order) || !['accept', 'done'].includes(checkpoint.phase))
+    engineSiteFail('engine_fulfillment_inputs_changed');
+
+  const photoId = c.snapshot.appearance.kind === 'private_photo' ? c.snapshot.appearance.assetId : null;
+  const assetIds = photoId ? [...ids, photoId] : ids;
+  const assets = await loadEnginePrivateAssetBatch(tx, assetIds);
+  for (const [id, asset] of assets) {
+    if (asset.ownerId !== checkpoint.ownerId || asset.draftId !== checkpoint.draftId ||
+        (id === photoId ? asset.orderId !== null || asset.kind !== 'child_photo' : asset.orderId !== order.id))
+      engineSiteFail('engine_readmission_asset_changed');
+  }
+  const keys = [...assets.values()].map(asset => asset.key);
+  // A Supabase Storage overwrite or delete/recreate changes the object version or row id. Every proof is scoped to
+  // those generations AND the exact registry digest. The bytes themselves are still SHA-checked when the proof is made.
+  const versions = await tx.$queryRaw<Array<{ name: string; id: string; version: string | null; updated: string | null }>>`
+    SELECT name, id::text, version::text, updated_at::text AS updated
+    FROM storage.objects WHERE bucket_id=${ENGINE_PRIVATE_BUCKET} AND name=ANY(${keys}::text[])
+    ORDER BY name
+  `;
+  if (versions.length !== keys.length || versions.some(row => !row.id || !row.version || !row.updated))
+    engineSiteFail('engine_readmission_asset_changed');
+  const ledger = await readEngineAdmissionLedger(tx, checkpoint.authority);
+  if (ledger.blocked) engineSiteFail('engine_automatic_acceptance_held');
+  const fingerprint = canonicalHash({ schema: ACCEPTANCE_PROGRESS_KIND,
+    revision: process.env.VERCEL_GIT_COMMIT_SHA ?? process.env.ENGINE_SITE_SOURCE_REVISION ?? null,
+    input: admissionInput(c).inputHash, inputVersion: order.inputVersion, ledger: ledger.digest,
+    assets: [...assets.values()], versions });
+  return { assets, ledger, fingerprint };
+}
+
+async function resumableAutomatic(db: PrismaClient, c: EngineReaderContext, ports: EngineFulfillmentPorts, budgetMs: number) {
+  const now = ports.now ?? Date.now;
+  const stopAt = now() + budgetMs;
+  const cp = c.checkpoint, { inputHash, operationKey, ids } = admissionInput(c);
+  const readSnapshot = (tx: Tx) => acceptanceSnapshot(tx, c, ids);
+  const snapshot = await db.$transaction(readSnapshot, ACCEPTANCE_TX);
+  const prefix = `engine-site/v1/${c.order.id}/acceptance/${snapshot.fingerprint}/`;
+  const rows = await db.atomicOperationReceipt.findMany({
+    where: { orderId: c.order.id, kind: ACCEPTANCE_PROGRESS_KIND, operationKey: { startsWith: prefix } },
+  });
+  const proof = (step: string) => ({ fingerprint: snapshot.fingerprint, step });
+  const completed = new Set(rows.map(row => {
+    const step = row.operationKey.slice(prefix.length);
+    const value = proof(step);
+    if (row.payloadHash !== canonicalHash(value) || canonicalHash(row.result) !== canonicalHash({ value }))
+      engineSiteFail('engine_readmission_progress_changed');
+    return step;
+  }));
+  const save = async (step: string) => {
+    const value = proof(step);
+    await runAtomicOperation(db, {
+      operationKey: prefix + step, orderId: c.order.id, kind: ACCEPTANCE_PROGRESS_KIND, payloadHash: canonicalHash(value),
+      beforeReceipt: async tx => { await currentBinding(tx, c); },
+      validateReplay: async (_tx, previous) => {
+        if (canonicalHash(previous) !== canonicalHash(value)) engineSiteFail('engine_readmission_progress_changed');
+      },
+      run: async () => value,
+    });
+    completed.add(step);
+    if (now() >= stopAt) throw new AcceptanceTimeSliceEnded();
+  };
+  const verified = new Set<string>();
+  const checkBytes = async (id: string) => {
+    const asset = snapshot.assets.get(id);
+    if (!asset) engineSiteFail('engine_readmission_asset_changed');
+    if (!verified.has(id)) await readEnginePrivateBytes(ports.storage, asset);
+  };
+
+  const bindings = ids.map(id => {
+    const { assetId, sha256, bytes } = snapshot.assets.get(id)!;
+    return { assetId, sha256, bytes };
+  });
+  const existing = await db.atomicOperationReceipt.findUnique({ where: { operationKey } });
+  let automatic: z.infer<typeof automaticSchema>;
+  if (existing) {
+    const parsed = admissionSchema.safeParse((existing.result as { value?: unknown } | null)?.value);
+    if (!parsed.success || existing.kind !== 'engine_site_admission_v1' || existing.orderId !== c.order.id ||
+        existing.payloadHash !== canonicalHash({ inputHash, admitted: parsed.data }) ||
+        parsed.data.automatic.orderId !== c.order.id || parsed.data.automatic.authoritySha256 !== authorityDigest(cp.authority) ||
+        parsed.data.automatic.bookSha256 !== c.bookSha256 || canonicalHash(parsed.data.bindings) !== canonicalHash(bindings))
+      engineSiteFail('engine_readmission_admission_changed');
+    automatic = parsed.data.automatic;
+  } else {
+    const pages = await (ports.admit ?? admitEngineBookEvidence)(db, ports.storage, c, asset => {
+      if (canonicalHash(asset) !== canonicalHash(snapshot.assets.get(asset.assetId)))
+        engineSiteFail('engine_readmission_asset_changed');
+      verified.add(asset.assetId);
+    }, { assets: snapshot.assets, results: snapshot.ledger.results, claims: snapshot.ledger.claims,
+      progress: { has: step => completed.has(step), save } });
+    automatic = evaluateAutomaticAcceptance({ authority: cp.authority, manifest: c.book.manifest,
+      frames: pages.map(p => ({ pageNumber: p.pageNumber, attempt: p.chosen, ...(p.delivery ? { delivery: p.delivery } : {}) })), prerequisiteHolds: [] });
+  }
+  if (automatic.status !== 'accepted') engineSiteFail('engine_automatic_acceptance_held');
+
+  const checkMedia = async (ref: typeof c.book.pdf, kind: 'page' | 'audio' | 'pdf') => {
+    const step = `media-${ref.assetId}`;
+    if (completed.has(step)) return;
+    const bytes = await verifyEngineBookAsset(db, ports.storage, c, ref, kind, asset => {
+      if (canonicalHash(asset) !== canonicalHash(snapshot.assets.get(asset.assetId)))
+        engineSiteFail('engine_readmission_asset_changed');
+      verified.add(asset.assetId);
+    });
+    if (kind === 'page') {
+      const metadata = await sharp(bytes).metadata();
+      if (metadata.format !== 'png' || metadata.width !== 1024 || metadata.height !== 1536) engineSiteFail('engine_final_image_invalid');
+    } else if (kind === 'audio') {
+      await (ports.decodeAudio ?? validateEngineNarrationAudio)(bytes);
+    } else if ((await PDFDocument.load(bytes)).getPageCount() !== 9) engineSiteFail('engine_final_pdf_invalid');
+    await save(step);
+  };
+  for (const page of c.book.pages) {
+    await checkMedia(page.image, 'page');
+    await checkMedia(page.audio, 'audio');
+  }
+  await checkMedia(c.book.pdf, 'pdf');
+
+  const media = new Set([...c.book.pages.flatMap(page => [page.image.assetId, page.audio.assetId]), c.book.pdf.assetId]);
+  const archive = ids.filter(id => !media.has(id));
+  for (let offset = 0; offset < archive.length; offset += ACCEPTANCE_ARCHIVE_BATCH) {
+    const step = `archive-${offset}`;
+    if (completed.has(step)) continue;
+    await checkArchiveInBatches(archive.slice(offset, offset + ACCEPTANCE_ARCHIVE_BATCH), checkBytes);
+    await save(step);
+  }
+  const admitted = admissionSchema.parse({ version: 'engine-site-admission/v1', automatic, bindings });
+  const stillCurrent = async (tx: Tx) => {
+    if ((await readSnapshot(tx)).fingerprint !== snapshot.fingerprint) engineSiteFail('engine_fulfillment_evidence_changed');
+  };
+  await runAtomicOperation(db, { operationKey, orderId: c.order.id, kind: 'engine_site_admission_v1',
+    payloadHash: canonicalHash({ inputHash, admitted }), beforeReceipt: stillCurrent,
+    validateReplay: async (tx, previous) => {
+      const row = await tx.atomicOperationReceipt.findUnique({ where: { operationKey } });
+      if (row?.kind !== 'engine_site_admission_v1' || canonicalHash(previous) !== canonicalHash(admitted))
+        engineSiteFail('engine_readmission_admission_changed');
+    },
+    run: async () => admitted });
+  return { automatic, stillCurrent };
+}
+
 /** Reconcile a verified paid order whose webhook/redirect lost job creation. No provider call or key read here. */
 export async function recoverEnginePaidJob(db: PrismaClient, orderId: string, start: (id: string) => Promise<unknown>, kick: (id: string) => void) {
   const order = await db.order.findUnique({ where: { id: orderId } });
@@ -236,9 +393,12 @@ async function reconcileEngineBookAttempt(db: PrismaClient, orderId: string, por
     return { status: await readEngineFamilyReady(db, c) ? 'ready' as const : 'operator_reconciliation_required' as const, bookSha256: c.bookSha256 };
   const history = await readEngineOperatorHistory(db, c.checkpoint.authority);
   if (history[history.length - 1]?.decision === 'reject') return failEngineOrder(db, orderId, 'engine_operator_rejected');
-  let automatic: ReturnType<typeof evaluateAutomaticAcceptance>;
-  try { automatic = await admittedAutomatic(db, c, ports); }
-  catch (error) {
+  let automatic: ReturnType<typeof evaluateAutomaticAcceptance>, stillCurrent: ((tx: Tx) => Promise<void>) | undefined;
+  try {
+    if (ports.acceptanceBudgetMs === undefined) automatic = await admittedAutomatic(db, c, ports);
+    else ({ automatic, stillCurrent } = await resumableAutomatic(db, c, ports, ports.acceptanceBudgetMs));
+  } catch (error) {
+    if (error instanceof AcceptanceTimeSliceEnded) return { status: 'acceptance_pending' as const };
     return engineDeterministicFailure(error) ? failEngineOrder(db, orderId, 'engine_acceptance_evidence_failed')
       : recordEngineInfrastructureFault(db, orderId, 'fulfillment', error);
   }
@@ -256,6 +416,7 @@ async function reconcileEngineBookAttempt(db: PrismaClient, orderId: string, por
         (order.deliveryHoldReason !== null && !isOwnReviewHold(order.deliveryHoldReason)) ||
         order.manualReviewRequired && !isOwnReviewHold(order.deliveryHoldReason)) engineSiteFail('engine_fulfillment_order_held');
     if (freshJob.lockedBy && freshJob.leaseExpiresAt && freshJob.leaseExpiresAt > new Date()) engineSiteFail('engine_fulfillment_worker_busy');
+    await stillCurrent?.(tx);
     await clearEngineInfrastructureFault(tx,orderId,'fulfillment');
     const gate = evaluateLaunchDeliveryGate({ authority: fresh.authority, manifest: c.book.manifest, automatic, policy,
       history: await readEngineOperatorHistoryInTx(tx, fresh.authority) });
@@ -296,7 +457,7 @@ async function reconcileEngineBookAttempt(db: PrismaClient, orderId: string, por
         manifestId: manifest.id, inputVersion: order.inputVersion, deliveryFenceVersion: fence, payload: publicationPayload(c, ports.origin), now: new Date() });
     }
     return { status: gate.eligible ? 'ready' as const : 'operator_review' as const, bookSha256: c.bookSha256 };
-  });
+  }, ACCEPTANCE_TX);
 }
 export async function decideEngineBook(db: PrismaClient, orderId: string, command: { expectedBookSha256: string; expectedPreviousDecisionSha256: string | null;
   expectedPolicySha256: string; idempotencyKey: string; decision: 'approve' | 'reject'; reason: string }, actorId: string, ports: EngineFulfillmentPorts) {

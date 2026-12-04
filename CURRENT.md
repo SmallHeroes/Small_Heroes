@@ -1,5 +1,12 @@
 # SmallHeroes — Current Technical State
 
+## 2026-12-04 — Resume sealed-book delivery after an interruption
+
+- Yoav's protected QA order sealed 9 images, 9 Dad recordings and its Hebrew Linux PDF. The standard Reader waited at acceptance after repeated HTTP 504 responses at Vercel's 800-second limit. The order's 75 settled calls and $5.098062 supplier estimate were already recorded. The archive has 219 objects and about 697 MB of private evidence.
+- Delivery records scoped checkpoints for prepared source, native replay, each raw page review and narration verification, final media, and batches of archive objects. A callback resumes the previously verified stages. Checkpoints are bound to the exact book, ledger, private-asset registry, and Storage object generations on the active verification revision. A changed binding requires fresh evidence. Publication still uses the live operator gate, immutable admission record and transactional outbox. The database schema is unchanged.
+- A sealed QA order can be checked on a replacement protected Preview under an explicit order, authority, materialization and old-payment binding. That signed queue message can only run delivery. The existing purchase authority and worker deployment binding are untouched. The Preview has no new order slot for this check.
+- Acceptance still needs to complete its current verification stage before the hard platform limit. A kill can repeat the unfinished stage. Bulk reads remove repeated Order locks and registry queries from the native replay. The real QA timing and the regular Reader gate must be measured on the existing Yoav order.
+
 ## 2026-12-04 — Recover a distinction introduced by a bound population repair
 
 - The protected Yoav order on `4ef6208c` stopped after 15 settled calls and $1.268614 in provider estimates. The bound repair correctly added drawings to the pencil forest's population. The sun drawing now needed a distinguishing feature, but the repair was scoped to the location and the page's cited requirement. The compiler refused it before the unused bound-repair review.

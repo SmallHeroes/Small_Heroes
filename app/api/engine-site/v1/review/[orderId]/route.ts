@@ -6,6 +6,6 @@ export const runtime = 'nodejs';
 export const maxDuration = 300;
 async function handle(req: NextRequest, context: { params: Promise<{ orderId: string }> }) {
   const ports = engineReaderPorts(); return handleEngineOperator(req, (await context.params).orderId,
-    { ...ports, fulfillment: () => ({ storage: ports.storage(), origin: engineSiteOrigin() }) });
+    { ...ports, fulfillment: () => ({ storage: ports.storage(), origin: engineSiteOrigin(), acceptanceBudgetMs: 180_000 }) });
 }
 export { handle as GET, handle as POST };

@@ -46,7 +46,7 @@ export async function GET(req: NextRequest) {
   const started=Date.now();
   for (const job of jobs) {
     if(Date.now()-started>240_000)break;
-    try {const result=await reconcileEngineBook(prisma, job.orderId, { storage: productionEnginePrivateStorage(), origin: engineSiteOrigin() });results.push(result);
+    try {const result=await reconcileEngineBook(prisma, job.orderId, { storage: productionEnginePrivateStorage(), origin: engineSiteOrigin(), acceptanceBudgetMs: 160_000 });results.push(result);
       if(!['retry_scheduled','preparing','external_hold','operator_reconciliation_required','delivery_in_progress'].includes(result.status))break;}
     catch { results.push({ status: 'operator_reconciliation_required' }); }
   }

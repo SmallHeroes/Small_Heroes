@@ -6,6 +6,7 @@ import { startEnginePersonalJob } from './personal-jobs';
 import { configuredEngineSpendPolicy, engineQaQueueBinding, type EngineSpendPolicy } from './platform-policy';
 import { parseEngineCheckpoint } from './durable-worker';
 import { matchesEngineQaQueuePayment } from './qa-fake-payment';
+import { mayAcceptSealedQaBook } from './qa-sealed-acceptance';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope, isEngineQaOrder } from './qa-order-policy';
 
 const TERMINAL = new Set(['done', 'failed', 'engine_site_accept', 'engine_site_review', 'engine_site_operator', 'engine_site_terminal']);
@@ -90,8 +91,12 @@ async function restartStalledQaQueue(db: PrismaClient, orderId: string, qa: NonN
     epoch = job.updatedAt.getTime();
   }
   // The callback runs only an order whose durable payment receipt names this deployment and policy: never publish one it will drop.
-  if (!await matchesEngineQaQueuePayment(db, orderId, binding)) return 'deployment_changed' as const;
-  const { enqueueEngineQaOrder } = await import('./qa-queue');
-  await enqueueEngineQaOrder(orderId, binding, epoch);
+  const { enqueueEngineQaOrder, enqueueSealedQaAcceptance } = await import('./qa-queue');
+  if (!await matchesEngineQaQueuePayment(db, orderId, binding)) {
+    if (!await mayAcceptSealedQaBook(db, orderId, now)) return 'deployment_changed' as const;
+    await enqueueSealedQaAcceptance(orderId, binding, epoch);
+  } else {
+    await enqueueEngineQaOrder(orderId, binding, epoch);
+  }
   return 'enqueued' as const;
 }

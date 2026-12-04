@@ -121,6 +121,62 @@ describe('page-delivery-ladder/v1 reaches the customer through the real material
   }, 180_000);
 });
 
+async function seedArchive(s: Awaited<ReturnType<typeof setup>>) {
+  for (const name of s.objects.keys()) {
+    await s.db.$executeRaw`INSERT INTO storage.objects (bucket_id, name, id, version)
+      VALUES ('engine-site-private', ${name}, ${name}, 'generation_1')`;
+  }
+}
+describe('resumable delivery admission', () => {
+  it('resumes media and archive checks after each bounded invocation and publishes once', async () => {
+    const s = await setup();
+    await seedArchive(s);
+    const receipts = () => s.db.atomicOperationReceipt.findMany({ where: { kind: 'engine_site_acceptance_checkpoint_v1' } });
+    const decode = vi.fn(async () => 1);
+    const reads = vi.spyOn(s.storage, 'read');
+    const callsBefore = (await s.db.atomicOperationReceipt.findMany({ where: { kind: 'engine_site_call_claim_v1' } })).length;
+    const run = () => {
+      let started = false;
+      return reconcileEngineBook(s.db, 'synthetic_order', {
+        ...s.ports, decodeAudio: decode, acceptanceBudgetMs: 1, now: () => started ? 2 : (started = true, 0),
+      });
+    };
+    const original = await s.db.bookReadinessManifest.findMany();
+    expect(await run()).toEqual({ status: 'acceptance_pending' });
+    expect(await receipts()).toHaveLength(1);
+    expect(await s.db.bookReadinessManifest.findMany()).toEqual(original);
+    for (let n = 1; n < 19; n++) expect(await run()).toEqual({ status: 'acceptance_pending' });
+    expect(decode).toHaveBeenCalledTimes(9);
+    const cover = await loadEnginePrivateAsset(s.db, s.c.book.pages[0].image.assetId);
+    expect(reads.mock.calls.filter(([key]) => key === cover.key)).toHaveLength(1);
+    expect(await run()).toEqual({ status: 'acceptance_pending' });
+    const policy = await readEngineLaunchPolicy(s.db);
+    await changeEngineLaunchPolicy(s.db, { expectedPolicySha256: policyDigest(policy), idempotencyKey: 'synthetic_enable_delivery',
+      mode: 'off', reason: 'Synthetic free delivery' }, 'synthetic_guy');
+    let outcome = await run();
+    for (let n = 0; n < 16 && outcome.status === 'acceptance_pending'; n++) outcome = await run();
+    expect(outcome).toMatchObject({ status: 'ready' });
+    expect(await run()).toMatchObject({ status: 'ready' });
+    expect(await s.db.deliveryOutbox.findMany()).toHaveLength(1);
+    expect((await s.db.atomicOperationReceipt.findMany({ where: { kind: 'engine_site_call_claim_v1' } })).length).toBe(callsBefore);
+    expect(await readEngineFamilyReady(s.db, await s.context())).toBe(true);
+  }, 90_000);
+
+  it('never reuses a byte or media proof after the storage generation changed', async () => {
+    const s = await setup();
+    await seedArchive(s);
+    let started = false;
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', {
+      ...s.ports, acceptanceBudgetMs: 1, now: () => started ? 2 : (started = true, 0),
+    })).toEqual({ status: 'acceptance_pending' });
+    const cover = await loadEnginePrivateAsset(s.db, s.c.book.pages[0].image.assetId);
+    s.objects.set(cover.key, Buffer.from('changed after the first invocation'));
+    await s.db.$executeRaw`UPDATE storage.objects SET version='generation_2' WHERE name=${cover.key}`;
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, acceptanceBudgetMs: 180_000 })).toMatchObject({ status: 'failed' });
+    expect(await s.db.deliveryOutbox.findMany()).toEqual([]);
+  }, 40_000);
+});
+
 describe('personal automatic path + audited launch gate + existing readiness/outbox/refund (synthetic only)', () => {
   it('uses the verified final media once during a single acceptance invocation', async () => {
     const s = await setup();
@@ -217,6 +273,7 @@ describe('personal automatic path + audited launch gate + existing readiness/out
     const off = await changeEngineLaunchPolicy(s.db, { expectedPolicySha256: policyDigest(p), idempotencyKey: 'q6_off_cron', mode: 'off', reason: 'Synthetic' }, 'synthetic_guy');
     await s.reconcile(); expect((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.status).toBe('done');
     await changeEngineLaunchPolicy(s.db, { expectedPolicySha256: policyDigest(off), idempotencyKey: 'q6_required_cron', mode: 'required', reason: 'Synthetic' }, 'synthetic_guy');
+    await seedArchive(s);
     entry.db = s.db; entry.storage = s.storage;
     vi.stubEnv('CRON_SECRET', 'SYNTHETIC_CRON'); vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://app.example.invalid');
     const { GET } = await import('@/app/api/engine-site/v1/cron/reconcile/route');

@@ -20,6 +20,7 @@ export const privateAssetSchema = z.object({
 }).strict();
 export type EnginePrivateAsset = z.infer<typeof privateAssetSchema>;
 type AssetDb = Pick<Prisma.TransactionClient, 'wizardSession' | '$queryRaw'>;
+const privateAssetSessionId = (id: string) => `engine-site-asset/v1/${id}`;
 
 /** All application state is server-only; a table omitted from an old fixed list must not expose child/payment data. */
 export async function assertEnginePrivateDatabase(db: Pick<Prisma.TransactionClient, '$queryRaw'>) {
@@ -55,10 +56,22 @@ export async function loadEnginePrivateAsset(db: AssetDb, assetId: string) {
   z.string().uuid().parse(assetId);
   await assertEnginePrivateDatabase(db);
   await assertEnginePrivateStoragePolicy(db);
-  const row = await db.wizardSession.findUnique({ where: { sessionId: `engine-site-asset/v1/${assetId}` } });
-  const asset = privateAssetSchema.parse(row?.data);
+  const row = await db.wizardSession.findUnique({ where: { sessionId: privateAssetSessionId(assetId) } });
+  return boundPrivateAsset(assetId, row?.data);
+}
+function boundPrivateAsset(assetId: string, raw: unknown) {
+  const asset = privateAssetSchema.parse(raw);
   if (asset.assetId !== assetId || asset.key !== privateAssetKey(asset)) engineSiteFail('engine_private_asset_binding_invalid');
   return asset;
+}
+/** One fresh privacy check for a bounded set of exact registered assets. */
+export async function loadEnginePrivateAssetBatch(db: AssetDb, ids: readonly string[]) {
+  const keys = ids.map(id => privateAssetSessionId(z.string().uuid().parse(id)));
+  await assertEnginePrivateDatabase(db);
+  await assertEnginePrivateStoragePolicy(db);
+  const rows = await db.wizardSession.findMany({ where: { sessionId: { in: keys } }, select: { sessionId: true, data: true } });
+  const byKey = new Map(rows.map(row => [row.sessionId, row.data]));
+  return new Map(ids.map((id, i) => [id, boundPrivateAsset(id, byKey.get(keys[i]))]));
 }
 export async function verifyEngineOrderPhoto(db: AssetDb, assetId: string, ownerId: string, draftId: string) {
   const asset = await loadEnginePrivateAsset(db, assetId);

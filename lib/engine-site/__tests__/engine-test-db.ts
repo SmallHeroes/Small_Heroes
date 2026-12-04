@@ -11,7 +11,7 @@ export async function engineTestDb() {
   await pg.exec(`CREATE ROLE anon; CREATE ROLE authenticated;
     CREATE TABLE "WizardSession"(id text PRIMARY KEY,"sessionId" text UNIQUE,data jsonb);
     ALTER TABLE "WizardSession" ENABLE ROW LEVEL SECURITY;
-    CREATE SCHEMA storage; CREATE TABLE storage.objects(bucket_id text); ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+    CREATE SCHEMA storage; CREATE TABLE storage.objects(bucket_id text, name text, id text, version text, updated_at timestamptz DEFAULT now()); ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
     CREATE POLICY engine_site_private_server_only ON storage.objects AS RESTRICTIVE FOR ALL TO anon,authenticated
       USING(bucket_id <> 'engine-site-private') WITH CHECK(bucket_id <> 'engine-site-private');
     CREATE TABLE "Order"(id text PRIMARY KEY,status text NOT NULL DEFAULT 'paid',"paymentProvider" text DEFAULT 'payme',

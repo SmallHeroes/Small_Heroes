@@ -168,6 +168,37 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
   cp.outputs.native_book = await save({ pages }); cp.outputs.prepared_source = await save({ childB64: b64, source: { manuscript: { title: text, pages: texts.slice(1).map(text => ({text})) } } });
   return { ...s, cp, storage, save, jsonRecords, resultRecords, context: { order: { id: 'synthetic_order' }, checkpoint: cp, snapshot: s.prepared.snapshot, book: { title: text, voiceId: voice.id, pages: bookPages } } as any };
 }
+describe('checkpointed raw evidence replay', () => {
+  it('resumes a fresh invocation from the verified producer and page prefix', async () => {
+    const s = await fixture(false, false);
+    const pause = new Error('synthetic timeout');
+    const completed = new Set<string>();
+    const producerRuns = vi.fn(async r => {
+      await r.save('prepared_source', s.jsonRecords.get(s.cp.outputs.prepared_source));
+    });
+    producer.observe = producerRuns;
+    const result = vi.fn(async (step: string) => s.resultRecords.get(step)!);
+    let stop = 'preparation';
+    const evidence = { readJson: async (id: string) => s.jsonRecords.get(id), result,
+      progress: { has: (step: string) => completed.has(step), save: async (step: string) => {
+        completed.add(step);
+        if (step === stop) throw pause;
+      } } };
+    await expect(replayEngineRecordedBook(s.context, evidence)).rejects.toBe(pause);
+    expect([...completed]).toEqual(['preparation']);
+    stop = 'page-0';
+    await expect(replayEngineRecordedBook(s.context, evidence)).rejects.toBe(pause);
+    expect([...completed]).toEqual(['preparation', 'native', 'page-0']);
+    expect(producerRuns).toHaveBeenCalledTimes(2);
+    result.mockClear();
+    stop = '';
+    await expect(replayEngineRecordedBook(s.context, evidence)).resolves.toHaveLength(9);
+    expect(producerRuns).toHaveBeenCalledTimes(2);
+    expect(result.mock.calls.every(([step]) => !/^page_0_|^narration_0$/.test(step))).toBe(true);
+    expect(completed.has('page-8')).toBe(true);
+  }, 90_000);
+});
+
 describe('Q5/Q11 actual raw-evidence admission (producer/compiler boundary isolated)', () => {
   it.each(['gpt-image-2.6-sunburst','gpt-image-2.6-flare'] as const)('admits all nine synthetic %s frames and Dad bindings only under the exact selected-model authority',async model=>{
     const s=await fixture(false,false),context=structuredClone(s.context),cp=context.checkpoint;

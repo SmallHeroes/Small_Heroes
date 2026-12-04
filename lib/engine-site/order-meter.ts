@@ -456,7 +456,7 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   }
   const blocked = pendingCalls > 0 || unknownCalls > 0 || failedCalls > coveredFailures || overReservedCalls > 0 ||
     accountedMicroUsd > authority.budget.maximumMicroUsd || claims.size > authority.budget.maximumCalls;
-  return { accountedMicroUsd, knownEstimateMicroUsd, pendingCalls, unknownCalls, failedCalls, overReservedCalls,
+  return { results, claims, accountedMicroUsd, knownEstimateMicroUsd, pendingCalls, unknownCalls, failedCalls, overReservedCalls,
     nativeReviewReasks: [...claims.keys()].filter(isNativeReviewReask).length,
     logicalCalls: claims.size, blocked, kind: 'estimate_not_invoice' as const };
 }
@@ -468,7 +468,14 @@ export async function inspectEngineOrderMeter(db: PrismaClient, input: EngineOrd
   options?: { departureChain: EngineOrderAuthority['sameOrderContinuations'] }) {
   const authority = engineOrderAuthoritySchema.parse(input);
   return db.$transaction(async tx => { await lockOrder(tx, authority.orderId);
-    const { nativeReviewReasks: _count, ...visible } = await snapshot(tx, authority, undefined, undefined, options ? options.departureChain : authority.sameOrderContinuations); return visible; });
+    const { nativeReviewReasks: _count, results: _results, claims: _claims, ...visible } = await snapshot(tx, authority, undefined, undefined, options ? options.departureChain : authority.sameOrderContinuations); return visible; });
+}
+
+/** A sealed-book audit uses one validated ledger snapshot instead of locking the order for every saved result. */
+export async function readEngineAdmissionLedger(tx: Tx, authority: EngineOrderAuthority) {
+  const { results, claims, blocked } = await snapshot(tx, authority);
+  const ordered = <T>(rows: Map<string, T>) => [...rows.entries()].sort(([a], [b]) => a.localeCompare(b));
+  return { results, claims, blocked, digest: canonicalHash({ results: ordered(results), claims: ordered(claims) }) };
 }
 
 /**

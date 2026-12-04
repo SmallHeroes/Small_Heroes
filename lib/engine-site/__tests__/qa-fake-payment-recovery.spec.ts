@@ -749,7 +749,7 @@ describe('deployment-bound hosted QA queue', () => {
   });
 
   // Codex QA F3 reproducer: a sealed book whose last wake was lost gets one free acceptance wake; no generation, no provider claim.
-  it('recovers a runnable acceptance checkpoint when the last wake was lost, through the queued finalization entry', async () => {
+  it.each([false, true])('recovers sealed acceptance without generation (different deployment: %s)', async replacement => {
     const { parent } = await setup();
     const pending = queueEnv();
     const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
@@ -771,15 +771,31 @@ describe('deployment-bound hosted QA queue', () => {
       leaseExpiresAt: null, pipelineCache: { engineSite: checkpoint } as never } });
     const at = (await db().generationJob.findUnique({ where: { orderId } }))!.updatedAt.getTime() + 15 * 60_000 + 1;
     const before = pending.size;
+    if (replacement) {
+      vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_syntheticReplacement');
+      const grant = { orderId, authoritySha256: canonicalHash(checkpoint.authority), materializedAssetId: asset.assetId, previousDispatch: binding };
+      vi.stubEnv('ENGINE_SITE_QA_SEALED_ACCEPTANCE', JSON.stringify({ ...grant, authoritySha256: '9'.repeat(64) }));
+      expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, at)).toBe('deployment_changed');
+      expect(pending.size).toBe(before);
+      vi.stubEnv('ENGINE_SITE_QA_SEALED_ACCEPTANCE', JSON.stringify(grant));
+    }
     expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, at)).toBe('enqueued');
     expect(pending.size).toBe(before + 1);
     // The restart reaches the existing queued acceptance entry (fulfillment's reconcile) exactly once, never the recipe.
     let generated = 0;
     route.recipe = async () => { generated++; };
+    if (replacement) {
+      expect([...pending.values()][before]).toMatchObject({ wake: { acceptanceOnly: true, deploymentId: 'dpl_syntheticReplacement' } });
+      route.reconcile.mockResolvedValueOnce({ status: 'acceptance_pending' });
+    }
     route.reconcile.mockResolvedValueOnce({ status: 'accepted' } as never);
     const claimsBefore = (await db().atomicOperationReceipt.findMany({ where: { orderId, kind: 'engine_site_call_claim_v1' } })).length;
     await handleEngineQaQueueWake(db(), [...pending.values()][before]);
-    expect(route.reconcile).toHaveBeenCalledTimes(1);
+    if (replacement) {
+      expect([...pending.values()][before + 1]).toMatchObject({ wake: { acceptanceOnly: true, hop: 1 } });
+      await handleEngineQaQueueWake(db(), [...pending.values()][before + 1]);
+    }
+    expect(route.reconcile).toHaveBeenCalledTimes(replacement ? 2 : 1);
     expect(generated).toBe(0);
     expect((await db().atomicOperationReceipt.findMany({ where: { orderId, kind: 'engine_site_call_claim_v1' } })).length).toBe(claimsBefore);
     // An accept-stage row that is held (operator fail) or has no sealed book is never restarted.
