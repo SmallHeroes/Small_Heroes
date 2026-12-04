@@ -74,6 +74,30 @@ describe('private photo lifecycle with synthetic pixels', () => {
   });
 });
 describe('real Supabase SDK boundary, synthetic injected client', () => {
+  it('pins the exact private object generations across a paginated Storage listing', async () => {
+    const prefix = ['a'.repeat(64), 'b'.repeat(64), ''].join('/');
+    const keys = Array.from({ length: 3 }, () => prefix + randomUUID() + '/' + 'c'.repeat(64));
+    const stamp = (name: string) => ({ name, id: randomUUID(), version: 'first', updated_at: new Date(0).toISOString(),
+      metadata: { eTag: '"digest"', size: 42 } });
+    const first = stamp(keys[0]), second = stamp(keys[1]);
+    const listV2 = vi.fn()
+      .mockResolvedValueOnce({ error: null, data: { hasNext: true, nextCursor: 'cursor_2', objects: [first, stamp(keys[2])] } })
+      .mockResolvedValueOnce({ error: null, data: { hasNext: false, objects: [second] } });
+    const getBucket = vi.fn(async () => ({ error: null, data: { id: ENGINE_PRIVATE_BUCKET, public: false } }));
+    const archive = enginePrivateStorage({ storage: { getBucket, from: () => ({ listV2 }) } } as unknown as SupabaseClient);
+    await expect(archive.archiveGenerations!([keys[1], keys[0]])).resolves.toEqual([
+      { name: keys[1], id: second.id, version: 'first', updated: second.updated_at, etag: '"digest"', size: 42 },
+      { name: keys[0], id: first.id, version: 'first', updated: first.updated_at, etag: '"digest"', size: 42 },
+    ]);
+    expect(listV2.mock.calls).toEqual([
+      [{ prefix, cursor: undefined, limit: 1000, with_delimiter: false }, { cache: 'no-store' }],
+      [{ prefix, cursor: 'cursor_2', limit: 1000, with_delimiter: false }, { cache: 'no-store' }],
+    ]);
+    getBucket.mockResolvedValueOnce({ error: null, data: { id: ENGINE_PRIVATE_BUCKET, public: true } });
+    await expect(archive.archiveGenerations!([keys[0]])).rejects.toThrow('engine_private_bucket_required');
+    expect(listV2).toHaveBeenCalledTimes(2);
+  });
+
   it('shares only an in-flight privacy check across reads, and refuses a later public bucket', async () => {
     const keyPrefix = `${'a'.repeat(64)}/${'b'.repeat(64)}/`;
     const keys = Array.from({ length: 4 }, () => `${keyPrefix}${randomUUID()}/${'c'.repeat(64)}`);

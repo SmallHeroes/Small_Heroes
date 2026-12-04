@@ -19,7 +19,7 @@ import { loadEnginePrivateAsset, loadEnginePrivateAssetBatch, readEnginePrivateB
 import { decodeEngineAudio,validateEngineNarrationAudio } from './narration';
 import { verifyEngineBookAsset } from './materialize';
 import { loadEngineReaderBook, type EngineReaderContext } from './reader';
-import { ENGINE_PRIVATE_BUCKET, type EnginePrivateStorage } from './private-storage';
+import type { EnginePrivateStorage } from './private-storage';
 import { runAtomicOperation, hashOperationPayload } from '@/lib/generation-pipeline/atomic-operation';
 import { readEngineOperatorHistory } from './operator-review-store';
 
@@ -178,7 +178,7 @@ const ACCEPTANCE_ARCHIVE_BATCH = 8;
 const ACCEPTANCE_TX = { maxWait: 10_000, timeout: 20_000 } as const;
 class AcceptanceTimeSliceEnded extends Error {}
 
-async function acceptanceSnapshot(tx: Tx, c: EngineReaderContext, ids: readonly string[]) {
+async function acceptanceSnapshot(tx: Tx, c: EngineReaderContext, ids: readonly string[], storage: EnginePrivateStorage) {
   const { order, checkpoint } = await currentBinding(tx, c);
   if (admissionInput({ ...c, checkpoint }).inputHash !== admissionInput(c).inputHash)
     engineSiteFail('engine_readmission_admission_changed');
@@ -193,15 +193,13 @@ async function acceptanceSnapshot(tx: Tx, c: EngineReaderContext, ids: readonly 
         (id === photoId ? asset.orderId !== null || asset.kind !== 'child_photo' : asset.orderId !== order.id))
       engineSiteFail('engine_readmission_asset_changed');
   }
-  const keys = [...assets.values()].map(asset => asset.key);
-  // A Supabase Storage overwrite or delete/recreate changes the object version or row id. Every proof is scoped to
-  // those generations AND the exact registry digest. The bytes themselves are still SHA-checked when the proof is made.
-  const versions = await tx.$queryRaw<Array<{ name: string; id: string; version: string | null; updated: string | null }>>`
-    SELECT name, id::text, version::text, updated_at::text AS updated
-    FROM storage.objects WHERE bucket_id=${ENGINE_PRIVATE_BUCKET} AND name=ANY(${keys}::text[])
-    ORDER BY name FOR SHARE
-  `;
-  if (versions.length !== keys.length || versions.some(row => !row.id || !row.version || !row.updated))
+  // The application database role has no access to Storage's internal tables. Read the current private
+  // object stamps via the same scoped Storage client used for the SHA-checked downloads.
+  if (!storage.archiveGenerations) engineSiteFail('engine_private_archive_metadata_unavailable');
+  const registered = [...assets.values()];
+  const versions = await storage.archiveGenerations(registered.map(asset => asset.key));
+  if (versions.length !== registered.length) engineSiteFail('engine_private_archive_incomplete');
+  if (versions.some((row, i) => row.name !== registered[i].key || row.size !== registered[i].bytes))
     engineSiteFail('engine_readmission_asset_changed');
   const ledger = await readEngineAdmissionLedger(tx, checkpoint.authority);
   if (ledger.blocked) engineSiteFail('engine_automatic_acceptance_held');
@@ -216,7 +214,7 @@ async function resumableAutomatic(db: PrismaClient, c: EngineReaderContext, port
   const now = ports.now ?? Date.now;
   const stopAt = now() + budgetMs;
   const cp = c.checkpoint, { inputHash, operationKey, ids } = admissionInput(c);
-  const readSnapshot = (tx: Tx) => acceptanceSnapshot(tx, c, ids);
+  const readSnapshot = (tx: Tx) => acceptanceSnapshot(tx, c, ids, ports.storage);
   const snapshot = await db.$transaction(readSnapshot, ACCEPTANCE_TX);
   const prefix = `engine-site/v1/${c.order.id}/acceptance/${snapshot.fingerprint}/`;
   const rows = await db.atomicOperationReceipt.findMany({

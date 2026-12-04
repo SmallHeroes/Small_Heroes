@@ -44,6 +44,10 @@ vi.mock('../private-storage', async importOriginal => ({
   productionEnginePrivateStorage: () => ({
     put: async (key: string, bytes: Buffer) => { route.objects.set(key, bytes); },
     read: async (key: string) => route.objects.get(key)!,
+    archiveGenerations: async (keys: readonly string[]) => keys.flatMap(name => {
+      const bytes = route.objects.get(name);
+      return bytes ? [{ name, size: bytes.length, id: name, version: 'generation_1', updated: 'test_time', etag: canonicalHash(name) }] : [];
+    }),
     sign: async () => { throw Error('external_storage_forbidden'); },
   }),
 }));
@@ -749,7 +753,8 @@ describe('deployment-bound hosted QA queue', () => {
   });
 
   // Codex QA F3 reproducer: a sealed book whose last wake was lost gets one free acceptance wake; no generation, no provider claim.
-  it.each([false, true])('recovers sealed acceptance without generation (different deployment: %s)', async replacement => {
+  it.each(['original', 'replacement', 'held'] as const)('recovers sealed acceptance without generation (%s)', async scenario => {
+    const replacement = scenario !== 'original';
     const { parent } = await setup();
     const pending = queueEnv();
     const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
@@ -779,7 +784,19 @@ describe('deployment-bound hosted QA queue', () => {
       expect(pending.size).toBe(before);
       vi.stubEnv('ENGINE_SITE_QA_SEALED_ACCEPTANCE', JSON.stringify(grant));
     }
-    expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, at)).toBe('enqueued');
+    if (scenario === 'held') {
+      const { recordEngineInfrastructureFault } = await import('../failure-policy');
+      const { decideEngineInfrastructure, readEngineInfrastructureReview } = await import('../infrastructure-review');
+      for (const delta of [-600_000, -300_000, 0])
+        await recordEngineInfrastructureFault(db(), orderId, 'fulfillment', Error('synthetic_storage_fault'), Date.now() + delta);
+      expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, at)).toBe('idle');
+      const held = await readEngineInfrastructureReview(db(), orderId);
+      expect(held).toMatchObject({ canResume: true });
+      expect(await decideEngineInfrastructure(db(), orderId, { action: 'resume', expectedHoldSha256: held!.holdSha256,
+        idempotencyKey: 'synthetic_sealed_resume', reason: 'Storage now responds' }, parent.id)).toMatchObject({ status: 'resumed', queued: true });
+    } else {
+      expect(await kickEngineQaOrder(db(), orderId, parent.id, route.wake, at)).toBe('enqueued');
+    }
     expect(pending.size).toBe(before + 1);
     // The restart reaches the existing queued acceptance entry (fulfillment's reconcile) exactly once, never the recipe.
     let generated = 0;

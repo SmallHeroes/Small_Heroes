@@ -6,8 +6,10 @@ export const ENGINE_PRIVATE_BUCKET = 'engine-site-private';
 export interface EnginePrivateStorage {
   put(key: string, bytes: Buffer, contentType: string): Promise<void>;
   read(key: string): Promise<Buffer>;
+  archiveGenerations?(keys: readonly string[]): Promise<StorageGeneration[]>;
   sign(key: string, downloadName?: 'small-heroes-book.pdf' | 'small-heroes-diagnostic.pdf'): Promise<string>;
 }
+export type StorageGeneration = { name: string; id: string; updated: string; version: string | null; etag: string; size: number };
 const safeKey = (key: string) => {
   if (!/^[a-f0-9]{64}\/[a-f0-9]{64}\/[a-f0-9-]{36}\/[a-f0-9]{64}$/.test(key)) throw Error('engine_private_key_invalid');
 };
@@ -33,6 +35,42 @@ export function enginePrivateStorage(client: SupabaseClient): EnginePrivateStora
       const result = await (await pendingReadBucket).download(key);
       if (result.error || !result.data) throw Error('engine_private_read_failed');
       return Buffer.from(await result.data.arrayBuffer());
+    },
+    async archiveGenerations(keys) {
+      const wanted = new Set(keys);
+      const prefixes = new Set(keys.map(key => {
+        safeKey(key);
+        return key.split('/').slice(0, 2).join('/') + '/';
+      }));
+      const generations = new Map<string, StorageGeneration>();
+      const bucket = await privateBucket();
+      for (const prefix of prefixes) {
+        let cursor: string | undefined;
+        const seen = new Set<string>();
+        do {
+          const result = await bucket.listV2({ prefix, cursor, limit: 1000, with_delimiter: false }, { cache: 'no-store' });
+          if (result.error || !result.data) throw Error('engine_private_archive_list_failed');
+          for (const object of result.data.objects) {
+            const name = object.key ?? object.name;
+            if (!wanted.has(name)) continue;
+            const metadata = object.metadata;
+            const etag = metadata?.eTag ?? metadata?.etag;
+            const version = (object as { version?: unknown }).version;
+            if (!object.id || !object.updated_at || typeof etag !== 'string' || !etag ||
+                typeof metadata?.size !== 'number' || !Number.isSafeInteger(metadata.size) || metadata.size <= 0 ||
+                generations.has(name)) throw Error('engine_private_archive_metadata_invalid');
+            generations.set(name, { name, id: object.id, updated: object.updated_at, etag, size: metadata.size,
+              version: typeof version === 'string' && version ? version : null });
+          }
+          cursor = result.data.hasNext ? result.data.nextCursor : undefined;
+          if (result.data.hasNext && (!cursor || seen.has(cursor))) throw Error('engine_private_archive_cursor_invalid');
+          if (cursor) seen.add(cursor);
+        } while (cursor);
+      }
+      return keys.flatMap(key => {
+        const entry = generations.get(key);
+        return entry ? [entry] : [];
+      });
     },
     async sign(key, downloadName) {
       safeKey(key);

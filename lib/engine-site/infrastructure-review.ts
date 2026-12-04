@@ -6,12 +6,14 @@ import { runAtomicOperation,hashOperationPayload } from '@/lib/generation-pipeli
 import { identifierSchema,digestSchema,engineQualityHoldDomain,engineOrderAuthoritySchema,engineSiteFail } from './contract';
 import { lockEngineOrder,inspectEngineOrderMeter } from './order-meter';
 import { parseEngineCheckpoint } from './durable-worker';
-import { assertEnginePrivateDatabase } from './private-assets';
+import { assertEnginePrivateDatabase, loadEnginePrivateAsset } from './private-assets';
+import { productionEnginePrivateStorage } from './private-storage';
 import { ENGINE_INFRA_SCOPE } from './failure-policy';
 import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineQaQueueBinding } from './platform-policy';
 import { matchesEngineQaQueuePayment } from './qa-fake-payment';
 import { failEngineOrder } from './fulfillment';
 import { engineAbsoluteDeadlineExpired } from './execution-deadlines';
+import { mayAcceptSealedQaBook } from './qa-sealed-acceptance';
 
 export const infrastructureActionSchema=z.object({action:z.enum(['resume','fail']),expectedHoldSha256:digestSchema,
   idempotencyKey:identifierSchema,reason:z.string().trim().min(1).max(500)}).strict();
@@ -40,7 +42,18 @@ async function resumeAllowed(db:PrismaClient,s:Awaited<ReturnType<typeof state>>
     if(s.job?.lockedBy&&s.job.leaseExpiresAt&&s.job.leaseExpiresAt>new Date())return {allowed:false,reason:'engine_operator_active_lease'};
     // On the hosted QA queue only the deployment the payment receipt names can run the order: never resume it elsewhere.
     const binding=engineQaQueueBinding(configuredEngineSpendPolicy());
-    if(binding&&!await matchesEngineQaQueuePayment(db,s.order.id,binding))return {allowed:false,reason:'engine_operator_queue_deployment_changed'};
+    if (binding && !await matchesEngineQaQueuePayment(db, s.order.id, binding)) {
+      if (!s.checkpoint || !await mayAcceptSealedQaBook(db, s.order.id, Date.now(), true))
+        return { allowed: false, reason: 'engine_operator_queue_deployment_changed' };
+      // Confirm the corrected Storage transport can see the private sealed book before clearing the fault.
+      const asset = await loadEnginePrivateAsset(db, s.checkpoint.outputs.materialized_book);
+      const versions = await productionEnginePrivateStorage().archiveGenerations?.([asset.key]);
+      if (versions?.length !== 1 || versions[0].name !== asset.key || versions[0].size !== asset.bytes)
+        return { allowed: false, reason: 'engine_private_archive_metadata_unavailable' };
+      // This grant only resumes the already sealed fulfillment phase. No new worker authority is issued.
+      const meter = await inspectEngineOrderMeter(db, s.checkpoint.authority);
+      return { allowed: !meter.blocked, reason: meter.blocked ? 'engine_operator_unsettled_call' : null, acceptanceOnly: true };
+    }
     if(s.checkpoint){assertEnginePolicyCurrent(s.checkpoint.authority);const meter=await inspectEngineOrderMeter(db,s.checkpoint.authority);
       return {allowed:!meter.blocked,reason:meter.blocked?'engine_operator_unsettled_call':null};}
     // No job may still have a durable authority/claim after an ambiguous creation. Never guess that it is unpaid.
@@ -90,7 +103,8 @@ export async function decideEngineInfrastructure(db:PrismaClient,orderId:string,
         for(const recovery of current.recoveries)await tx.wizardSession.update({where:{sessionId:recovery.sessionId},data:{data:{
           ...(recovery.data as any),attempts:0,nextAt:0,recoveredBy:actorId,recoveredAt:decidedAt}}});
         if(current.checkpoint&&current.job){
-          const cp=current.checkpoint;cp.phase=cp.recovery?.resumePhase??(cp.outputs.materialized_book?'accept':cp.outputs.native_book?'materialize':cp.outputs.prepared_source?'native':'story');
+          const cp=current.checkpoint;cp.phase=resume.acceptanceOnly ? 'accept' :
+            cp.recovery?.resumePhase??(cp.outputs.materialized_book?'accept':cp.outputs.native_book?'materialize':cp.outputs.prepared_source?'native':'story');
           delete cp.recovery;cp.progressAt=Date.parse(decidedAt);
           await tx.generationJob.update({where:{orderId},data:{status:'running',currentStage:cp.waiting?'engine_site_long':`engine_site_${cp.phase}`,
             lockedBy:null,leaseExpiresAt:null,retryable:true,lastError:null,pipelineCache:{engineSite:cp} as unknown as Prisma.InputJsonValue}});
@@ -117,10 +131,14 @@ async function restartResumedQaQueue(db:PrismaClient,orderId:string,epoch:number
     if(!binding||!Number.isInteger(epoch)||epoch<=0)return false;
     const job=await db.generationJob.findUnique({where:{orderId}});
     const checkpoint=job?parseEngineCheckpoint(job.pipelineCache):null;
-    if(checkpoint&&checkpoint.authority.policySha256!==binding.policySha256)return false;
-    if(!await matchesEngineQaQueuePayment(db,orderId,binding))return false;
-    const {enqueueEngineQaOrder}=await import('./qa-queue');
-    await enqueueEngineQaOrder(orderId,binding,epoch);
+    const { enqueueEngineQaOrder, enqueueSealedQaAcceptance } = await import('./qa-queue');
+    if ((checkpoint && checkpoint.authority.policySha256 !== binding.policySha256) ||
+        !await matchesEngineQaQueuePayment(db, orderId, binding)) {
+      if (!await mayAcceptSealedQaBook(db, orderId)) return false;
+      await enqueueSealedQaAcceptance(orderId, binding, epoch);
+    } else {
+      await enqueueEngineQaOrder(orderId, binding, epoch);
+    }
     return true;
   } catch { return false; }
 }

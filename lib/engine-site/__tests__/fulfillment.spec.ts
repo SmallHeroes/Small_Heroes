@@ -121,16 +121,19 @@ describe('page-delivery-ladder/v1 reaches the customer through the real material
   }, 180_000);
 });
 
-async function seedArchive(s: Awaited<ReturnType<typeof setup>>) {
-  for (const name of s.objects.keys()) {
-    await s.db.$executeRaw`INSERT INTO storage.objects (bucket_id, name, id, version)
-      VALUES ('engine-site-private', ${name}, ${name}, 'generation_1')`;
-  }
+function seedArchive(s: Awaited<ReturnType<typeof setup>>) {
+  const versions = new Map([...s.objects].map(([name, bytes]) =>
+    [name, { name, size: bytes.length, id: name, version: 'generation_1', updated: 'test_time', etag: canonicalHash(name) }]));
+  s.storage.archiveGenerations = async keys => keys.flatMap(key => {
+    const entry = versions.get(key);
+    return entry ? [entry] : [];
+  });
+  return versions;
 }
 describe('resumable delivery admission', () => {
   it('resumes media and archive checks after each bounded invocation and publishes once', async () => {
     const s = await setup();
-    await seedArchive(s);
+    seedArchive(s);
     const receipts = () => s.db.atomicOperationReceipt.findMany({ where: { kind: 'engine_site_acceptance_checkpoint_v1' } });
     const decode = vi.fn(async () => 1);
     const reads = vi.spyOn(s.storage, 'read');
@@ -164,14 +167,14 @@ describe('resumable delivery admission', () => {
 
   it('never reuses a byte or media proof after the storage generation changed', async () => {
     const s = await setup();
-    await seedArchive(s);
+    const generations = seedArchive(s);
     let started = false;
     expect(await reconcileEngineBook(s.db, 'synthetic_order', {
       ...s.ports, acceptanceBudgetMs: 1, now: () => started ? 2 : (started = true, 0),
     })).toEqual({ status: 'acceptance_pending' });
     const cover = await loadEnginePrivateAsset(s.db, s.c.book.pages[0].image.assetId);
     s.objects.set(cover.key, Buffer.from('changed after the first invocation'));
-    await s.db.$executeRaw`UPDATE storage.objects SET version='generation_2' WHERE name=${cover.key}`;
+    generations.get(cover.key)!.version = 'generation_2';
     expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, acceptanceBudgetMs: 180_000 })).toMatchObject({ status: 'failed' });
     expect(await s.db.deliveryOutbox.findMany()).toEqual([]);
   }, 40_000);
@@ -273,7 +276,7 @@ describe('personal automatic path + audited launch gate + existing readiness/out
     const off = await changeEngineLaunchPolicy(s.db, { expectedPolicySha256: policyDigest(p), idempotencyKey: 'q6_off_cron', mode: 'off', reason: 'Synthetic' }, 'synthetic_guy');
     await s.reconcile(); expect((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.status).toBe('done');
     await changeEngineLaunchPolicy(s.db, { expectedPolicySha256: policyDigest(off), idempotencyKey: 'q6_required_cron', mode: 'required', reason: 'Synthetic' }, 'synthetic_guy');
-    await seedArchive(s);
+    seedArchive(s);
     entry.db = s.db; entry.storage = s.storage;
     vi.stubEnv('CRON_SECRET', 'SYNTHETIC_CRON'); vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://app.example.invalid');
     const { GET } = await import('@/app/api/engine-site/v1/cron/reconcile/route');
