@@ -36,13 +36,14 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
   frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
   pageDelivery?: typeof PAGE_DELIVERY_LADDER; pageEvidence?: typeof PAGE_EVIDENCE_RECOVERY; companionScaleUnconfigured?: true;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold},
-  terminalRender=false,resumePages?:Partial<Record<number,SavedPage>>,spentReviewReasks=0){
+  terminalRender=false,resumePages?:Partial<Record<number,SavedPage>>,spentReviewReasks=0,
+  verifiedReadmissionPrefix?:Readonly<Partial<Record<number,SavedPage>>>){
   const pages=[...args.pages],allowed=new Set(nativePageProofSteps(pages,attempts,options.reviewReask===true)),used=new Set<string>();
   if(options.exhaustedFrameEdit)for(const suffix of ['','_qa','_identity'])allowed.add('page_'+options.exhaustedFrameEdit.page+'_'+(attempts+(options.exhaustedFrameEdit.redraw?1:0))+suffix);
   if (options.coverContinuation) for (const suffix of ['', '_qa', '_identity']) allowed.add('page_0_2' + suffix);
   // page-delivery-ladder/v1: one safe redraw per page, in the third slot at most (its review keeps the one book-wide re-ask allowance).
   if (options.pageDelivery) for (const page of pages) for (const suffix of ['', '_qa', '_qa2', '_identity']) allowed.add(`page_${page}_${attempts}${suffix}`);
-  let failed=false,failure:unknown,reasks=Object.values(resumePages??{}).reduce(
+  let failed=false,failure:unknown,reasks=Object.values(verifiedReadmissionPrefix ?? resumePages ?? {}).reduce(
     (n,p)=>n+(p?.attempts.filter(a=>a.reviewReask!==undefined).length??0),
     spentReviewReasks + Number(!!options.landmarkReviewContinuation) + Number(!!options.frameReviewContinuation));
   if(reasks>NATIVE_BOOK_REVIEW_REASKS)fail('audition_call_limit');
@@ -68,6 +69,7 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
   const { savedPageRecovery, pageRedraw, ...auditionOptions } = options;
   if (pageRedraw !== undefined && (pageRedraw !== PAGE_REDRAW_RECOVERY || !savedPageRecovery)) fail('page_proof_scope');
   return illustrateReviewedAudition({...args,check,pages,...auditionOptions,pageAttempts:attempts,
+    ...(verifiedReadmissionPrefix ? { verifiedReadmissionPrefix } : {}),
     ...(savedPageRecovery ? { savedPageRecovery: { version: savedPageRecovery, canReask: () => reasks < NATIVE_BOOK_REVIEW_REASKS,
       ...(pageRedraw ? { redraw: pageRedraw } : {}) } } : {}),
     ...(resumePages?{resume:{designs:{policy:reviewedAuditionPolicy(undefined,true,LANDMARK_COVERAGE_TOPOLOGY_VERSION,true),designs:auditionSheetDesigns(args.book,args.texts)},
@@ -90,6 +92,7 @@ export async function runNativePageProofFrames(args:Input){
 /** The whole native book: the fixed cover + 8 frames, no sample stop, the engine's bounded correction ceiling per frame, and one
  *  identical re-ask of an unusable review answer per image (a structural slip in one answer is not a reason to end a whole book). */
 export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Record<number,SavedPage>>;
+  verifiedReadmissionPrefix?:Readonly<Partial<Record<number,SavedPage>>>;
   materialFunctionPolicy?:MaterialFunctionPolicy;
   pictureBookReview?:PictureBookReview;spentReviewReasks?:number;replayAttempts?:Readonly<Partial<Record<number,number>>>;
   exhaustedFrameEdit?:ExhaustedFrameEdit;usedCurrentCorrection?:(page:number,attempt:number)=>boolean;
@@ -106,12 +109,14 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   replayLandmarkFrames?: true;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold }){
   if(!args)fail('page_proof_scope');
-  const {resumePages,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,pageDelivery,pageEvidence,companionScaleUnconfigured,replayLandmarkFrames,...base}=args;
+  const {resumePages,verifiedReadmissionPrefix,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,pageDelivery,pageEvidence,companionScaleUnconfigured,replayLandmarkFrames,...base}=args;
   if (companionScaleUnconfigured !== undefined && companionScaleUnconfigured !== true) fail('page_proof_scope');
   if (pageEvidence !== undefined && (pageEvidence !== PAGE_EVIDENCE_RECOVERY || pageDelivery !== PAGE_DELIVERY_LADDER)) fail('page_proof_scope');
   if (pageDelivery !== undefined && (pageDelivery !== PAGE_DELIVERY_LADDER || pageRedraw !== PAGE_REDRAW_RECOVERY || frameSweep || coverContinuation ||
       landmarkReviewContinuation || frameReviewContinuation || replayLandmarkFrames || resumePages))
     fail('page_proof_scope');
+  if (verifiedReadmissionPrefix && (!pageDelivery || resumePages || replayAttempts || exhaustedFrameEdit || coverContinuation ||
+      landmarkReviewContinuation || frameReviewContinuation || frameSweep)) fail('page_proof_scope');
   if (frameContinuityDraw !== undefined && (frameContinuityDraw !== FRAME_CONTINUITY_DRAW || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
     fail('page_proof_scope');
   if (reviewCalibration !== undefined && (reviewCalibration !== REVIEW_CALIBRATION || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
@@ -158,7 +163,7 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
     ...(pageRedraw?{pageRedraw}:{}), coverCameraRecovery, coverContinuation, landmarkReviewCatalogue, landmarkReviewContinuation, frameReviewContinuation, frameSweep,
     ...(frameContinuityDraw?{frameContinuityDraw}:{}), ...(reviewCalibration?{reviewCalibration}:{}), ...(reviewErrorRecovery?{reviewErrorRecovery}:{}),
     ...(pageDelivery?{pageDelivery}:{}), ...(pageEvidence?{pageEvidence}:{}), ...(companionScaleUnconfigured?{companionScaleUnconfigured}:{})},true,
-    resumePages,spentReviewReasks);
+    resumePages,spentReviewReasks,verifiedReadmissionPrefix);
 }
 /**
  * native-cde-book/v2: the whole book with scene-preservation/v1 (same frames, attempts, latch, re-ask fence and allowlist as v1). Its input

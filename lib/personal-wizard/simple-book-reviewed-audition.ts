@@ -1752,6 +1752,8 @@ export async function illustrateReviewedAudition(args: {
    * Completed sheets/pages of an interrupted run. Reused only when their recomputed context, selection and status still bind.
    * `interrupted` (RSM-1): the closed paid attempts of an image that has no saved record; its next attempt continues after them.
    */
+  /** Only for provider-denied readmission. Each retained frame was fully replayed and compared with its recorded evidence. */
+  verifiedReadmissionPrefix?: Readonly<Partial<Record<number, SavedPage>>>;
   resume?: { designs: unknown; sheets: Partial<Record<'entities' | 'locations', SavedSheet>>; pages: Partial<Record<number, SavedPage>>; stepPrefix: string;
     /** Service checkpoint mode, not spend authority. Same stable paid slots; the order host owns claims/leases and raw byte proofs. */
     durable?: { version: 'native-order-checkpoint/v1'; requestId: string; storyboardDigest: string };
@@ -1895,13 +1897,17 @@ export async function illustrateReviewedAudition(args: {
       sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
     fail('audition_review_error_recovery_scope');
   // The ladder replaces only the ordinary page park; every QA operator continuation keeps its own park-and-resume contract.
-  // Codex F10: it never resumes saved page records. A host re-entry re-derives every page from its settled receipts (no provider call),
-  // so the attempts, their measurements, order, stop reason and the ladder decision are re-derived, never read from a saved copy.
+  // Codex F10: ordinary host re-entry re-derives every ladder decision from its settled receipts. Provider-denied readmission
+  // has a separate prefix of frames already re-derived and compared against the same sealed evidence.
   const ladder = args.pageDelivery;
   if (ladder !== undefined && (ladder !== PAGE_DELIVERY_LADDER || !args.pageRetryPolicy || args.savedPageRecovery?.redraw !== PAGE_REDRAW_RECOVERY ||
       args.coverContinuation || args.landmarkReviewContinuation || args.frameReviewContinuation || args.resume ||
       sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
     fail('audition_page_delivery_scope');
+  const verifiedPrefix = args.verifiedReadmissionPrefix;
+  if (verifiedPrefix && (!ladder || !Object.keys(verifiedPrefix).length || Object.keys(verifiedPrefix).length > 9 || args.resume || args.sample ||
+      Object.entries(verifiedPrefix).some(([key, page], index) => Number(key) !== index || !page || page.pageNumber !== index)))
+    fail('audition_readmission_prefix_scope');
   const evidence = args.pageEvidence;
   if (evidence !== undefined && (evidence !== PAGE_EVIDENCE_RECOVERY || !ladder || args.reviewReask !== true))
     fail('audition_page_evidence_scope');
@@ -2443,6 +2449,15 @@ export async function illustrateReviewedAudition(args: {
         ...(diagnoses.length ? { recovery: { version: STAGE_RECOVERY_VERSION, diagnoses } } : {}) };
       pages.push(effective); args.save(`page_${pageNumber}_anatomy`, effective);
       if (effective.status !== 'qa_supported') { heldSample = true; break; }
+      continue;
+    }
+    const verified = verifiedPrefix?.[pageNumber];
+    if (verified) {
+      if (verified.contextSha !== contextSha || canonicalJson(verified.requirementIds) !== canonicalJson(checks.requirementIds) ||
+          verified.status !== attemptStatus('page', verified.chosen) ||
+          (verified.delivery ? verified.delivery.version !== ladder || !pageDeliverable(verified.chosen) : verified.status !== 'qa_supported'))
+        fail('audition_readmission_prefix_binding');
+      pages.push(verified);
       continue;
     }
     const prior = resumed('page', args.resume?.pages[pageNumber], contextSha, checks.requirementIds, checks.uniqueLandmarks, topology, context);

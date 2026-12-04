@@ -160,6 +160,8 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
   /** Detached raw-replay observation only; cannot supply or modify sheet approval. */
   observeReferenceSheet?:(value:EngineNativeSheetObservation)=>void;
   observeNativePage?:(value:SavedPage)=>void;
+  /** Readmission only: borrow a prefix whose full native replay already matches the private saved frames. */
+  hasVerifiedNativeFrame?:(frame:number)=>boolean;
   /** Recorded-evidence readmission reconstructs the carried prefix using its original paid wires. */
   replayLandmarkFrames?: true;
   materialize?: (runtime: EngineRuntime) => Promise<void>; accept?: (runtime: EngineRuntime) => Promise<void> }): EngineRecipe {
@@ -604,8 +606,23 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         engineSiteFail('engine_qa_frame_sweep_hold_changed');
       const saved: Record<string, unknown> = {};
       const resumePages: Partial<Record<number, SavedPage>> = {};
-      // page-delivery-ladder/v1 (Codex F10): no saved page record is resumed. Every page is re-derived from its settled receipts (the
-      // runtime answers each settled call without a provider request), and its checkpoint save must equal the stored native_page_N.
+      const verifiedReadmissionPrefix: Partial<Record<number, SavedPage>> = {};
+      if (args.hasVerifiedNativeFrame && authority.pageDeliveryPolicy) {
+        for (const n of NATIVE_BOOK_FRAMES) {
+          if (!args.hasVerifiedNativeFrame(n)) break;
+          const prior = await runtime.load(`native_page_${n}`) as SavedPage | null;
+          if (!prior || prior.pageNumber !== n || (prior.status !== 'qa_supported' && !prior.delivery))
+            engineSiteFail('engine_readmission_native_prefix_changed');
+          const step = prior.chosen.candidate.imageName.replace(/\.png$/, '');
+          const result = await runtime.result(step);
+          const image = z.object({ b64: z.string(), imageSha: z.literal(prior.chosen.candidate.imageSha) }).parse(result.output);
+          put(prior.chosen.candidate, Buffer.from(image.b64, 'base64'));
+          verifiedReadmissionPrefix[n] = prior;
+          saved[`page_${n}`] = prior;
+        }
+      }
+      // The ladder never restores an ordinary saved page. Its provider-denied readmission can only borrow the separately verified
+      // prefix above. Every other frame is reproduced from settled receipts and compared with its saved native_page_N.
       for (const n of spentReviewReasks || authority.pageDeliveryPolicy ? [] : NATIVE_BOOK_FRAMES) {
         const prior = await runtime.load(`native_page_${n}`) as SavedPage | null;
         if (!prior) break;
@@ -651,6 +668,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(replayAttempts?{replayAttempts}:{}),
         ...(recovery?{exhaustedFrameEdit:recovery.edit,usedCurrentCorrection:recovery.usedCurrentCorrection}:{}),
         ...(Object.keys(resumePages).length ? { resumePages } : {}),
+        ...(Object.keys(verifiedReadmissionPrefix).length ? { verifiedReadmissionPrefix } : {}),
         check: runtime.check, render: (step, prompt, refs, mode, roles) => {
           if (!['book_identity', 'book_design', 'book_scene_edit'].includes(mode) &&
               !(mode === 'book_identity_continuity' && authority.frameContinuityDrawPolicy)) engineSiteFail('engine_native_v2_not_enabled');

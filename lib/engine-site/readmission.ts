@@ -135,6 +135,8 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       if (name === 'native_page_0' && cover) return null;
       // Reconstruct the carried prefix and the recovered frame from their exact archived wires, including the cover's recheck.
       if (landmark && /^native_page_[0-8]$/.test(name)) return null;
+      const provedNative = /^native_page_([0-8])$/.exec(name);
+      if (provedNative && checkpoint.authority.pageDeliveryPolicy && progress?.has(`native-frame-${provedNative[1]}`)) return load(name);
       // Reconstruct the recovered review from both receipts, starting at the first frame that used a re-ask.
       const frame = checkpoint.authority.savedPageRecoveryPolicy && /^native_page_([0-8])$/.exec(name);
       if (frame && [0, 1].some(attempt => checkpoint.calls[`page_${frame[1]}_${attempt}_qa2`])) return null;
@@ -187,6 +189,11 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
         if (prior === null) engineSiteFail('engine_readmission_source_missing');
         await progress?.save('preparation');
       }
+      const provedNative = /^native_page_([0-8])$/.exec(name);
+      if (provedNative && checkpoint.authority.pageDeliveryPolicy) {
+        if (prior === null) engineSiteFail('engine_readmission_native_prefix_changed');
+        await progress?.save(`native-frame-${provedNative[1]}`);
+      }
       if (name === HOSTED_LOCATIONS_REPAIR_PARENT && prior === null) engineSiteFail('engine_readmission_locations_parent_missing');
       // A re-derived frame decision must match its recorded decision; under page-redraw-recovery an unrecorded one fails too.
       if (/^page_retry_[0-8]$/.test(name) && prior === null &&
@@ -202,6 +209,7 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
     await createEngineNativeRecipe({ db, storage, snapshot: context.snapshot,initialPreparation,childBindingPreparation,locationsRepairPreparation,locationsV2RepairPreparation,
     ...(entitiesContinuation&&entitiesContinuation.boundary!=='entities'?{currentLocationsRepair:entitiesContinuation}:{}),
     ...(landmark ? { replayLandmarkFrames: true as const } : {}),
+      ...(progress ? { hasVerifiedNativeFrame: (frame: number) => progress.has(`native-frame-${frame}`) } : {}),
       ports: { fetch: denied, openAIKey: denied, anthropicKey: denied, image: denied } })(runtime);
   }
   if (!final || final.length !== 9 || final.some((page, index) => page.pageNumber !== index)) engineSiteFail('engine_readmission_incomplete');

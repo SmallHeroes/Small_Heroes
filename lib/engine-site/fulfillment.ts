@@ -199,7 +199,7 @@ async function acceptanceSnapshot(tx: Tx, c: EngineReaderContext, ids: readonly 
   const versions = await tx.$queryRaw<Array<{ name: string; id: string; version: string | null; updated: string | null }>>`
     SELECT name, id::text, version::text, updated_at::text AS updated
     FROM storage.objects WHERE bucket_id=${ENGINE_PRIVATE_BUCKET} AND name=ANY(${keys}::text[])
-    ORDER BY name
+    ORDER BY name FOR SHARE
   `;
   if (versions.length !== keys.length || versions.some(row => !row.id || !row.version || !row.updated))
     engineSiteFail('engine_readmission_asset_changed');
@@ -238,7 +238,11 @@ async function resumableAutomatic(db: PrismaClient, c: EngineReaderContext, port
       validateReplay: async (_tx, previous) => {
         if (canonicalHash(previous) !== canonicalHash(value)) engineSiteFail('engine_readmission_progress_changed');
       },
-      run: async () => value,
+      run: async tx => {
+        await tx.generationJob.updateMany({ where: { orderId: c.order.id, currentStage: 'engine_site_accept' },
+          data: { updatedAt: new Date() } });
+        return value;
+      },
     });
     completed.add(step);
     if (now() >= stopAt) throw new AcceptanceTimeSliceEnded();

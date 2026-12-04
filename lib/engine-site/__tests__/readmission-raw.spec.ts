@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import { canonicalHash } from '@/lib/canonical-json';
 import { QUALITY_CATEGORIES } from '@/lib/local-preview-quality';
 import { assessAuditionReview } from '@/lib/personal-wizard/simple-book-reviewed-audition';
-import { PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { ENGINE_CURRENT_CUSTOMER_V9 } from '../current-engine-policy';
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from '../story-comparison-retry-policy';
@@ -52,14 +52,16 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
   narrationFailure?: { page: number; retried: boolean; status?: number; receipt?: 'other_wire' | 'malformed' | TransientReceiptVariant;
     retryReceipt?: SuccessReceiptVariant }, savedSuccess?: { page: number; receipt: SuccessReceiptVariant },
   /** Codex F9: page 2 = a reviewed first drawing, an unreviewed second drawing (identical or changed bytes), and a reviewed chosen third. */
-  page2?: 'unchanged_second' | 'changed_second' | 'cover_reference_second' | 'cover_unrelated_second', currentEngine?: true) {
+  page2?: 'unchanged_second' | 'changed_second' | 'cover_reference_second' | 'cover_unrelated_second', currentEngine?: true | 'ladder') {
   const cover = page2 === 'cover_reference_second' || page2 === 'cover_unrelated_second';
   const companionPng = Buffer.from('synthetic companion reference bytes'), companionSha = assetBytesSha256(companionPng);
   const policy = JSON.parse(syntheticEngineActivationEnv().ENGINE_SITE_SPEND_POLICY!);
+  if (currentEngine === 'ladder') policy.qaWorkerDispatch = 'vercel-qa-queue/v1';
   if (cutoff || narrationFailure || currentEngine) policy.engineProfile = { version: ENGINE_CURRENT_CUSTOMER_V9, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
     imageModelPolicy: { version: ENGINE_IMAGE26_POLICY, model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
     storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1, storyComparisonOutputRetryPolicy: STORY_COMPARISON_OUTPUT_RETRY_POLICY,
-    ...(narrationFailure ? { narrationRetryPolicy: NARRATION_RETRY_POLICY } : {}) };
+    ...(narrationFailure ? { narrationRetryPolicy: NARRATION_RETRY_POLICY } : {}),
+    ...(currentEngine === 'ladder' ? { pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY, pageDeliveryPolicy: PAGE_DELIVERY_LADDER } : {}) };
   const s = await engineTestDb(); stores.push(s); await startEnginePersonalJob(s.db, 'synthetic_order', policy);
   const cp = parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache);
   const objects = new Map<string, Buffer>(), storage = { put: async (k: string,b: Buffer) => { objects.set(k,b); }, read: async (k: string) => objects.get(k)!, sign: async () => '' };
@@ -170,11 +172,15 @@ async function fixture(blocked: boolean | 'citation', whitespace: boolean, cutof
 }
 describe('checkpointed raw evidence replay', () => {
   it('resumes a fresh invocation from the verified producer and page prefix', async () => {
-    const s = await fixture(false, false);
+    const s = await fixture(false, false, undefined, undefined, undefined, undefined, 'ladder');
     const pause = new Error('synthetic timeout');
     const completed = new Set<string>();
+    const previous = s.jsonRecords.get(s.cp.outputs.native_book).pages[0];
+    s.cp.outputs.native_page_0 = await s.save(previous);
     const producerRuns = vi.fn(async r => {
-      await r.save('prepared_source', s.jsonRecords.get(s.cp.outputs.prepared_source));
+      if (!completed.has('preparation')) await r.save('prepared_source', s.jsonRecords.get(s.cp.outputs.prepared_source));
+      if (!completed.has('native-frame-0')) await r.save('native_page_0', previous);
+      else expect(await r.load('native_page_0')).toEqual(previous);
     });
     producer.observe = producerRuns;
     const result = vi.fn(async (step: string) => s.resultRecords.get(step)!);
@@ -186,14 +192,17 @@ describe('checkpointed raw evidence replay', () => {
       } } };
     await expect(replayEngineRecordedBook(s.context, evidence)).rejects.toBe(pause);
     expect([...completed]).toEqual(['preparation']);
+    stop = 'native-frame-0';
+    await expect(replayEngineRecordedBook(s.context, evidence)).rejects.toBe(pause);
+    expect([...completed]).toEqual(['preparation', 'native-frame-0']);
     stop = 'page-0';
     await expect(replayEngineRecordedBook(s.context, evidence)).rejects.toBe(pause);
-    expect([...completed]).toEqual(['preparation', 'native', 'page-0']);
-    expect(producerRuns).toHaveBeenCalledTimes(2);
+    expect([...completed]).toEqual(['preparation', 'native-frame-0', 'native', 'page-0']);
+    expect(producerRuns).toHaveBeenCalledTimes(3);
     result.mockClear();
     stop = '';
     await expect(replayEngineRecordedBook(s.context, evidence)).resolves.toHaveLength(9);
-    expect(producerRuns).toHaveBeenCalledTimes(2);
+    expect(producerRuns).toHaveBeenCalledTimes(3);
     expect(result.mock.calls.every(([step]) => !/^page_0_|^narration_0$/.test(step))).toBe(true);
     expect(completed.has('page-8')).toBe(true);
   }, 90_000);

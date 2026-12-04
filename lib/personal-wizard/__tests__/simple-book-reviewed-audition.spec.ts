@@ -4124,6 +4124,27 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         .toBe('page_proof_scope');
     });
 
+    it('readmission reuses only the proved prefix after a hard cut and reconstructs exactly the remaining frames', async () => {
+      const baseline = await run(story);
+      const interrupted = await run(input => ({
+        ...story(input),
+        save: async (name: string, value: unknown) => {
+          await input.save(name, value);
+          if (name === 'page_2') throw Error('synthetic_native_process_cut');
+        },
+      }));
+      expect(interrupted.error).toBe('synthetic_native_process_cut');
+      expect(interrupted.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1']);
+      const prefix = Object.fromEntries([0, 1, 2].map(n => [n, interrupted.h.saved.get('page_' + n) as SavedPage]));
+      const resumed = await run(() => ({ verifiedReadmissionPrefix: prefix }));
+      expect(resumed.error).toBeNull();
+      expect(resumed.drawn).toEqual(rest);
+      expect(resumed.model).toEqual(baseline.model);
+      const wrong = await run(() => ({ verifiedReadmissionPrefix: { ...prefix, 2: { ...prefix[2], contextSha: 'f'.repeat(64) } } }));
+      expect(wrong.error).toBe('audition_readmission_prefix_binding');
+      expect(wrong.drawn).toEqual([]);
+    });
+
     it('requires page redraw and never composes with a QA continuation', async () => {
       for (const options of [{ ...ladderOptions, pageRedraw: undefined }, { ...ladderOptions, pageDelivery: 'page-delivery-ladder/v0' }]) {
         const y = await run(() => ({}), options);
