@@ -15,7 +15,8 @@ import { CHILD_ANCHOR_TECHNIQUE_MANIFEST, CHILD_ANCHOR_MANIFEST_SHA256, CHILD_AN
 import { deriveExistingChildAppearance } from '../existing-child-appearance';
 import { preparePersonalStoryboard, prepareCurrentPersonalStoryboard, compilePersonalStoryboard, storyboardInstructions, storyboardReviewDisposition } from '../storyboard';
 import { STORYBOARD_BOUND_REPAIR_VERSION, BOUND_REPAIR_FRAME_PROPS_RULE } from '../storyboard-repair';
-import { boundRepairScope, boundRepairChangeScope, assertBoundRepairScope, namesObject } from '../storyboard-bound-repair-scope';
+import { boundRepairScope, boundRepairChangeScope, assertBoundRepairScope, namesObject, namedObjects } from '../storyboard-bound-repair-scope';
+import { runSimpleStoryboardDiagnostic } from '../simple-storyboard-diagnostic';
 import { storyboardImpactDisposition, localizedFindingPage, localizedMinorIssue, LOCALIZED_FINDING_REVIEW_ADDENDUM } from '../storyboard-review-impact';
 import { severityMaterial } from '../storyboard-calibration';
 import { claimBasisSectionsView } from '../storyboard-claim-basis';
@@ -208,6 +209,43 @@ describe('A: the bound repair may restate only the named prop of the same frame'
     const onlyState = structuredClone(parent); ribbon(onlyState).state = 'held high';
     expect(() => assertBoundRepairScope(scope(true), parent, onlyState)).toThrow('personal_storyboard_bound_repair_target_unchanged');
   });
+  it('Codex OMER-A1: only a whole-object mention binds; a substring, a shared descriptor or a shared head never does', async () => {
+    // Genuine mentions: the full id as a phrase (plural allowed), or a distinctive head word.
+    expect(namedObjects('The cap blew off her head.', ['cap'])).toEqual(['cap']);
+    expect(namedObjects('both caps are loose', ['cap'])).toEqual(['cap']);
+    expect(namedObjects('the red_ribbon is loose; the red ribbon again', ['red_ribbon'])).toEqual(['red_ribbon']);
+    // Incidental substrings are not mentions.
+    expect(namedObjects('The landscape should capture the far hill.', ['cap'])).toEqual([]);
+    expect(namedObjects('that view is too wide', ['hat'])).toEqual([]);
+    expect(namedObjects('a hatchet and a recap', ['hat', 'cap'])).toEqual([]);
+    // Two on-frame props sharing a descriptor: the descriptor names neither; each distinctive head or full phrase names only its own.
+    const shared = ['red_ribbon', 'red_balloon'];
+    expect(namedObjects('the red sky is too dark', shared)).toEqual([]);
+    expect(namedObjects('the red one is loose', shared)).toEqual([]);
+    expect(namedObjects('the ribbon is loose', shared)).toEqual(['red_ribbon']);
+    expect(namedObjects('the red balloon is loose', shared)).toEqual(['red_balloon']);
+    // Two props sharing a head: the head alone names neither; the full phrase names its own.
+    expect(namedObjects('the kite is too high', ['red_kite', 'blue_kite'])).toEqual([]);
+    expect(namedObjects('the blue kite is too high', ['red_kite', 'blue_kite'])).toEqual(['blue_kite']);
+    // The longest phrase wins ("hat box" is hat_box, not hat); a known object elsewhere in the book also competes for a head word.
+    expect(namedObjects('the hat box is open', ['hat', 'hat_box'])).toEqual(['hat_box']);
+    expect(namedObjects('the hat is open', ['hat', 'hat_box'])).toEqual(['hat']);
+    expect(namedObjects('the ribbon is loose', ['red_ribbon'], ['red_ribbon', 'ribbon_spool'])).toEqual([]);
+    // Codex's exact repro through the real scope: a prop identified as cap is NOT unlocked by "capture the hill", and its edit is refused.
+    const f = await replanFixture(), source = prepareBound(f), parent: any = draftOf(f, source), n = ribbonFrame(parent);
+    parent.plan.pages[n].props = [...parent.plan.pages[n].props, { id: 'cap', state: 'held by child' }];
+    const held = [{ reason: 'blocking_impact', observation: 'A wide landscape view that should capture the hill.',
+      issues: [{ ref: `p${n}:composition`, note: 'The landscape should capture the far hill.' }] }];
+    const scope = boundRepairScope(held, parent, { frameProps: true });
+    expect(boundRepairChangeScope(scope).flatMap(t => t.may).some(p => p.includes('props'))).toBe(false);
+    const edit = structuredClone(parent); edit.plan.pages[n].composition = 'Revised angle';
+    expect(() => assertBoundRepairScope(scope, parent, edit)).not.toThrow();
+    edit.plan.pages[n].props.find((p: any) => p.id === 'cap').state = 'dropped by the path';
+    expect(() => assertBoundRepairScope(scope, parent, edit)).toThrow('personal_storyboard_bound_repair_scope');
+    // The same frame with a genuine mention of the cap unlocks exactly its state.
+    const named = boundRepairScope([{ ...held[0], issues: [{ ref: `p${n}:composition`, note: 'The cap is drawn on the grass while she still wears it.' }] }], parent, { frameProps: true });
+    expect(boundRepairChangeScope(named).flatMap(t => t.may).filter(p => p.includes('props'))).toEqual([`plan.pages[${n}].props[id=cap].{state}`]);
+  });
   it('the planner rule says to keep an already-agreeing state and is added only with the policy', () => {
     expect(BOUND_REPAIR_FRAME_PROPS_RULE).toMatch(/keep it as it is when it already agrees/);
     expect(BOUND_REPAIR_FRAME_PROPS_RULE).not.toMatch(/refused before review/);
@@ -290,5 +328,63 @@ describe('end to end through the real compiler and review gate (calibrated, boun
       if (localized) expect(compilePersonalStoryboard(source, candidate).repair).toEqual({ version: 'storyboard-repair/v1', parentStoryboardDigest: bound.storyboardDigest });
       else expect(() => compilePersonalStoryboard(source, candidate)).toThrow('personal_storyboard_bound_repair_scope');
     }
+  });
+  it('pre-review limit (Codex): the scope admits a half-repair, which reaches the existing repair review and, held there, prepares no frame (stub ports)', async () => {
+    const r = await replanFixture(), L1 = { localizedFinding: L };
+    const STALE = 'Released and loose above the hill.';
+    const current = (repair?: unknown, existing?: unknown) => {
+      const rest: unknown[] = Array(17).fill(undefined); rest[0] = true; rest[5] = repair; rest[6] = true; rest[8] = true; rest[9] = true; rest[10] = true; rest[11] = true;
+      rest[15] = L1; rest[16] = existing;
+      return prepareCurrentPersonalStoryboard(...([r.request, r.writerResult, r.options, true, ...rest] as unknown as Parameters<typeof prepareCurrentPersonalStoryboard>));
+    };
+    const ownedDraft = (source: ReturnType<typeof current>, change?: (d: any) => void) => {
+      const frames: any[] = Array.from({ length: r.draft.plan.pages.length }, () => ({ requirements: [], depicted: null, staging: [] }));
+      const d: any = { ...structuredClone(r.draft), moments: { version: STORYBOARD_MOMENTS_VERSION, frames } };
+      d.plan.actorAppearance.child.clothing = [...clothing]; change?.(d);
+      return { ...d, selfCheck: { ...fullSelfCheck(claimBasisSectionsView(d), previewStoryEvidence(source.story).texts), visualStates: [] } };
+    };
+    const n = r.draft.plan.pages.findIndex((p: any, k: number) => k >= 1 && p.props?.some((x: any) => x.id === 'ribbon'));
+    const ribbon = (d: any) => d.plan.pages[n].props.find((p: any) => p.id === 'ribbon');
+    // The Omer shape: the held board says the ribbon is released while the text keeps it in her hand.
+    const stale = (d: any) => { ribbon(d).state = STALE; };
+    const plain = current(), accepted = compilePersonalStoryboard(plain, ownedDraft(plain, stale));
+    const existing = appearance({ requestId: accepted.requestId, sourceDigest: accepted.sourceDigest, storyboardDigest: accepted.storyboardDigest });
+    const boundSource = current(undefined, existing), parentDraft = ownedDraft(boundSource, stale), bound = compilePersonalStoryboard(boundSource, parentDraft);
+    const heldReview = reviewOf(r.f, bound, v => set(v.frames[n].checks[0], 'contradiction', [cal('continuity', `p${n}:composition`, 'contradiction', '', 'the ribbon is drawn loose while the text keeps it in her hand')]));
+    const repair = { parentStoryboardDigest: bound.storyboardDigest, draft: structuredClone(parentDraft), review: heldReview, binding: STORYBOARD_BOUND_REPAIR_VERSION };
+    const source = current(repair, existing);
+    const direction = (d: any) => { d.plan.pages[n].composition += ' The ribbon stays in her hand.'; };
+    // The half-repair: the direction corrected, the named prop's state left contradicting it (also a paraphrase that keeps it released).
+    const half = ownedDraft(source, d => { stale(d); direction(d); });
+    const paraphrase = ownedDraft(source, d => { stale(d); direction(d); ribbon(d).state = 'Let go, loose in the air above the hill.'; });
+    const coherent = ownedDraft(source, d => { stale(d); direction(d); ribbon(d).state = 'Held in her hand, lifted by the wind.'; });
+    // Structure cannot tell them apart: a prop state is free text with no typed relation to compare, so all three compile (the documented limit).
+    for (const c of [half, paraphrase, coherent]) expect(compilePersonalStoryboard(source, c).repair?.parentStoryboardDigest).toBe(bound.storyboardDigest);
+    // Stub ports: the planner returns the candidate; the stub reviewer reads the candidate's own review input and holds a contradiction it shows.
+    const run = async (candidate: unknown) => {
+      const seen: { stage: string; input?: string }[] = [];
+      const out = await runSimpleStoryboardDiagnostic({ request: r.request, writerResult: r.writerResult, options: r.options, signal: new AbortController().signal,
+        actorOwnedAppearance: true, momentContract: true, drawnInstantContract: true, selfCheckContract: true, reviewImpactPolicy: true, claimBasisContract: true,
+        calibrationContract: true, engineContinuity: L1, existingChildAppearance: existing, repair: repair as any,
+        generate: async (call: any) => {
+          seen.push({ stage: call.stage, ...(call.stage === 'review' ? { input: call.input } : {}) });
+          if (call.stage === 'storyboard') return structuredClone(candidate);
+          const ctx = call.context, released = /released|let go/i.test(JSON.stringify(JSON.parse(call.input)?.plan?.pages?.[n]?.props ?? []));
+          return reviewOf(r.f, ctx, released ? v => set(v.frames[n].checks[0], 'contradiction',
+            [cal('continuity', `p${n}:composition`, 'contradiction', '', 'the composition keeps the ribbon in her hand while its state says it is released')]) : undefined);
+        } } as any);
+      return { stages: seen.map(s => s.stage), reviewInput: seen.find(s => s.stage === 'review')?.input ?? '', status: out.status, frames: out.framePackets.length };
+    };
+    for (const candidate of [half, paraphrase]) {
+      const got = await run(candidate);
+      // It reaches the ONE existing repair review (no new step, no extra call), the reviewer sees the contradicting state, and no frame is prepared.
+      expect(got.stages).toEqual(['storyboard', 'review']);
+      expect(got.reviewInput).toContain(ribbon(candidate).state);
+      expect({ status: got.status, frames: got.frames }).toEqual({ status: 'held_contradiction', frames: 0 });
+    }
+    const good = await run(coherent);
+    expect(good.stages).toEqual(['storyboard', 'review']);
+    expect(good.status).toBe('review_supported');
+    expect(good.frames).toBeGreaterThan(0);
   });
 });

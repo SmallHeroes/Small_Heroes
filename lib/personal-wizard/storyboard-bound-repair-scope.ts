@@ -46,20 +46,50 @@ export const boundRepairChangeScope = (scope: BoundRepairScope) => scope.targets
     (m.match ? `[${Object.keys(m.match).length ? Object.entries(m.match).map(([k, v]) => `${k}=${v}`).join(',') : '*'}]` : '') +
     (m.kind === 'entry' ? (m.fields ? `.{${m.fields.join(',')}}` : '.*') : '')) }));
 
-/** The significant words of an id (`borrowed_hat` → borrowed, hat). */
-const idWords = (id: string) => id.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length >= 3);
-/** Whether a text names an object id: the id itself, or one of its significant words as a whole word (a plural allowed). Structure only. */
-export const namesObject = (text: string, id: string) => {
-  const t = text.toLowerCase();
-  return t.includes(id.toLowerCase()) || idWords(id).some(w => new RegExp(`(^|[^a-z0-9])${w}(e?s)?([^a-z0-9]|$)`).test(t));
-};
+/** Whole lower-case word tokens (`borrowed_hat` → borrowed, hat; "capture" stays one token, never "cap"). */
+const tokens = (s: string) => s.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+/**
+ * Which of `ids` a text names as a WHOLE object (structure only, never a meaning). An object is named by its full id as a whole-word phrase
+ * (`borrowed_hat` ↔ "borrowed hat" / "borrowed_hat", the last word may be plural), or by its head word (the id's last word, three letters or more)
+ * alone when no other known object id has that word: a shared descriptor ("red" of red_ribbon/red_balloon) or a shared head ("kite" of
+ * red_kite/blue_kite) names neither. Never a substring ("capture" is not cap, "that" is not hat). The text is read left to right and the longest
+ * phrase wins ("hat box" names hat_box, not hat); a phrase two objects share names neither. `known` are the competing ids (at least `ids`).
+ */
+export function namedObjects(text: string, ids: readonly string[], known: readonly string[] = ids): string[] {
+  const all = [...new Set([...known, ...ids])], words = new Map(all.map(id => [id, tokens(id)] as const));
+  const anchors: { owner: string; t: string[] }[] = [];
+  for (const id of all) {
+    const t = words.get(id)!;
+    if (!t.length) continue;
+    anchors.push({ owner: id, t });
+    const head = t[t.length - 1];
+    if (t.length > 1 && head.length >= 3 && all.every(o => o === id || !words.get(o)!.includes(head))) anchors.push({ owner: id, t: [head] });
+  }
+  const word = (w: string, a: string, last: boolean) => w === a || last && (w === `${a}s` || w === `${a}es`);
+  const t = tokens(text), named = new Set<string>();
+  for (let i = 0; i < t.length;) {
+    let best = 0, owners = new Set<string>();
+    for (const a of anchors) if (a.t.length >= best && a.t.every((w, k) => i + k < t.length && word(t[i + k], w, k === a.t.length - 1))) {
+      if (a.t.length > best) { best = a.t.length; owners = new Set(); }
+      owners.add(a.owner);
+    }
+    if (best && owners.size === 1) named.add([...owners][0]);
+    i += best || 1;
+  }
+  return ids.filter(id => named.has(id));
+}
+/** Whether a text names the object `id` as a whole object among `known` ids (see namedObjects). */
+export const namesObject = (text: string, id: string, known: readonly string[] = [id]) => namedObjects(text, [id], known).length === 1;
 
 /**
  * `frameProps` (storyboard-localized-finding/v1 only): a frame-direction target (the frame, its composition, a stageable plan field, its drawn
  * instant or its scene relations) also unlocks the `state` of the page props of that SAME frame that the held finding itself names (in its
  * observation or an issue note; never another prop, never an id, never a new or dropped prop): the frame's direction and the state of an object
- * the finding is about describe one picture and may be corrected together. This is binding only: whether the two now agree is meaning, judged by
- * the existing repair review; a byte-identical or reworded state proves nothing either way. Absent, every scope is exactly as before.
+ * the finding is about describe one picture and may be corrected together. "Names" is a whole-object mention (namedObjects), never a substring
+ * or a shared descriptor. This is binding only: whether the two now agree is meaning (a prop state is free text, with no typed relation to
+ * compare), so a structurally admitted half-repair (a corrected direction beside a state that still contradicts it) is judged by the existing
+ * repair review, which re-reviews the whole candidate and holds it out of every frame; a byte-identical or reworded state proves nothing either
+ * way. Absent, every scope is exactly as before.
  */
 export function boundRepairScope(blocking: readonly { reason?: string; observation?: string; issues: readonly { ref: string; note?: string }[] }[],
   parentDraft: unknown, options?: { frameProps?: true }): BoundRepairScope {
@@ -139,8 +169,10 @@ export function boundRepairScope(blocking: readonly { reason?: string; observati
         const n = Number(/^p(\d+)/.exec(target.ref)![1]), text = [finding.observation ?? '', ...finding.issues.map(i => i.note ?? '')].join('\n');
         const onFrame: unknown[] = Array.isArray(d.plan.pages[n]?.props) ? d.plan.pages[n].props : [];
         const held = new Set((targets.get(target.ref)?.masks ?? []).filter(x => x.kind === 'entry' && x.path[3] === 'props').map(x => x.match!.id as string));
-        const named = [...new Set([...held, ...onFrame.map(p => object(p) && typeof p.id === 'string' ? p.id : null)
-          .filter((id): id is string => !!id && namesObject(text, id))])].sort();
+        const ids = (v: unknown) => Array.isArray(v) ? v.flatMap(p => object(p) && typeof p.id === 'string' ? [p.id] : []) : [];
+        // Every object the draft knows competes for a word (the frame's props, the book's entities and recurring props); only this frame's bind.
+        const frameIds = ids(onFrame), known = [...frameIds, ...ids(d.plan.continuity?.entities), ...ids(d.plan.recurringProps)];
+        const named = [...new Set([...held, ...namedObjects(text, frameIds, known)])].sort();
         if (named.length) target = { ...target, masks: [...target.masks,
           ...named.map(id => ({ kind: 'entry' as const, path: ['plan', 'pages', n, 'props'], match: { id }, fields: ['state'] }))] };
       }
