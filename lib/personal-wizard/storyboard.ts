@@ -42,7 +42,7 @@ import { STORYBOARD_PRESERVATION_VERSION, PRESERVATION_STORYBOARD_ADDENDUM, asse
 import { SCENE_LOCATION_CONTRACT_VERSION, SCENE_LOCATION_STORYBOARD_ADDENDUM } from './storyboard-scene-location';
 import { COMPILER_RULES_CONTRACT_VERSION, COMPILER_RULES_STORYBOARD_ADDENDUM } from './storyboard-compiler-rules';
 import { STORYBOARD_REPAIR_VERSION, REPAIR_STORYBOARD_ADDENDUM, STORYBOARD_ATTEMPT_EXTENSION_V2, STORYBOARD_BOUND_REPAIR_VERSION, assertStoryboardRepair,
-  storyboardRepairFindings, BOUND_REPAIR_SCOPE_ADDENDUM, type StoryboardRepair, STORYBOARD_REFUSAL_REPAIR_VERSION, REFUSAL_REPAIR_STORYBOARD_ADDENDUM,
+  storyboardRepairFindings, BOUND_REPAIR_SCOPE_ADDENDUM, BOUND_REPAIR_FRAME_PROPS_RULE, type StoryboardRepair, STORYBOARD_REFUSAL_REPAIR_VERSION, REFUSAL_REPAIR_STORYBOARD_ADDENDUM,
   isRefusalRepair, type AnyStoryboardRepair, type StoryboardRepairFinding } from './storyboard-repair';
 import { boundRepairScope, boundRepairChangeScope, assertBoundRepairScope, type BoundRepairScope } from './storyboard-bound-repair-scope';
 import { VISIBLE_MOMENT_CONTRACT_VERSION, VISIBLE_MOMENT_STORYBOARD_ADDENDUM } from './storyboard-visible-moment';
@@ -156,7 +156,7 @@ const contractVersions = (f: ContractFlags) => [f.actorOwnedAppearance && 'actor
   f.presenceContract && STORYBOARD_PRESENCE_VERSION, f.stateParityContract && STORYBOARD_STATE_PARITY_VERSION,
   f.instanceDistinctionContract && INSTANCE_DISTINCTION_VERSION, f.engineContinuity?.materialFunction && (f.engineContinuity.materialFunctionPolicy ?? ENTITY_MATERIAL_FUNCTION_VERSION), f.engineContinuity?.companionScale && COMPANION_SCALE_VERSION,
   f.engineContinuity?.sourceConcurrency && SOURCE_CONCURRENCY_VERSION, f.engineContinuity?.sceneRelations && sceneRelationsVersion(f.engineContinuity.workpieceEdges),
-  f.engineContinuity?.requirementShape, f.engineContinuity?.refusalRecovery]
+  f.engineContinuity?.requirementShape, f.engineContinuity?.refusalRecovery, f.engineContinuity?.localizedFinding]
   .filter((v): v is string => typeof v === 'string').sort();
 /** An attempt's context: its contracts, the held candidate and review it corrects (none for a first plan) and the diagnosis it consumes. */
 const contextDigestOf = (contracts: string[], target: { parentStoryboardDigest: string; review: unknown } | undefined, diagnosis: string | null) =>
@@ -182,6 +182,8 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
   if (engineContinuity?.requirementShape && claimBasisContract !== true) fail('requirement_shape_policy');
   // The no-op override drop is a step of the claim basis's own override drop, so it needs that contract.
   if (engineContinuity?.refusalRecovery && claimBasisContract !== true) fail('refusal_recovery_policy');
+  // A localized finding is read from the reviewer's typed issues (impact, basis, reason and ref), so it needs the calibrated typed review.
+  if (engineContinuity?.localizedFinding && (reviewImpactPolicy !== true || calibrationContract !== true)) fail('localized_finding_policy');
   if (actorOwnedAppearance !== undefined && actorOwnedAppearance !== true) fail('appearance_policy');
   // Instance distinction keys entities by the landmark-kind syntax and extends kinds to props, so it needs that contract.
   if (instanceDistinctionContract !== undefined && (instanceDistinctionContract !== true || landmarkKindContract !== true)) fail('instance_distinction_policy');
@@ -302,7 +304,9 @@ export function preparePersonalStoryboard(request: unknown, writerResult: unknow
     if (decision.disposition === 'review_supported' || decision.disposition === 'review_supported_with_notes') fail('repair_not_held');
     // A bound repair may change only the exact typed targets its review's blocking findings resolve to in the held draft; a generic, child-only,
     // untyped or unresolvable finding refuses here, before the planner is called (storyboard-bound-repair-target/v1).
-    const boundScope = repair.binding ? boundRepairScope(decision.impact?.blocking ?? fail('repair_unbound_finding'), repair.draft) : undefined;
+    // storyboard-localized-finding/v1: a frame-direction target may also restate that frame's own page-prop states.
+    const boundScope = repair.binding ? boundRepairScope(decision.impact?.blocking ?? fail('repair_unbound_finding'), repair.draft,
+      engineContinuity?.localizedFinding ? { frameProps: true } : undefined) : undefined;
     // Under the typed policy only its blocking checks are findings (its notes stay listed in that review); otherwise every unsupported check.
     const findings = decision.impact ? decision.impact.blocking.map(f => f.scope === 'book'
       ? { scope: 'book' as const, category: f.category, verdict: f.verdict, observation: f.observation }
@@ -858,10 +862,13 @@ export function storyboardReviewDisposition(book: PersonalStoryboard, raw: unkno
     const severity = book.calibration ? (i: unknown, cited: boolean) =>
       !!temporalRefs?.has((i as CalibrationIssue).ref) || !!relationRefs?.has((i as CalibrationIssue).ref) ||
       severityMaterial(i as CalibrationIssue, cited) : undefined;
+    // storyboard-localized-finding/v1: the refs forced material above stay material; the rule never lowers them.
+    const localized = source.engineContinuity?.localizedFinding ? { policy: source.engineContinuity.localizedFinding,
+      forced: (i: { ref: string }) => !!temporalRefs?.has(i.ref) || !!relationRefs?.has(i.ref) } : undefined;
     const impact = storyboardImpactDisposition([
       ...typed.bookChecks.map(check => ({ scope: 'book' as const, check })),
       ...typed.frames.flatMap(frame => frame.checks.map(check => ({ scope: 'page' as const, pageNumber: frame.pageNumber, check }))),
-    ], storyboardReviewRefs(book, reviewPlanFields(book)), citation, severity);
+    ], storyboardReviewRefs(book, reviewPlanFields(book)), citation, severity, localized);
     return { disposition: impact.disposition, review, reviewDigest: digest(review), runtimeEligible: false as const, impact };
   }
   const checks: { verdict: 'supported' | 'uncertain' | 'contradiction' }[] = [...review.bookChecks,
@@ -1000,7 +1007,8 @@ export const storyboardInstructions = (source: { actorOwnedAppearance?: true; mo
   + (source.engineContinuity?.sourceConcurrency?'\n'+SOURCE_CONCURRENCY_PLANNER_ADDENDUM:'')
   + (source.engineContinuity?.sceneRelations ? '\n' + sceneRelationsPlannerInstructions(source.engineContinuity.workpieceEdges) : '')
   + (source.existingChildAppearance ? '\n' + EXISTING_CHILD_APPEARANCE_INSTRUCTION : '')
-  + (source.repair ? '\n' + REPAIR_STORYBOARD_ADDENDUM + (source.boundRepairScope ? '\n' + BOUND_REPAIR_SCOPE_ADDENDUM : '') : '')
+  + (source.repair ? '\n' + REPAIR_STORYBOARD_ADDENDUM + (source.boundRepairScope ? '\n' + BOUND_REPAIR_SCOPE_ADDENDUM
+    + (source.engineContinuity?.localizedFinding ? '\n' + BOUND_REPAIR_FRAME_PROPS_RULE : '') : '') : '')
   + (source.refusalRepair ? '\n' + REFUSAL_REPAIR_STORYBOARD_ADDENDUM : '');
 };
 /** The drawn-instant addendum under the claim basis: its completeness rule stated for visible entities (replaced, never contradicted). */

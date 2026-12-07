@@ -7,7 +7,7 @@ import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineOrderStep
 import { ENGINE_HOSTED_LOCATIONS_REPAIR } from '../hosted-locations-policy';
 import { engineOrderAuthoritySchema } from '../contract';
 import { enginePreparationContracts } from '../storyboard-concurrency-policy';
-import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REFUSAL_RECOVERY_V1, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
+import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_LOCALIZED_FINDING_V1, STORYBOARD_REFUSAL_RECOVERY_V1, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
 import { engineRefusalRepairAvailable } from '../storyboard-refusal-repair-policy';
@@ -294,6 +294,55 @@ describe('isolated Wizard QA read-only readiness', () => {
     runtime.bucket.mockResolvedValue({ data: { public: false } });
     expect(await (await GET()).json()).toMatchObject({ qaScope: true, maxOrders: 7, availableOrders: 1,
       spendPolicy: { storyboardRefusalRecoveryPolicy: STORYBOARD_REFUSAL_RECOVERY_V1, storyboardRefusalRepairPolicy: STORYBOARD_REFUSAL_REPAIR_VERSION } });
+  });
+
+  it('pins storyboard-localized-finding/v1 to the queue-scoped QA profile: same slots and limits, a new digest and source contract, new orders only', async () => {
+    setQaEnvironment();
+    const parsed = JSON.parse(process.env.ENGINE_SITE_SPEND_POLICY!);
+    const former = { ...parsed, qaWorkerDispatch: ENGINE_QA_QUEUE_DISPATCH, engineProfile: { ...parsed.engineProfile,
+      hostedLocationsRepairPolicy: ENGINE_HOSTED_LOCATIONS_REPAIR, materialFunctionPolicy: ENTITY_MATERIAL_FUNCTION_V2, storyComparisonPolicy: STORY_COMPARISON_IMPACT_V1,
+      storyboardRequirementShapePolicy: STORYBOARD_REQUIREMENT_SHAPE_V1, storyboardRefusalRepairPolicy: STORYBOARD_REFUSAL_REPAIR_VERSION,
+      storyboardRefusalRecoveryPolicy: STORYBOARD_REFUSAL_RECOVERY_V1 } };
+    const env = { ...syntheticEngineActivationEnv(), ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake',
+      ENGINE_SITE_QA_MAX_ORDERS: '7', GENERATION_SECRET: 'SYNTHETIC_GENERATION_KEY', VERCEL_DEPLOYMENT_ID: 'dpl_synthetic',
+      ENGINE_SITE_SPEND_POLICY: JSON.stringify(former) };
+    const before = configuredEngineSpendPolicy(env);
+    const next = { ...former, engineProfile: { ...former.engineProfile, storyboardLocalizedFindingPolicy: STORYBOARD_LOCALIZED_FINDING_V1 } };
+    const scoped = { ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(next) };
+    const after = configuredEngineSpendPolicy(scoped);
+    // No new slot, cap or call: a localized finding becomes a note, and the bound repair (an existing slot) may restate its frame's prop states.
+    expect(engineOrderSteps(after)).toEqual(engineOrderSteps(before));
+    expect(enginePolicyDigest(after)).not.toBe(enginePolicyDigest(before));
+    const base = authority();
+    const order = (policy: typeof after) => engineOrderAuthoritySchema.parse({ ...base, ...engineProfileAuthority(policy), sourceRevision: policy.sourceRevision,
+      policySha256: enginePolicyDigest(policy), budget: { ...base.budget, maximumMicroUsd: 12_000_000, maximumCalls: 121, steps: engineOrderSteps(policy) } });
+    const bound = order(after), old = order(before);
+    expect([bound.storyboardLocalizedFindingPolicy, old.storyboardLocalizedFindingPolicy]).toEqual([STORYBOARD_LOCALIZED_FINDING_V1, undefined]);
+    // A source contract: only the bound order's preparation contracts (and so its storyboard source) carry it; the old order's are unchanged.
+    const { engineContinuity: on, ...restOn } = enginePreparationContracts(bound), { engineContinuity: off, ...restOff } = enginePreparationContracts(old);
+    expect(restOn).toEqual(restOff);
+    expect(on).toEqual({ ...off, localizedFinding: STORYBOARD_LOCALIZED_FINDING_V1 });
+    expect(off).not.toHaveProperty('localizedFinding');
+    expect(() => enginePreparationContracts({ ...base, storyboardLocalizedFindingPolicy: STORYBOARD_LOCALIZED_FINDING_V1 })).toThrow('engine_localized_finding_policy');
+    expect(() => enginePreparationContracts({ ...bound, storyboardLocalizedFindingPolicy: 'storyboard-localized-finding/v0' as never })).toThrow('engine_localized_finding_policy');
+    expect(engineOrderAuthoritySchema.safeParse({ ...base, storyboardLocalizedFindingPolicy: STORYBOARD_LOCALIZED_FINDING_V1 }).success).toBe(false);
+    expect(engineOrderAuthoritySchema.safeParse({ ...bound, storyboardLocalizedFindingPolicy: 'storyboard-localized-finding/v0' }).success).toBe(false);
+    expect(engineOrderAuthoritySchema.safeParse({ ...bound, storyboardBindingPolicy: undefined }).success).toBe(false);
+    expect(() => assertEnginePolicyCurrent(bound, scoped)).not.toThrow();
+    expect(() => assertEnginePolicyCurrent({ ...bound, storyboardLocalizedFindingPolicy: undefined }, scoped)).toThrow('engine_runtime_policy_changed');
+    expect(() => assertEnginePolicyCurrent(old, scoped)).toThrow('engine_runtime_policy_changed');
+    expect(() => configuredEngineSpendPolicy({ ...scoped, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...next, qaWorkerDispatch: undefined,
+      engineProfile: { ...next.engineProfile, hostedLocationsRepairPolicy: undefined, materialFunctionPolicy: undefined, storyComparisonPolicy: undefined,
+        storyboardRequirementShapePolicy: undefined, storyboardRefusalRepairPolicy: undefined, storyboardRefusalRecoveryPolicy: undefined } }) }))
+      .toThrow('engine_localized_finding_qa_scope_required');
+
+    for (const [key, value] of Object.entries(scoped)) vi.stubEnv(key, value);
+    runtime.query.mockResolvedValue([{ safe: true }]);
+    runtime.slots.mockResolvedValue(6);
+    runtime.parents.mockResolvedValue(1);
+    runtime.bucket.mockResolvedValue({ data: { public: false } });
+    expect(await (await GET()).json()).toMatchObject({ qaScope: true, maxOrders: 7, availableOrders: 1,
+      spendPolicy: { storyboardLocalizedFindingPolicy: STORYBOARD_LOCALIZED_FINDING_V1, storyboardRefusalRecoveryPolicy: STORYBOARD_REFUSAL_RECOVERY_V1 } });
   });
 
   it('pins saved illustration recovery to protected Preview and adds no new budget slots', async () => {

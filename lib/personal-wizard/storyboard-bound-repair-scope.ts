@@ -36,15 +36,34 @@ const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v ===
 const matches = (v: unknown, m: Match) => object(v) && Object.entries(m).every(([k, x]) => (v[k] ?? null) === x);
 const at = (root: unknown, path: readonly Key[]) => path.reduce<unknown>((v, k) => v !== null && typeof v === 'object' ? (v as Record<Key, unknown>)[k] : undefined, root);
 const DIRECTION = ['shot', 'angle', 'composition', 'childAction', 'childExpression', 'childGaze', 'companionAction', 'scene'];
+/** The targets that direct a frame's picture (whose named props are restated with them under storyboard-localized-finding/v1). */
+const FRAME_DIRECTION_KINDS: ReadonlySet<string> = new Set(['frame', 'frame_field', 'scene_relations', 'instant']);
 const actorField = (entity: string) => entity === 'companion' ? 'companionAction' : entity === 'child' ? 'childAction' : null;
 
-/** The planner's view of one target: its ref, kind and the exact draft paths it may change. */
+/** The planner's view of one target: its ref, kind and the exact draft paths it may change. An empty match selects every entry (`[*]`). */
 export const boundRepairChangeScope = (scope: BoundRepairScope) => scope.targets.map(t => ({ ref: t.ref, kind: t.kind,
   may: t.masks.map(m => m.path.map((k, i) => typeof k === 'number' ? `[${k}]` : (i ? '.' : '') + k).join('') +
-    (m.match ? `[${Object.entries(m.match).map(([k, v]) => `${k}=${v}`).join(',')}]` : '') + (m.kind === 'entry' ? (m.fields ? `.{${m.fields.join(',')}}` : '.*') : '')) }));
+    (m.match ? `[${Object.keys(m.match).length ? Object.entries(m.match).map(([k, v]) => `${k}=${v}`).join(',') : '*'}]` : '') +
+    (m.kind === 'entry' ? (m.fields ? `.{${m.fields.join(',')}}` : '.*') : '')) }));
 
-/** Resolves each blocking issue ref against the held parent draft; refuses (before any planner call) what is generic, the pinned child or unresolvable. */
-export function boundRepairScope(blocking: readonly { reason?: string; issues: readonly { ref: string }[] }[], parentDraft: unknown): BoundRepairScope {
+/** The significant words of an id (`borrowed_hat` → borrowed, hat). */
+const idWords = (id: string) => id.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length >= 3);
+/** Whether a text names an object id: the id itself, or one of its significant words as a whole word (a plural allowed). Structure only. */
+export const namesObject = (text: string, id: string) => {
+  const t = text.toLowerCase();
+  return t.includes(id.toLowerCase()) || idWords(id).some(w => new RegExp(`(^|[^a-z0-9])${w}(e?s)?([^a-z0-9]|$)`).test(t));
+};
+
+/**
+ * `frameProps` (storyboard-localized-finding/v1 only): a frame-direction target (the frame, its composition, a stageable plan field, its drawn
+ * instant or its scene relations) also unlocks the `state` of the page props of that SAME frame that the held finding itself names (in its
+ * observation or an issue note; never another prop, never an id, never a new or dropped prop): the frame's direction and the state of an object
+ * the finding is about describe one picture and may be corrected together. This is binding only: whether the two now agree is meaning, judged by
+ * the existing repair review; a byte-identical or reworded state proves nothing either way. Absent, every scope is exactly as before.
+ */
+export function boundRepairScope(blocking: readonly { reason?: string; observation?: string; issues: readonly { ref: string; note?: string }[] }[],
+  parentDraft: unknown, options?: { frameProps?: true }): BoundRepairScope {
+  if (options !== undefined && (Object.keys(options).some(k => k !== 'frameProps') || options.frameProps !== true)) fail('repair_scope_options');
   const d = parentDraft as any, frames: number = Array.isArray(d?.plan?.pages) ? d.plan.pages.length : fail('repair_unbound_finding');
   const later = (from: number) => Array.from({ length: frames - from }, (_, i) => from + i);
   const entries = (path: Key[], match: Match, primary?: true): BoundRepairMask => ({ kind: 'entries', path, match, ...(primary ? { primary } : {}) });
@@ -71,8 +90,7 @@ export function boundRepairScope(blocking: readonly { reason?: string; issues: r
     if (!rest) return { ref, kind: 'frame', masks: plan(DIRECTION) };
     if (rest === 'composition') return { ref, kind: 'frame_field', masks: plan(['composition', 'shot', 'angle']) };
     if (rest === 'scene_relations' && Array.isArray(d.sceneRelations?.frames) && d.sceneRelations.frames[n]) return { ref, kind: 'scene_relations', masks: [
-      field(['sceneRelations', 'frames', n], true), ...plan(['shot', 'angle', 'composition', 'childAction', 'childGaze', 'companionAction', 'scene']),
-    ] };
+      field(['sceneRelations', 'frames', n], true), ...plan(['shot', 'angle', 'composition', 'childAction', 'childGaze', 'companionAction', 'scene'])] };
     if ((STAGEABLE_PLAN_FIELDS as readonly string[]).includes(rest)) return { ref, kind: 'frame_field', masks: plan([rest]) };
     const moment = ['moments', 'frames', n], depicted = [...moment, 'depicted'];
     if ((m = /^transition:([A-Za-z0-9_.-]+)$/.exec(rest)) && n >= 1) {
@@ -113,9 +131,19 @@ export function boundRepairScope(blocking: readonly { reason?: string; issues: r
     for (const issue of finding.issues) {
       // The book ref names no part of the draft, and the child is pinned: neither can be repaired here.
       if (issue.ref === 'book' || issue.ref === 'cast:child') fail('repair_unbound_finding');
-      const target = resolve(issue.ref);
+      let target = resolve(issue.ref);
       // The ref must name something that exists in the held draft (an unknown entity, location or claim is not a target).
       if (!target.masks.filter(x => x.primary).some(x => present(d, x))) fail('repair_unbound_finding');
+      // storyboard-localized-finding/v1: the props of the SAME frame that the held finding names follow its direction (state only).
+      if (options?.frameProps && FRAME_DIRECTION_KINDS.has(target.kind)) {
+        const n = Number(/^p(\d+)/.exec(target.ref)![1]), text = [finding.observation ?? '', ...finding.issues.map(i => i.note ?? '')].join('\n');
+        const onFrame: unknown[] = Array.isArray(d.plan.pages[n]?.props) ? d.plan.pages[n].props : [];
+        const held = new Set((targets.get(target.ref)?.masks ?? []).filter(x => x.kind === 'entry' && x.path[3] === 'props').map(x => x.match!.id as string));
+        const named = [...new Set([...held, ...onFrame.map(p => object(p) && typeof p.id === 'string' ? p.id : null)
+          .filter((id): id is string => !!id && namesObject(text, id))])].sort();
+        if (named.length) target = { ...target, masks: [...target.masks,
+          ...named.map(id => ({ kind: 'entry' as const, path: ['plan', 'pages', n, 'props'], match: { id }, fields: ['state'] }))] };
+      }
       targets.set(target.ref, target);
     }
   }

@@ -43,7 +43,8 @@ function scope(runtime:EngineRuntime){const c=runtime.checkpoint,a=c.authority;r
  ...(a.materialFunctionPolicy?{materialFunctionPolicy:a.materialFunctionPolicy}:{}),
  ...(a.storyboardRequirementShapePolicy?{storyboardRequirementShapePolicy:a.storyboardRequirementShapePolicy}:{}),
  ...(a.storyboardRefusalRepairPolicy?{storyboardRefusalRepairPolicy:a.storyboardRefusalRepairPolicy}:{}),
- ...(a.storyboardRefusalRecoveryPolicy?{storyboardRefusalRecoveryPolicy:a.storyboardRefusalRecoveryPolicy}:{})};}
+ ...(a.storyboardRefusalRecoveryPolicy?{storyboardRefusalRecoveryPolicy:a.storyboardRefusalRecoveryPolicy}:{}),
+ ...(a.storyboardLocalizedFindingPolicy?{storyboardLocalizedFindingPolicy:a.storyboardLocalizedFindingPolicy}:{})};}
 /** The caller must have obtained source/initial through its live runtime or complete raw receipt replay.
  * This compiler rechecks the actual draft + bound review; a supplied diagnostic alone is never authority.
  * The bound stage compiles, reviews and returns the parent's bound candidate (storyboard-bound-candidate/v1), derived here from the verified

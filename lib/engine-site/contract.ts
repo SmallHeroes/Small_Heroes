@@ -14,7 +14,7 @@ import { ENGINE_HOSTED_SHEET_REPAIR, HOSTED_ENTITIES_REPAIR_STEPS } from './host
 import { NARRATION_RETRY_POLICY, NARRATION_RETRY_SLOT } from './narration-retry-policy';
 import { engineImageModelPolicySchema } from './image-model-policy';
 import {localAttemptExtensionPolicySchema} from './local-attempt-extension-policy';
-import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_REFUSAL_RECOVERY_V1, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
+import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_LOCALIZED_FINDING_V1, STORYBOARD_REFUSAL_RECOVERY_V1, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { SOURCE_CONCURRENCY_VERSION } from '@/lib/personal-wizard/storyboard-source-concurrency';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
 import { storyContentRepairPolicySchema } from '@/lib/personal-wizard/story-content-repair-policy';
@@ -172,6 +172,8 @@ export const engineOrderAuthoritySchema = z.object({
   storyboardRefusalRepairPolicy: z.literal(STORYBOARD_REFUSAL_REPAIR_VERSION).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: a restated end-of-page relation refuses the storyboard. */
   storyboardRefusalRecoveryPolicy: z.literal(STORYBOARD_REFUSAL_RECOVERY_V1).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation. Absent: any blocking storyboard finding holds the book (storyboard-localized-finding/v1). */
+  storyboardLocalizedFindingPolicy: z.literal(STORYBOARD_LOCALIZED_FINDING_V1).optional(),
   /** Include a description-only child's order-bound appearance in the storyboard planner and reviewer. */
   storyboardAppearanceSource: z.literal(STORYBOARD_APPEARANCE_SOURCE).optional(),
   /** Opus author through Message Batches (polled across invocations). Only within the current customer bundle. */
@@ -324,6 +326,8 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRefusalRepairPolicy'], message: 'refusal_repair_current_engine_only' });
   if (value.storyboardRefusalRecoveryPolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRefusalRecoveryPolicy'], message: 'refusal_recovery_current_engine_only' });
+  if (value.storyboardLocalizedFindingPolicy !== undefined && (!current || !value.storyboardBindingPolicy || !value.storyboardConcurrencyPolicy))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardLocalizedFindingPolicy'], message: 'localized_finding_current_engine_only' });
   if (value.storyboardAppearanceSource !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardAppearanceSource'], message: 'appearance_source_current_engine_only' });
   // The story-review successor keeps the parent's exact slots and composes with no other continuation.

@@ -1,5 +1,14 @@
 # SmallHeroes — Current Technical State
 
+## 2026-12-07 — A small storyboard finding no longer stops a whole book (local, unactivated)
+
+- The protected Omer order `cmxd345yd0002l102jqs9ojzf` held at the storyboard after 12 calls and $1.0126 in provider estimates. Its bound review raised one page-7 finding about the borrowed hat (continuity, basis unsupported). The one bound repair could change the page's composition but not the same frame's `props[borrowed_hat].state`. The repair review then held a direction/state contradiction. The order stays as the recorded failure; nothing about it was resumed or changed.
+- Owner rule (Guy, 2026-12-07): a small finding does not stop a whole book. The opt-in, prospective `storyboard-localized-finding/v1` engine-continuity policy (spend-policy `engineProfile.storyboardLocalizedFindingPolicy`, queue-scoped QA, current engine with binding and concurrency only; it enters the source digest and contract versions, so older orders are byte-identical) does two things:
+  - **C:** each blocking finding whose material issues are all `unsupported` with the reviewer's own positive `whyNotMaterial`, of continuity/evidence/detail impact, not on a forced-material timing or scene-relation ref, and whose refs sit on one story frame becomes a recorded `tolerated` note that travels with the frame packet. A contradiction, a safety/story/identity impact, a finding spanning frames, any independent material finding or a non-binding review still holds. The reviewer instruction tells it when it may mark an embellishment minor. The calibrated typed review is required.
+  - **A:** a bound repair of a frame-direction target may also restate the state of the props of that frame that the held finding names (state only; no other prop, frame, entry or id). This is binding only. Whether direction and state agree is meaning, judged by the existing repair review: a kept or reworded state proves nothing either way.
+- Acceptance: offline only, zero provider calls. No new slot, call or reserve; the 157-call/$12 caps are unchanged. Rollback: omit the spend-policy field, which leaves the old source and disposition exact.
+- Not in this change: a held-order alert (D, separate commit) and any second paid repair round (B, needs an explicit budget decision).
+
 ## 2026-12-04 — Resume sealed-book delivery after an interruption
 
 - Yoav's protected QA order sealed 9 images, 9 Dad recordings and its Hebrew Linux PDF. The standard Reader waited at acceptance after repeated HTTP 504 responses at Vercel's 800-second limit. The order's 75 settled calls and $5.098062 supplier estimate were already recorded. The archive has 219 objects and about 697 MB of private evidence.

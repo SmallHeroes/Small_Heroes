@@ -14,7 +14,7 @@ import { KIND_REVIEW_ADDENDUM } from './storyboard-landmark-kind';
 import { INSTANCE_REVIEW_ADDENDUM } from './storyboard-instance-distinction';
 import { DRAWN_INSTANT_REVIEW_ADDENDUM } from './storyboard-drawn-instant';
 import { SELF_CHECK_REVIEW_ADDENDUM, SELF_CHECK_SOURCE_SPANS_REVIEW_ADDENDUM } from './storyboard-self-check';
-import { STORYBOARD_REVIEW_IMPACT_ADDENDUM } from './storyboard-review-impact';
+import { STORYBOARD_REVIEW_IMPACT_ADDENDUM, LOCALIZED_FINDING_REVIEW_ADDENDUM } from './storyboard-review-impact';
 import { CLAIM_BASIS_REVIEW_ADDENDUM, CLAIM_BASIS_SELF_CHECK_REVIEW_RULE, CLAIM_BASIS_STAGING_FIELDS_REVIEW_RULE } from './storyboard-claim-basis';
 import { CALIBRATION_REVIEW_IMPACT_ADDENDUM, CALIBRATION_REVIEW_ADDENDUM, calibrationClaimBasisReviewAddendum, calibrationSelfCheckReviewAddendum } from './storyboard-calibration';
 import { PRESENCE_REVIEW_ADDENDUM } from './storyboard-presence';
@@ -48,6 +48,8 @@ export const storyboardReviewInstructions = (contracts: { momentContract?: true;
   const calibrated = contracts.calibrationContract && contracts.claimBasisContract;
   if (contracts.engineContinuity?.sceneRelations && (!calibrated || !contracts.engineContinuity.sourceConcurrency ||
       !contracts.instanceDistinctionContract || !contracts.reviewImpactPolicy)) throw Error('simple_storyboard_diagnostic_scene_relations_policy');
+  if (contracts.engineContinuity?.localizedFinding && (!calibrated || !contracts.reviewImpactPolicy))
+    throw Error('simple_storyboard_diagnostic_localized_finding_policy');
   return PERSONAL_BOOK_REVIEW_INSTRUCTION + (contracts.momentContract ? '\n' + MOMENT_REVIEW_ADDENDUM : '')
     + (contracts.landmarkKindContract ? '\n' + KIND_REVIEW_ADDENDUM : '') + (contracts.drawnInstantContract ? '\n' + DRAWN_INSTANT_REVIEW_ADDENDUM : '')
     + (contracts.selfCheckContract ? '\n' + (calibrated ? calibrationSelfCheckReviewAddendum()
@@ -62,7 +64,8 @@ export const storyboardReviewInstructions = (contracts: { momentContract?: true;
     + (contracts.instanceDistinctionContract ? '\n' + INSTANCE_REVIEW_ADDENDUM : '') + (contracts.engineContinuity?.materialFunction ? '\n' + materialReviewInstruction(contracts.engineContinuity.materialFunctionPolicy) : '') + (contracts.engineContinuity?.companionScale ? '\n' + SCALE_REVIEW_ADDENDUM : '')
     + (contracts.engineContinuity?.sourceConcurrency?'\n'+SOURCE_CONCURRENCY_REVIEW_ADDENDUM:'')
     + (contracts.engineContinuity?.sceneRelations ? '\n' + SCENE_RELATIONS_REVIEW : '')
-    + (contracts.engineContinuity?.workpieceEdges ? '\n' + SCENE_RELATIONS_WORK_EDGES_REVIEW : '');
+    + (contracts.engineContinuity?.workpieceEdges ? '\n' + SCENE_RELATIONS_WORK_EDGES_REVIEW : '')
+    + (contracts.engineContinuity?.localizedFinding ? '\n' + LOCALIZED_FINDING_REVIEW_ADDENDUM : '');
 };
 /** Replace the generic note rule only for the explicitly stricter temporal contract. Legacy bytes remain exact. */
 function concurrencyReviewImpactAddendum(enabled?:true){

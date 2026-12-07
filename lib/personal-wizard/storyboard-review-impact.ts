@@ -6,6 +6,7 @@ import type { StoryboardMoments } from './storyboard-moments';
 import { concurrencyClaimRef, type SourceConcurrency } from './storyboard-source-concurrency';
 import { sceneRelationRef, type SceneRelations } from './storyboard-scene-relations';
 import { REVIEW_IMPACT_ORDER, impactIsMaterial } from './review-impact';
+import { STORYBOARD_LOCALIZED_FINDING_V1 } from './engine-continuity-contracts';
 
 /**
  * Opt-in TYPED REVIEW MATERIALITY for storyboards (storyboard-review-impact/v1). The review keeps every raw verdict and observation;
@@ -104,7 +105,9 @@ export type ImpactFinding = { scope: 'book' | 'page'; pageNumber?: number; categ
  * the reviewer's own impact and basis and its verified citation; absent, exactly the rule above.
  */
 export function storyboardImpactDisposition(checks: { scope: 'book' | 'page'; pageNumber?: number; check: ImpactCheck }[], refs: readonly string[],
-  citation?: (issue: StoryboardReviewIssue) => boolean, severity?: (issue: StoryboardReviewIssue, cited: boolean) => boolean) {
+  citation?: (issue: StoryboardReviewIssue) => boolean, severity?: (issue: StoryboardReviewIssue, cited: boolean) => boolean,
+  localized?: LocalizedFindingRule) {
+  if (localized !== undefined && localized.policy !== STORYBOARD_LOCALIZED_FINDING_V1) throw Error('personal_storyboard_localized_finding_policy');
   const known = new Set(refs), blocking: ImpactFinding[] = [], notes: ImpactFinding[] = [];
   const material = (i: StoryboardReviewIssue) => severity ? severity(i, citation?.(i) ?? false) : impactIsMaterial(i.impact) && !(citation?.(i) ?? false);
   for (const { scope, pageNumber, check } of checks) {
@@ -117,7 +120,63 @@ export function storyboardImpactDisposition(checks: { scope: 'book' | 'page'; pa
     (reason ? blocking : notes).push({ ...base, reason: reason ?? 'blocking_impact' });
   }
   const invalid = blocking.some(f => f.reason !== 'blocking_impact');
-  const disposition = !blocking.length ? (notes.length ? 'review_supported_with_notes' as const : 'review_supported' as const)
+  // storyboard-localized-finding/v1 (owner rule 2026-12-07, "a small finding does not stop a whole book"): when the review binds, EACH blocking
+  // finding whose every material issue is a minor unsupported embellishment the reviewer positively justified, and whose refs all sit on ONE
+  // story frame, is a warning on its own (independent minor findings on different frames never add up to a hold). A location is never a
+  // severity: a contradiction, a forced-material (temporal or scene-relation) claim, a safety/story/identity impact or one finding whose refs
+  // span frames still holds, and so does the whole review when any of them remains.
+  const tolerable = (f: ImpactFinding) => f.issues.every(i => !material(i) || localizedMinorIssue(i, localized!.forced)) && localizedFindingPage([f]) !== null;
+  const tolerated = localized && !invalid ? blocking.filter(tolerable) : [];
+  if (tolerated.length) blocking.splice(0, blocking.length, ...blocking.filter(f => !tolerated.includes(f)));
+  const disposition = !blocking.length ? (notes.length || tolerated.length ? 'review_supported_with_notes' as const : 'review_supported' as const)
     : invalid || blocking.some(f => f.verdict === 'uncertain') ? 'held_uncertain' as const : 'held_contradiction' as const;
-  return { version: STORYBOARD_REVIEW_IMPACT_VERSION, disposition, blocking, notes: notes.map(({ reason: _r, ...n }) => n) };
+  return { version: STORYBOARD_REVIEW_IMPACT_VERSION, disposition, blocking, notes: [...notes.map(({ reason: _r, ...n }) => n),
+    ...tolerated.map(({ reason: _r, ...n }) => ({ ...n, tolerated: STORYBOARD_LOCALIZED_FINDING_V1 }))] };
+}
+
+/**
+ * The review instruction under storyboard-localized-finding/v1 (calibrated review only; appended after the calibration's own addendum). It lets
+ * the reviewer, and only the reviewer, mark an unsupported embellishment as minor with a positive reason; nothing it says lowers a contradiction.
+ */
+export const LOCALIZED_FINDING_REVIEW_ADDENDUM = `MINOR FINDINGS (${STORYBOARD_LOCALIZED_FINDING_V1}; the owner's product rule: a small finding does not stop a whole book).
+- An unsupported element whose ref is ONE story frame (p{n} or one of its claims or fields) may carry whyNotMaterial ONLY when it is a small
+  embellishment of that frame (a placement, height, angle, colour or similar visual completion) and you can positively state that the page's
+  consequential action, the explicit order and timing of the story, every character's identity, safety and every fact the text requires on that
+  page stay true. The picture is then drawn from the text with your note; the board is not stopped.
+- Leave whyNotMaterial empty for an unsupported element that changes or moves the action, an explicit story timing, a canonical prop transition
+  essential to the action, or a required composition. Two fields of the plan that state different states or positions for the same object are a
+  contradiction (basis contradiction), never minor. Do not lower an impact or basis to use this rule; uncertain stays uncertain.`;
+/** The localized-finding rule an order's policy supplies: its version and the refs the book forces material (explicit timing, scene relations). */
+export type LocalizedFindingRule = { policy: typeof STORYBOARD_LOCALIZED_FINDING_V1; forced: (issue: StoryboardReviewIssue) => boolean };
+/** The never-tolerated impacts: what the book means, who is in it and whether it is safe always block (any scope). */
+const NEVER_LOCALIZED: ReadonlySet<string> = new Set([SAFETY, STORY, IDENTITY]);
+/**
+ * A minor blocking issue (storyboard-localized-finding/v1): the reviewer's OWN typed answer says the element is `unsupported` (never a
+ * `contradiction`, never an untyped issue), gives a positive reason it changes no action, sequence, timing, identity, safety or required fact
+ * (`whyNotMaterial`), its impact is continuity, evidence or detail, and the book does not force its ref material. The engine reads; it never infers.
+ */
+export function localizedMinorIssue(issue: StoryboardReviewIssue, forced: (issue: StoryboardReviewIssue) => boolean) {
+  const typed = issue as StoryboardReviewIssue & { basis?: unknown };
+  return !NEVER_LOCALIZED.has(issue.impact) && typed.basis === 'unsupported' && typeof issue.whyNotMaterial === 'string'
+    && issue.whyNotMaterial.trim().length > 0 && !forced(issue);
+}
+/**
+ * The one story frame (1..n; never the cover) that EVERY issue of these blocking findings is confined to, or null (the disposition asks it of
+ * each finding on its own). An issue is confined to frame n
+ * only through a frame ref (`p{n}`, `p{n}:...`, an ordinal suffix allowed); a book, cast, entity, prop or location ref concerns the whole book.
+ * A finding without issues, or any safety, story or identity issue, is never localized. Structure only: the reviewer's own typed answer.
+ */
+export function localizedFindingPage(blocking: readonly { issues: readonly { impact: string; ref: string }[] }[]): number | null {
+  const pages = new Set<number>();
+  if (!blocking.length) return null;
+  for (const finding of blocking) {
+    if (!finding.issues.length) return null;
+    for (const issue of finding.issues) {
+      const page = /^p(\d{1,2})(?::|#|$)/.exec(issue.ref);
+      if (NEVER_LOCALIZED.has(issue.impact) || !page) return null;
+      pages.add(Number(page[1]));
+    }
+  }
+  const [only] = pages;
+  return pages.size === 1 && only >= 1 ? only : null;
 }

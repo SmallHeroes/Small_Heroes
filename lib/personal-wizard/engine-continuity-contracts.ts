@@ -17,10 +17,23 @@ export type RequirementShapePolicy = typeof STORYBOARD_REQUIREMENT_SHAPE_V1;
  */
 export const STORYBOARD_REFUSAL_RECOVERY_V1 = 'storyboard-refusal-recovery/v1' as const;
 export type RefusalRecoveryPolicy = typeof STORYBOARD_REFUSAL_RECOVERY_V1;
+/**
+ * Prospective only (storyboard-localized-finding/v1, owner rule 2026-12-07: "a small finding does not stop a whole book"; needs the typed
+ * review). Two parts, both general:
+ * - a bound repair's frame-direction target (a frame, its composition, a stageable plan field, its drawn instant or its scene relations) may
+ *   also restate that SAME frame's page-prop states, so a corrected composition can never be left contradicting the frame's own prop state
+ *   (the repair could otherwise change only one of two fields that describe the same visible object);
+ * - a review whose blocking issues are all minor (never safety, story or identity) and all confined to ONE story frame (never the cover, never a
+ *   book-wide, entity, prop, location or cast ref) admits the board with those issues as notes marked with this version; they travel to every
+ *   frame's judge like any accepted note. Anything else blocks exactly as before.
+ * Absent, every source, digest, scope, disposition and wire byte is the existing one.
+ */
+export const STORYBOARD_LOCALIZED_FINDING_V1 = 'storyboard-localized-finding/v1' as const;
+export type LocalizedFindingPolicy = typeof STORYBOARD_LOCALIZED_FINDING_V1;
 /** Prospective engine contracts only; existing sources/grants have no such field. */
 export const engineContinuityOptionsSchema = z.object({ materialFunction: z.literal(true).optional(), companionScale: z.literal(true).optional(),
   materialFunctionPolicy: z.literal(ENTITY_MATERIAL_FUNCTION_V2).optional(), requirementShape: z.literal(STORYBOARD_REQUIREMENT_SHAPE_V1).optional(),
-  refusalRecovery: z.literal(STORYBOARD_REFUSAL_RECOVERY_V1).optional(),
+  refusalRecovery: z.literal(STORYBOARD_REFUSAL_RECOVERY_V1).optional(), localizedFinding: z.literal(STORYBOARD_LOCALIZED_FINDING_V1).optional(),
   sourceConcurrency:z.literal(true).optional(), sceneRelations:z.literal(true).optional(), workpieceEdges:z.literal(true).optional() })
   .strict().refine(v => Object.keys(v).length > 0 && (!v.materialFunctionPolicy || v.materialFunction === true) && (!v.workpieceEdges || v.sceneRelations === true && v.sourceConcurrency === true));
 export type EngineContinuityOptions = z.infer<typeof engineContinuityOptionsSchema>;
