@@ -1,6 +1,7 @@
 import { companionScaleFromContext, withCompanionScaleReview, assessCompanionScale, scaleRenderAppendix, scaleCoverage, SCALE_IMAGE_RULES, COMPANION_SCALE_SAMPLE_GATE, type CompanionScaleAuthority, type ScaleEvidence } from './companion-scale';
 import type { SparseLandmarkEvidence } from './landmark-topology';
 import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_LADDER_UNCHANGED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PAGE_REDRAW_UNCHANGED, PAGE_DELIVERY_LADDER, AUDITION_PIXEL_OUTPUT_LIMIT, AUDITION_REVIEW_DISPATCH_UNKNOWN, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, pageLadderHoldSchema, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
+import { BOOK_RECORD_CONTINUE_V1 } from './book-continue-policy';
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
 import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
   sceneRelationRenderInstructions, withSceneRelationEvidence, type SceneRelationEvidence, type SceneRelationPacket } from './storyboard-scene-relations';
@@ -849,7 +850,25 @@ export const PAGE_LADDER_SAFE_REDRAW_RULES = `
 SAFE REDRAW: draw this page again as a calm, simple, clearly readable composition of the same moment. Show the reference child and the companion exactly as their references and written designs, every person fully dressed exactly as written, in natural relaxed poses with every limb clearly separated and visible. Nothing unsafe, harmful or frightening; no risky action. No painted words or labels.`;
 export type PageDelivery = { version: typeof PAGE_DELIVERY_LADDER; reason: SavedPageHold['reason'];
   /** The attempt index of the ladder's safe redraw, or null when an earlier attempt was already deliverable. */
-  ladderAttempt: number | null };
+  ladderAttempt: number | null;
+  /** book-record-continue/v1: nothing was deliverable, so the best drawn, reviewed, safety-clean attempt shipped as a deferred finding. */
+  floor?: typeof BOOK_RECORD_CONTINUE_V1 };
+/**
+ * book-record-continue/v1 floor: drawn and reviewed, and nothing unsafe (no safety block, no safety finding, not ineligible). Identity,
+ * anatomy and every other finding may remain: they are the deferred findings fixed after the book exists. Safety never ships.
+ */
+export function pageFloorDeliverable(attempt: AuditionAttempt): attempt is Chosen {
+  const a = attempt.assessment;
+  // A valid review (no invalid citations) and a measured identity are required: an unusable review is no evidence the image is safe,
+  // and readmission re-measures the chosen page's identity from its receipt.
+  return !!attempt.candidate && !!attempt.review && !!a && !a.safetyBlocked && !a.invalidCitations &&
+    attempt.status !== 'ineligible_safety' && attempt.status !== 'review_invalid' && attempt.status !== 'identity_unusable' &&
+    identityUsable(attempt.identity) && !a.findings.some(f => f.impact === 'safety' || f.category === 'safety');
+}
+/** The one shipping rule every re-check uses: the ladder's deliverable rule, or the recorded floor under the order's continuation policy. */
+export function pageShippable(attempt: AuditionAttempt, delivery: PageDelivery | undefined, continuation: boolean): attempt is Chosen {
+  return pageDeliverable(attempt) || continuation && delivery?.floor === BOOK_RECORD_CONTINUE_V1 && pageFloorDeliverable(attempt);
+}
 export const PAGE_DELIVERY_REASONS = ['unusable_evidence', 'unsafe_or_invalid', 'identity', 'protected_finding', 'no_confirmed_defect', 'edit_exhausted'] as const;
 /** The book's private residual report: every page that ships with something the operator should know. Notes are reviewer text (private). */
 export function pageResidualReport(pages: readonly SavedPage[]) {
@@ -1827,6 +1846,8 @@ export async function illustrateReviewedAudition(args: {
   reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
   /** Opt-in (hosted QA spend policy): a page that would park ships its best deliverable attempt, after one safe redraw when it has none. */
   pageDelivery?: typeof PAGE_DELIVERY_LADDER;
+  /** Opt-in (hosted QA spend policy, on the ladder): book-record-continue/v1 ships the best safety-clean attempt instead of parking. */
+  bookContinuation?: typeof BOOK_RECORD_CONTINUE_V1;
   /** Opt-in (hosted QA spend policy, on the ladder): doubt is rechecked or reported, never redrawn; identity corrections name the cause. */
   pageEvidence?: typeof PAGE_EVIDENCE_RECOVERY;
   landmarkReviewContinuation?: SavedFrameReviewTarget;
@@ -2103,7 +2124,10 @@ export async function illustrateReviewedAudition(args: {
   }
   const refs = referenceStatus(sheets);
   // reference-qualification/v1: a diagnostic candidate never conditions a page, so nothing page-level is drawn, judged or measured.
-  if (args.referenceQualification && (refs.entities.status !== 'approved_reference' || refs.locations.status !== 'approved_reference'))
+  // book-record-continue/v1: a held (never safety) sheet conditions pages as a diagnostic candidate with its known flaws named; the
+  // hosted recipe already recorded its finding. The manifest keeps the diagnostic status.
+  if (args.referenceQualification && args.bookContinuation !== BOOK_RECORD_CONTINUE_V1 &&
+      (refs.entities.status !== 'approved_reference' || refs.locations.status !== 'approved_reference'))
     fail('audition_reference_unqualified');
   const canonical = [args.child, args.companion, refs.entities.image, refs.locations.image];
   const diagnosticParents = new Map<number, SavedPage>();
@@ -2455,7 +2479,7 @@ export async function illustrateReviewedAudition(args: {
     if (verified) {
       if (verified.contextSha !== contextSha || canonicalJson(verified.requirementIds) !== canonicalJson(checks.requirementIds) ||
           verified.status !== attemptStatus('page', verified.chosen) ||
-          (verified.delivery ? verified.delivery.version !== ladder || !pageDeliverable(verified.chosen) : verified.status !== 'qa_supported'))
+          (verified.delivery ? verified.delivery.version !== ladder || !pageShippable(verified.chosen, verified.delivery, !!args.bookContinuation) : verified.status !== 'qa_supported'))
         fail('audition_readmission_prefix_binding');
       pages.push(verified);
       continue;
@@ -2619,7 +2643,11 @@ export async function illustrateReviewedAudition(args: {
           if (safe.status === 'unavailable' && !safe.candidate && safe.error === AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED) refused = true;
           else { ladderAttempt = index; attempts.push(safe); report('page', String(pageNumber), safe); }
         }
-        const chosen = selectDeliverableAttempt(attempts);
+        const deliverable = selectDeliverableAttempt(attempts);
+        // book-record-continue/v1: with nothing deliverable, the best safety-clean attempt ships and is recorded (never an unsafe one).
+        const floor = !deliverable && args.bookContinuation === BOOK_RECORD_CONTINUE_V1
+          ? selectAuditionAttempt('page', attempts.filter(pageFloorDeliverable)) : null;
+        const chosen = deliverable ?? floor;
         if (!chosen) {
           // Floor (until the scene-only rung): nothing deliverable parks as before, under the ladder drawing's own reason when one exists.
           const last = attempts[attempts.length - 1];
@@ -2627,7 +2655,8 @@ export async function illustrateReviewedAudition(args: {
             ladderAttempt === null ? stopped.reason : ladderHoldReason(last, stopped.reason), refused);
         }
         const delivered: SavedPage = { pageNumber, contextSha, requirementIds: checks.requirementIds, attempts, chosen: chosen!,
-          status: attemptStatus('page', chosen!), delivery: { version: PAGE_DELIVERY_LADDER, reason: stopped.reason, ladderAttempt } };
+          status: attemptStatus('page', chosen!), delivery: { version: PAGE_DELIVERY_LADDER, reason: stopped.reason, ladderAttempt,
+            ...(floor ? { floor: BOOK_RECORD_CONTINUE_V1 } : {}) } };
         pages.push(delivered);
         await args.save(`page_${pageNumber}`, delivered);
         continue;
@@ -2742,8 +2771,10 @@ FROZEN SOURCE AND CANON (data): ${canonicalJson(currentSceneRenderSource(context
   const allSupported = pages.every(p => p.status === 'qa_supported') && refs.entities.status === 'approved_reference' && refs.locations.status === 'approved_reference'
     && (!scaleVerification || scaleVerification.status === 'observed_within_range');
   // page-delivery-ladder/v1: a complete book whose every page is supported or delivered ships with its private residual report.
-  const deliveredBook = !!ladder && complete && !allSupported && refs.entities.status === 'approved_reference' &&
-    refs.locations.status === 'approved_reference' && presented.every(p => p.status === 'qa_supported' || !!p.delivery);
+  // book-record-continue/v1: a held reference sheet the order continued past does not keep a complete delivered book from shipping.
+  const deliveredBook = !!ladder && complete && !allSupported && (args.bookContinuation === BOOK_RECORD_CONTINUE_V1 ||
+    refs.entities.status === 'approved_reference' && refs.locations.status === 'approved_reference') &&
+    presented.every(p => p.status === 'qa_supported' || !!p.delivery);
   const manifest = { version: 'reviewed-simple-book-audition/v2', policy, sourceDigest: args.book.sourceDigest, storyboardDigest: args.book.storyboardDigest,
     ...(args.book.landmarkKind ? { landmarkKind: args.book.landmarkKind } : {}), ...(args.scaleLineup ? { scaleLineup: AUDITION_SCALE_LINEUP_VERSION } : {}),
     ...(args.recovery ? { recovery: STAGE_RECOVERY_VERSION } : {}),

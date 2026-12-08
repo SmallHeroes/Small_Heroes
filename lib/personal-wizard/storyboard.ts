@@ -34,7 +34,8 @@ import { validateStoryboardMoments, drawnStates, planAtDrawnInstant, momentRende
   STORYBOARD_MOMENTS_VERSION, momentWholeBookDraftSchema, ownedMomentWholeBookDraftSchema, drawnInstantWholeBookDraftSchema,
   ownedDrawnInstantWholeBookDraftSchema, type StoryboardMoments } from './storyboard-moments';
 import { DRAWN_INSTANT_CONTRACT_VERSION, DRAWN_INSTANT_STORYBOARD_ADDENDUM, drawnInstantGaps, drawnInstantFinding } from './storyboard-drawn-instant';
-import { STORYBOARD_OWNER_ACCEPTANCE_VERSION, assertStoryboardOwnerAcceptance } from './storyboard-owner-acceptance';
+import { STORYBOARD_OWNER_ACCEPTANCE_VERSION, assertStoryboardOwnerAcceptance, type StoryboardOwnerAcceptance } from './storyboard-owner-acceptance';
+import { BOOK_RECORD_CONTINUE_V1 } from './book-continue-policy';
 import { LANDMARK_KIND_CONTRACT_VERSION, KIND_STORYBOARD_ADDENDUM, landmarkKinds } from './storyboard-landmark-kind';
 import { INSTANCE_DISTINCTION_VERSION, INSTANCE_STORYBOARD_ADDENDUM, instanceDistinction, splitLocationPopulations, withLocationPopulations,
   type InstanceDistinction } from './storyboard-instance-distinction';
@@ -892,12 +893,28 @@ export function storyboardOwnerAcceptance(book: PersonalStoryboard, rawReview: u
 function bindOwnerAcceptance(book: PersonalStoryboard, decision: StoryboardReviewDecision, acceptance: unknown) {
   assertStoryboardOwnerAcceptance(acceptance);
   if (reviewAdmits(decision)) fail('owner_acceptance_not_needed');
-  if (book.sceneRelations && decision.impact?.blocking.some(f => f.category === 'scene_relations' ||
+  // book-record-continue/v1 (owner rule 2026-12-08): the owner accepted every held finding in advance, scene relations included.
+  if (book.sceneRelations && acceptance.acceptedBy !== BOOK_RECORD_CONTINUE_V1 && decision.impact?.blocking.some(f => f.category === 'scene_relations' ||
       f.issues.some(i => /^p\d+:scene_relations$/.test(i.ref))))
     fail('scene_relations_owner_acceptance');
   if (acceptance.storyboardDigest !== book.storyboardDigest || acceptance.reviewDigest !== decision.reviewDigest ||
       canonicalJson(acceptance.acceptedFindings) !== canonicalJson(storyboardRepairFindings(decision.review))) fail('owner_acceptance_binding');
   return { version: STORYBOARD_OWNER_ACCEPTANCE_VERSION, acceptanceDigest: digest(acceptance) };
+}
+
+/**
+ * book-record-continue/v1: the owner's standing acceptance of a held storyboard, derived (never chosen) from exactly this book and its
+ * review: every unsupported check verbatim, in the review's order. Undefined when the review admits the board (no acceptance needed).
+ * Deterministic, so every re-check (page review, readmission, acceptance) re-derives the same packet.
+ */
+export function bookContinuationStoryboardAcceptance(book: PersonalStoryboard, rawReview: unknown): StoryboardOwnerAcceptance | undefined {
+  const decision = storyboardReviewDisposition(book, rawReview);
+  if (reviewAdmits(decision)) return undefined;
+  const acceptedFindings = storyboardRepairFindings(decision.review);
+  if (!acceptedFindings.length) return undefined;
+  return { version: STORYBOARD_OWNER_ACCEPTANCE_VERSION, storyboardDigest: book.storyboardDigest, reviewDigest: decision.reviewDigest,
+    acceptedFindings, acceptedBy: BOOK_RECORD_CONTINUE_V1,
+    approval: 'Owner rule 2026-12-08: record every blocker aside and continue the book; fix the recorded findings after it exists.' };
 }
 
 type PersonalStoryboardFrameSource = { request: unknown; writerResult: unknown; options: PersonalWizardOptions;

@@ -1,5 +1,7 @@
 import 'server-only';
 import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, COVER_CAMERA_RECOVERY, LANDMARK_REVIEW_CATALOGUE, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY, type SavedPageHold } from './saved-page-recovery-policy';
+import { BOOK_RECORD_CONTINUE_V1 } from './book-continue-policy';
+import { bookContinuationStoryboardAcceptance } from './storyboard';
 import { illustrateReviewedAudition, auditionSheetDesigns, reviewedAuditionPolicy, LANDMARK_COVERAGE_TOPOLOGY_VERSION, REFERENCE_QUALIFICATION_VERSION, BOUND_PAGE_RETRY_POLICY, UNUSABLE_REVIEW_CODES, type ScenePreservationRun, type SavedPage, type ExhaustedFrameEdit, type SavedFrameReviewTarget, type FrameSweepControl } from './simple-book-reviewed-audition';
 import { SCENE_PRESERVATION_VERSION, SCENE_PRESERVATION_MODE } from './scene-preservation';
 import { COMPANION_SCALE_SAMPLE_GATE, COMPANION_SCALE_VERSION } from './companion-scale';
@@ -35,7 +37,7 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
   frameSweep?: FrameSweepControl;
   frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
   pageDelivery?: typeof PAGE_DELIVERY_LADDER; pageEvidence?: typeof PAGE_EVIDENCE_RECOVERY; companionScaleUnconfigured?: true;
-  coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold},
+  coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold; ownerAcceptance?: unknown},
   terminalRender=false,resumePages?:Partial<Record<number,SavedPage>>,spentReviewReasks=0,
   verifiedReadmissionPrefix?:Readonly<Partial<Record<number,SavedPage>>>){
   const pages=[...args.pages],allowed=new Set(nativePageProofSteps(pages,attempts,options.reviewReask===true)),used=new Set<string>();
@@ -102,6 +104,8 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   frameSweep?: FrameSweepControl;
   frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
   pageDelivery?: typeof PAGE_DELIVERY_LADDER;
+  /** book-record-continue/v1: on the ladder only (the floor ships the best safety-clean attempt, recorded). */
+  bookContinuation?: typeof BOOK_RECORD_CONTINUE_V1;
   /** page-evidence-recovery/v1: on the ladder only (doubt is rechecked or reported; identity corrections name the measured cause). */
   pageEvidence?: typeof PAGE_EVIDENCE_RECOVERY;
   /** The order's offered companion has no approved numeric range (engineStoryboardContracts): its book carries no scale authority. */
@@ -109,7 +113,8 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   replayLandmarkFrames?: true;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold }){
   if(!args)fail('page_proof_scope');
-  const {resumePages,verifiedReadmissionPrefix,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,pageDelivery,pageEvidence,companionScaleUnconfigured,replayLandmarkFrames,...base}=args;
+  const {resumePages,verifiedReadmissionPrefix,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,pageDelivery,pageEvidence,companionScaleUnconfigured,replayLandmarkFrames,bookContinuation,...base}=args;
+  if (bookContinuation !== undefined && (bookContinuation !== BOOK_RECORD_CONTINUE_V1 || pageDelivery !== PAGE_DELIVERY_LADDER)) fail('page_proof_scope');
   if (companionScaleUnconfigured !== undefined && companionScaleUnconfigured !== true) fail('page_proof_scope');
   if (pageEvidence !== undefined && (pageEvidence !== PAGE_EVIDENCE_RECOVERY || pageDelivery !== PAGE_DELIVERY_LADDER)) fail('page_proof_scope');
   if (pageDelivery !== undefined && (pageDelivery !== PAGE_DELIVERY_LADDER || pageRedraw !== PAGE_REDRAW_RECOVERY || frameSweep || coverContinuation ||
@@ -162,7 +167,10 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   return fencedFrames(base,pageRetryPolicy ? 2 : NATIVE_BOOK_PAGE_ATTEMPTS,{reviewReask:true,pictureBookReview,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,
     ...(pageRedraw?{pageRedraw}:{}), coverCameraRecovery, coverContinuation, landmarkReviewCatalogue, landmarkReviewContinuation, frameReviewContinuation, frameSweep,
     ...(frameContinuityDraw?{frameContinuityDraw}:{}), ...(reviewCalibration?{reviewCalibration}:{}), ...(reviewErrorRecovery?{reviewErrorRecovery}:{}),
-    ...(pageDelivery?{pageDelivery}:{}), ...(pageEvidence?{pageEvidence}:{}), ...(companionScaleUnconfigured?{companionScaleUnconfigured}:{})},true,
+    ...(pageDelivery?{pageDelivery}:{}), ...(pageEvidence?{pageEvidence}:{}), ...(companionScaleUnconfigured?{companionScaleUnconfigured}:{}),
+    ...(bookContinuation?{bookContinuation}:{}),
+    // book-record-continue/v1: a held storyboard is framed under the owner's standing acceptance, derived from this book and its review.
+    ...(bookContinuation?(a=>a?{ownerAcceptance:a}:{})(bookContinuationStoryboardAcceptance(base.book,base.rawReview)):{})},true,
     resumePages,spentReviewReasks,verifiedReadmissionPrefix);
 }
 /**

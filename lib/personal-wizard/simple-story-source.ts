@@ -6,8 +6,9 @@ import { canonicalJson } from './request-acceptance';
 import { personalStoryResultObjectSchema, personalStoryResultSchema, personalSimpleRepairResultObjectSchema, personalSimpleRepairResultSchema,
   personalSimpleContinuationResultObjectSchema, personalSimpleContinuationResultSchema } from './story-contract';
 import { SIMPLE_STORY_ENGINE_VERSION, prepareSimpleStory, simpleAuthorCall, simpleEditorCall, simpleStoryDraftSchema,
-  checkSimpleStory, editorFindings, compileSimpleStory, type SimpleStoryCall } from './simple-story-engine';
+  checkSimpleStory, editorFindings, compileSimpleStory, continueSimpleStory, type SimpleStoryCall } from './simple-story-engine';
 import type { SimpleEditorGuidance } from './simple-story-engine';
+import { BOOK_RECORD_CONTINUE_V1, type BookContinuePolicy } from './book-continue-policy';
 import { causalReviewPackets, compileCausalSourceReading, causalDigest } from './story-causal-experiment';
 import { preparePersonalStory } from './story-writer';
 import { CAUSAL_MODELS } from '../../scripts/personal-causal-trial-adapters';
@@ -66,7 +67,15 @@ const receipt = z.union([cliReceipt, solReceipt, anthropicReceipt]);
 const evidenceSchema = (pages: number, experience?: SimpleStoryExperience) => z.object({ source: binding, shape: z.string(), seed: z.string(), appearance: z.unknown(),
   draft: simpleStoryDraftSchema(pages, experience), draftCheck: z.unknown(), findings: z.array(z.string()), edited: simpleStoryDraftSchema(pages, experience),
   editorChanges: z.array(z.string().min(1).max(400)).max(12), finalCheck: z.unknown(),
-  calls: z.object({ author: hash, editor: hash }).strict() }).strict();
+  calls: z.object({ author: hash, editor: hash }).strict(),
+  // book-record-continue/v1: recomputed by admission from `edited` (continueSimpleStory); never trusted as supplied.
+  continued: z.object({ policy: z.literal(BOOK_RECORD_CONTINUE_V1), story: simpleStoryDraftSchema(pages, experience),
+    deferred: z.array(z.string()).min(1), corrections: z.unknown() }).strict().optional() }).strict();
+/** The story a source compiles: the recorded continuation when present, else the editor's text. */
+const compiledStory = (evidence: { edited: SimpleStoryDraftOf; continued?: { story: SimpleStoryDraftOf } }) => evidence.continued?.story ?? evidence.edited;
+type SimpleStoryDraftOf = z.infer<ReturnType<typeof simpleStoryDraftSchema>>;
+/** Evidence without its continuation, for lineage comparisons that replace the editor's result. */
+const withoutContinued = <T extends { continued?: unknown }>(evidence: T) => { const { continued: _continued, ...rest } = evidence; return rest; };
 
 // Separate from the old v3 editing receipt. Archive schemas remain readable, not current permission.
 const originalSimpleStoryResultSchema = personalStoryResultObjectSchema.extend({ simpleSource: z.object({
@@ -136,8 +145,8 @@ function historicalReadingPackets(request: unknown, result: CurrentSimpleStoryRe
   const repaired = 'repair' in result.simpleSource;
   const continued = result.simpleSource.version === HOSTED_CONTINUED_SIMPLE_SOURCE_VERSION;
   const baseline = 'repair' in result.simpleSource
-    ? evidenceSchema(prepared.book.pages, prepared.book.storyExperience).parse(
-      (continued ? hostedRepairResult : originalSimpleStoryResultSchema).parse(result.simpleSource.repair.prior).simpleSource.evidence).edited
+    ? compiledStory(evidenceSchema(prepared.book.pages, prepared.book.storyExperience).parse(
+      (continued ? hostedRepairResult : originalSimpleStoryResultSchema).parse(result.simpleSource.repair.prior).simpleSource.evidence))
     : evidence.draft;
   const original = compileSimpleStory(prepared, baseline, result.accounting, continued ? 'continuation' : repaired);
   const document = (r: typeof original) => ({ plan: r.plan, manuscript: r.manuscript,
@@ -295,13 +304,17 @@ export function admitCurrentSimpleStorySource(request: unknown, raw: unknown, op
     const findings = editorFindings(prepared, draftCheck);
     if (canonicalJson(evidence.draftCheck) !== canonicalJson(draftCheck) || canonicalJson(evidence.finalCheck) !== canonicalJson(finalCheck) ||
         canonicalJson(evidence.findings) !== canonicalJson(findings)) return fail('checks_binding');
-    if (finalCheck.hard.length) return fail('mechanical_held');
+    // book-record-continue/v1: a recorded continuation must be exactly the deterministic one for this edited text.
+    const continuation = evidence.continued ? continueSimpleStory(prepared, evidence.edited) : null;
+    if (evidence.continued && canonicalJson(continuation) !== canonicalJson(evidence.continued)) return fail('continued_binding');
+    if (finalCheck.hard.length && !continuation) return fail('mechanical_held');
     const repair = repairEvidence ? prepareSimpleStoryRepair(request, repairEvidence.prior, repairEvidence.readings, options,
       'policy' in repairEvidence ? storyContentRepairPolicySchema.parse(repairEvidence.policy) : undefined,
       continued ? simpleSource.repair.continuationRange : undefined) : null;
     if (repair && (canonicalJson(repairEvidence!.guidance) !== canonicalJson(repair.guidance) ||
-        canonicalJson({ ...evidence, edited: repair.priorEvidence.edited, editorChanges: repair.priorEvidence.editorChanges,
-          finalCheck: repair.priorEvidence.finalCheck, calls: repair.priorEvidence.calls }) !== canonicalJson(repair.priorEvidence))) return fail('repair_lineage');
+        canonicalJson({ ...withoutContinued(evidence), edited: repair.priorEvidence.edited, editorChanges: repair.priorEvidence.editorChanges,
+          finalCheck: repair.priorEvidence.finalCheck, calls: repair.priorEvidence.calls,
+          ...(repair.priorEvidence.continued ? { continued: repair.priorEvidence.continued } : {}) }) !== canonicalJson(repair.priorEvidence))) return fail('repair_lineage');
     if (repair?.editablePages) {
       const violation = storyRepairScopeViolation(repair.priorEvidence.edited, evidence.edited, repair.editablePages);
       if (violation) return fail(violation);
@@ -330,7 +343,7 @@ export function admitCurrentSimpleStorySource(request: unknown, raw: unknown, op
       return fail('accounting_binding');
     if (repair && repair.guidance.findings.some(f => evidence.editorChanges.filter(s =>
       s.startsWith(`${f.id} changed:`) || s.startsWith(`${f.id} kept:`)).length !== 1)) return fail('repair_disposition');
-    const compiled = compileSimpleStory(prepared, evidence.edited, result.accounting, continued ? 'continuation' : !!repair);
+    const compiled = compileSimpleStory(prepared, compiledStory(evidence), result.accounting, continued ? 'continuation' : !!repair);
     if (canonicalJson(common) !== canonicalJson(compiled)) return fail('final_binding');
     return structuredClone(result);
   } catch (error) { if (error instanceof SimpleStorySourceError) throw error; return fail('invalid'); }
@@ -338,7 +351,8 @@ export function admitCurrentSimpleStorySource(request: unknown, raw: unknown, op
 
 /** One actual fresh editor receipt, preserving original author and prior editor provenance and all writing costs. */
 export function createRepairedSimpleStorySource(request: unknown, prior: unknown, readings: unknown[], rawReceipt: unknown,
-  options: PersonalWizardOptions, reservedUsd: number, policy?: StoryContentRepairPolicy, continuationRange?: StoryRepairRange) {
+  options: PersonalWizardOptions, reservedUsd: number, policy?: StoryContentRepairPolicy, continuationRange?: StoryRepairRange,
+  continuePolicy?: BookContinuePolicy) {
   const ready = prepareSimpleStoryRepair(request, prior, readings, options, policy, continuationRange);
   const sol = !!policy || ready.prior.simpleSource.version === SOL_SIMPLE_SOURCE_VERSION;
   const editor = sol ? projectSimpleSolReceipt(ready.call, rawReceipt) : projectSimpleCliReceipt(ready.call, rawReceipt);
@@ -347,14 +361,16 @@ export function createRepairedSimpleStorySource(request: unknown, prior: unknown
   const edited = simpleStoryDraftSchema(ready.prepared.book.pages, ready.prepared.book.storyExperience).parse(rawEdited);
   const finalCheck = checkSimpleStory(ready.prepared, edited);
   const draftCheck = checkSimpleStory(ready.prepared, ready.priorEvidence.draft);
-  const evidence = { ...ready.priorEvidence, shape: ready.prepared.shape.id, appearance: ready.prepared.book.companion.appearance,
+  if (continuePolicy !== undefined && continuePolicy !== BOOK_RECORD_CONTINUE_V1) return fail('continue_policy');
+  const continuation = continuePolicy && finalCheck.hard.length ? continueSimpleStory(ready.prepared, edited) : null;
+  const evidence = { ...withoutContinued(ready.priorEvidence), shape: ready.prepared.shape.id, appearance: ready.prepared.book.companion.appearance,
     draftCheck, findings: editorFindings(ready.prepared, draftCheck), edited, editorChanges: editorChanges as string[], finalCheck,
-    calls: { author: ready.priorEvidence.calls.author, editor: callDigest(ready.call) } };
+    calls: { author: ready.priorEvidence.calls.author, editor: callDigest(ready.call) }, ...(continuation ? { continued: continuation } : {}) };
   const author = ready.prior.simpleSource.author, priorEditor = ready.prior.simpleSource.editor;
   const accounting = { ...ready.prior.accounting, providerCalls: continuationRange ? 4 : 3, reservedUsd: ready.prior.accounting.reservedUsd + (policy ? 0 : reservedUsd),
     estimatedUsd: policy ? null : (author.estimatedMicroUsd + priorEditor.estimatedMicroUsd + editor.estimatedMicroUsd) / 1e6,
     usage: [...ready.prior.accounting.usage, editor.usage] };
-  const result = compileSimpleStory(ready.prepared, edited, accounting, continuationRange ? 'continuation' : true);
+  const result = compileSimpleStory(ready.prepared, continuation?.story ?? edited, accounting, continuationRange ? 'continuation' : true);
   const version = continuationRange ? HOSTED_CONTINUED_SIMPLE_SOURCE_VERSION :
     policy ? HOSTED_REPAIRED_SIMPLE_SOURCE_VERSION : sol ? SOL_REPAIRED_SOURCE_VERSION : REPAIRED_SIMPLE_SOURCE_VERSION;
   const source = admitCurrentSimpleStorySource(request, { ...result, simpleSource: { version, evidence, author, editor,

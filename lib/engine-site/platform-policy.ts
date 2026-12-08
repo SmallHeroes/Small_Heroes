@@ -22,6 +22,7 @@ import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAI
 import { LOCATION_SHEET_PROJECTION_V2 } from '@/lib/personal-wizard/location-sheet-projection';
 import { ENTITY_MATERIAL_FUNCTION_V2, STORYBOARD_LOCALIZED_FINDING_V1, STORYBOARD_REFUSAL_RECOVERY_V1, STORYBOARD_REQUIREMENT_SHAPE_V1 } from '@/lib/personal-wizard/engine-continuity-contracts';
 import { STORY_COMPARISON_IMPACT_V1 } from '@/lib/personal-wizard/story-comparison-impact';
+import { BOOK_RECORD_CONTINUE_V1 } from '@/lib/personal-wizard/book-continue-policy';
 import { storyContentRepairPolicySchema, type StoryContentRepairPolicy } from '@/lib/personal-wizard/story-content-repair-policy';
 import { ENGINE_STORY_REPAIR_SLOTS } from './story-content-repair-policy';
 import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
@@ -64,6 +65,7 @@ export const engineSpendPolicySchema = z.object({
     storyboardRefusalRepairPolicy: z.literal(STORYBOARD_REFUSAL_REPAIR_VERSION).optional(),
     storyboardRefusalRecoveryPolicy: z.literal(STORYBOARD_REFUSAL_RECOVERY_V1).optional(),
     storyboardLocalizedFindingPolicy: z.literal(STORYBOARD_LOCALIZED_FINDING_V1).optional(),
+    bookContinuationPolicy: z.literal(BOOK_RECORD_CONTINUE_V1).optional(),
     storyboardAppearanceSource: z.literal(STORYBOARD_APPEARANCE_SOURCE).optional(),
     landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
     frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
@@ -84,7 +86,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
   if (!policy.engineProfile) return {};
   const { hostedResponsesWaitPolicy, hostedLocationsRepairPolicy, locationsSheetDirectionPolicy, hostedSheetRepairPolicy, materialFunctionPolicy, storyComparisonPolicy, storyContentRepairPolicy,
     storyComparisonOutputRetryPolicy, savedPageRecoveryPolicy, pageRedrawRecoveryPolicy, narrationRetryPolicy,
-    storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy, storyboardRefusalRecoveryPolicy, storyboardLocalizedFindingPolicy, storyboardAppearanceSource, coverCameraRecoveryPolicy,
+    storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy, storyboardRefusalRecoveryPolicy, storyboardLocalizedFindingPolicy, bookContinuationPolicy, storyboardAppearanceSource, coverCameraRecoveryPolicy,
     landmarkReviewCatalogue, frameReviewMateriality, frameContinuityDrawPolicy, reviewCalibrationPolicy, reviewErrorRecoveryPolicy,
     pageDeliveryPolicy, pageEvidenceRecoveryPolicy, storyboardRepairCapacityPolicy, storyboardSpanCapacityPolicy, materialEvidenceSpanPolicy,
     boundPopulationDistinctionPolicy } = policy.engineProfile;
@@ -108,6 +110,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
     ...(storyboardRefusalRepairPolicy ? { storyboardRefusalRepairPolicy } : {}),
     ...(storyboardRefusalRecoveryPolicy ? { storyboardRefusalRecoveryPolicy } : {}),
     ...(storyboardLocalizedFindingPolicy ? { storyboardLocalizedFindingPolicy } : {}),
+    ...(bookContinuationPolicy ? { bookContinuationPolicy } : {}),
     ...(storyboardAppearanceSource ? { storyboardAppearanceSource } : {}),
     ...(landmarkReviewCatalogue ? { landmarkReviewCatalogue } : {}),
     ...(frameReviewMateriality ? { frameReviewMateriality } : {}),
@@ -232,6 +235,10 @@ export function configuredEngineSpendPolicy(env: Readonly<Record<string, string 
     engineSiteFail('engine_refusal_repair_qa_scope_required');
   if (policy.engineProfile?.storyboardRefusalRecoveryPolicy && !policy.qaWorkerDispatch)
     engineSiteFail('engine_refusal_recovery_qa_scope_required');
+  if (policy.engineProfile?.bookContinuationPolicy && !policy.qaWorkerDispatch)
+    engineSiteFail('engine_book_continuation_qa_scope_required');
+  if (policy.engineProfile?.bookContinuationPolicy && !policy.engineProfile.pageDeliveryPolicy)
+    engineSiteFail('engine_book_continuation_delivery_ladder_required');
   if (policy.engineProfile?.storyboardLocalizedFindingPolicy && !policy.qaWorkerDispatch)
     engineSiteFail('engine_localized_finding_qa_scope_required');
   if (policy.engineProfile?.storyboardAppearanceSource && !policy.qaWorkerDispatch)
@@ -290,7 +297,7 @@ export function assertEnginePolicyCurrent(authority: EngineOrderAuthority, env: 
   if (authority.storyboardSpanCapacityPolicy !== profile.storyboardSpanCapacityPolicy) engineSiteFail('engine_runtime_policy_changed');
   if (authority.materialEvidenceSpanPolicy !== profile.materialEvidenceSpanPolicy ||
       authority.boundPopulationDistinctionPolicy !== profile.boundPopulationDistinctionPolicy) engineSiteFail('engine_runtime_policy_changed');
-  for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy', 'hostedResponsesWaitPolicy', 'hostedLocationsRepairPolicy', 'locationsSheetDirectionPolicy', 'hostedSheetRepairPolicy', 'materialFunctionPolicy', 'storyComparisonPolicy', 'storyContentRepairPolicy', 'storyComparisonOutputRetryPolicy', 'savedPageRecoveryPolicy', 'pageRedrawRecoveryPolicy', 'narrationRetryPolicy', 'storyboardRequirementShapePolicy', 'storyboardRefusalRepairPolicy', 'storyboardRefusalRecoveryPolicy', 'storyboardLocalizedFindingPolicy', 'storyboardAppearanceSource', 'landmarkReviewCatalogue'] as const)
+  for (const key of ['currentEngine', 'authorTransport', 'responseSchemaPolicy', 'storyboardBindingPolicy', 'locationSheetPolicy', 'storyboardConcurrencyPolicy', 'imageModelPolicy', 'hostedResponsesWaitPolicy', 'hostedLocationsRepairPolicy', 'locationsSheetDirectionPolicy', 'hostedSheetRepairPolicy', 'materialFunctionPolicy', 'storyComparisonPolicy', 'storyContentRepairPolicy', 'storyComparisonOutputRetryPolicy', 'savedPageRecoveryPolicy', 'pageRedrawRecoveryPolicy', 'narrationRetryPolicy', 'storyboardRequirementShapePolicy', 'storyboardRefusalRepairPolicy', 'storyboardRefusalRecoveryPolicy', 'storyboardLocalizedFindingPolicy', 'bookContinuationPolicy', 'storyboardAppearanceSource', 'landmarkReviewCatalogue'] as const)
     if (canonicalHash(authority[key] ?? null) !== canonicalHash(profile[key] ?? null)) engineSiteFail('engine_runtime_policy_changed');
   digestSchema.parse(authority.policySha256);
 }

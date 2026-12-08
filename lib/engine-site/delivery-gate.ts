@@ -3,10 +3,11 @@ import 'server-only';
 import { z } from 'zod';
 import { canonicalHash } from '@/lib/canonical-json';
 import {
-  attemptStatus, pageDeliverable,
+  attemptStatus, pageShippable,
   type AuditionAttempt, type PageDelivery,
 } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { PAGE_DELIVERY_LADDER } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { BOOK_RECORD_CONTINUE_V1 } from '@/lib/personal-wizard/book-continue-policy';
 import {
   authorityDigest, bookDigest, boundBookManifest, digestSchema, engineSiteFail,
   identifierSchema, utcSchema,
@@ -52,7 +53,8 @@ export function evaluateAutomaticAcceptance(input: {
       // page-delivery-ladder/v1: a re-derived delivery ships its chosen attempt only when that attempt is deliverable by the same rule
       // as the engine (never unsafe, unverified, wrong-child, anatomy or invalid-citation); its residuals stay in the private report.
       const delivered = input.authority.pageDeliveryPolicy === PAGE_DELIVERY_LADDER && frame.delivery?.version === PAGE_DELIVERY_LADDER &&
-        pageDeliverable({ attempt: 0, review: null, ...frame.attempt, status } as AuditionAttempt);
+        pageShippable({ attempt: 0, review: null, ...frame.attempt, status } as AuditionAttempt, frame.delivery,
+          input.authority.bookContinuationPolicy === BOOK_RECORD_CONTINUE_V1);
       if (status !== 'qa_supported' && !delivered) holds.add('engine_page_held');
     } catch { holds.add('engine_evidence_unusable'); }
   }

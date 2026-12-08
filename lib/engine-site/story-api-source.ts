@@ -56,6 +56,8 @@ export function createEngineStoryApiSource(authority: EngineOrderAuthority, requ
   options: PersonalWizardOptions, seed: string, generated: Awaited<ReturnType<typeof writeSimpleStory>>,
   records: Record<'author' | 'editor', EngineProviderResult>) {
   const prepared = prepareSimpleStory(request, options, seed, SIMPLE_CHILD_MOMENTUM_EXPERIENCE);
+  // A continued story belongs only to an order that selected book-record-continue/v1 at creation.
+  if ('continued' in generated.evidence && authority.bookContinuationPolicy === undefined) throw Error('engine_story_continuation_unselected');
   const author = simpleAuthorCall(prepared);
   const editor = simpleEditorCall(prepared, generated.evidence.draft, generated.evidence.findings);
   return admitCurrentSimpleStorySource(request, { ...generated.result, simpleSource: {

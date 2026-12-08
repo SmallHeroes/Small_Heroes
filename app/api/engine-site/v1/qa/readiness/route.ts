@@ -82,6 +82,7 @@ export async function GET() {
       ...(policy.engineProfile?.storyboardLocalizedFindingPolicy ? {
         storyboardLocalizedFindingPolicy: policy.engineProfile.storyboardLocalizedFindingPolicy,
       } : {}),
+      ...(policy.engineProfile?.bookContinuationPolicy ? { bookContinuationPolicy: policy.engineProfile.bookContinuationPolicy } : {}),
       ...(policy.engineProfile?.storyboardAppearanceSource ? { storyboardAppearanceSource: policy.engineProfile.storyboardAppearanceSource } : {}),
       ...(policy.engineProfile?.landmarkReviewCatalogue ? { landmarkReviewCatalogue: policy.engineProfile.landmarkReviewCatalogue } : {}),
       ...(policy.engineProfile?.frameReviewMateriality ? { frameReviewMateriality: policy.engineProfile.frameReviewMateriality } : {}),

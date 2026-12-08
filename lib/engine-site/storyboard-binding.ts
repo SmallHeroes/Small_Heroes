@@ -27,6 +27,7 @@ import { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP, ENGINE_BOUND_REPAI
 import { ENGINE_RESPONSE_SCHEMA_POLICY } from './response-schema';
 import { engineBoardCompileFlags, enginePreparationContracts, engineStoryboardContracts } from './storyboard-concurrency-policy';
 import type { EngineOrderAuthority } from './contract';
+import { BOOK_RECORD_CONTINUE_V1 } from '@/lib/personal-wizard/book-continue-policy';
 
 export { ENGINE_STORYBOARD_BINDING, ENGINE_BOUND_REVIEW_STEP } from './storyboard-binding-policy';
 const supported = (s:string) => ['review_supported','review_supported_with_notes'].includes(s);
@@ -58,7 +59,8 @@ export function admitEngineBindingParent(runtime:EngineRuntime,snapshot:StorySna
  // A held parent binds ONLY through this order's typed population supplement (storyboard-population-supplement/v1): the held decision and
  // the raw draft/review stay exactly as they are; the bound candidate gains only the named kinds and the fresh bound review judges it.
  const held=supported(review.disposition)?undefined:engineHeldBoardSupplement(authority,book,initial.diagnostic.rawReview,initial.draft);
- if(!supported(review.disposition)&&!held)engineSiteFail('engine_binding_parent_not_supported');
+ // book-record-continue/v1: a held parent without a supplement still binds; its held review is a deferred finding, never a pass.
+ if(!supported(review.disposition)&&!held&&authority.bookContinuationPolicy!==BOOK_RECORD_CONTINUE_V1)engineSiteFail('engine_binding_parent_not_supported');
  // Resolutions exist only as the answer to a diagnosis that an ordinary repair of this stage carried and the compile above verified them
  // against. Any other history (no repair, a compile-refusal repair, resolutions the compiled plan does not carry) is unbound: it stops.
  const derived=storyboardBoundCandidate(initial.draft);

@@ -1,5 +1,54 @@
 # SmallHeroes — Current Technical State
 
+## 2026-12-08 — The book records its blockers and continues (`book-record-continue/v1`, QA only)
+
+- QA order `cmxes62xb0002nw024ee7moik` held at the story stage with `simple_story_unknown_fact`: the editor's page map cited a fact id that the brief does not hold. It was about $0.15 in, after the author and the editor. A quality hold cannot be operator-resumed, and the QA queue binds an order to its payment deployment, so that order stays as the recorded failure.
+- Owner rule (Guy, 2026-12-08): no blocker stops the book. Every blocker is recorded aside and fixed after the book exists. The opt-in, prospective `book-record-continue/v1` policy implements this:
+  - Spend-policy field: `engineProfile.bookContinuationPolicy`. Order authority field: `bookContinuationPolicy`.
+  - It needs the QA queue and the current engine. It is in the current-engine key list and is shown by the readiness route.
+  - Older orders are unchanged.
+- What continues, and what is recorded:
+  - **Story.** A deterministic `continueSimpleStory` corrects data-level hard checks:
+    - A fact id that the brief lacks is renamed when it matches after normalisation, otherwise dropped.
+    - An interest with no mapping gets one page, chosen from the prose or else page 1.
+    - Moment pages that are out of range or duplicated are dropped or clamped.
+    - Text-level codes (dash or direction in prose, an excluded subject, a missing child or companion name) are recorded and kept.
+    - The result is saved as `evidence.continued` = {policy, story, deferred, corrections} beside the digest-bound editor output.
+    - Admission recomputes the continuation and refuses a mismatch (`continued_binding`). A non-continuable code still holds.
+  - **Story reviews.** A refused content repair, a refused reading, a comparison retry hold and material reading findings are recorded instead of stopping.
+  - **Storyboard.** The initial, child-binding-cap and final board holds are recorded. A held parent binds without a supplement.
+  - **Reference sheets.** A held sheet with a candidate is kept and recorded. Safety holds still stop.
+  - **Pages.** When the ladder has no deliverable attempt, a floor ships the best attempt that is free of safety findings (`delivery.floor`). Materialize, the delivery gate and restore accept the floor only under the policy. A safety-blocked attempt never ships.
+- Fixes after the independent review (HOLD, P0-1, P0-2, P1-1, P1-2, P2-2 to P2-4, P3):
+  - A held storyboard is now framed for its pages (P0-1). Before, continuation only let the board through, and page 0 still threw `held_uncertain`.
+    - `bookContinuationStoryboardAcceptance` derives the owner's standing acceptance from the book and its review (every unsupported check, verbatim), using the existing `storyboard-owner-acceptance/v1` binding.
+    - The native book, frame repair, readmission and acceptance all re-derive the same packet.
+  - A held sheet no longer stops the book at `audition_reference_unqualified` (P0-2). It conditions pages as a diagnostic candidate with its known flaws.
+  - A sheet with a safety finding stops the book.
+  - The page floor now requires a measured identity and a valid review (P1-1, P2-3). Readmission re-measures the chosen page.
+  - `excluded_subject` (the parent's avoid list) is never continued: it is a child-safety and trust boundary (P1-2, Claude's decision under the no-ask rule; Guy may reverse it).
+  - The policy requires `pageDeliveryPolicy` in both the contract and the spend policy (P2-2).
+  - A replay without the meter keeps the original story when the repair editor was never dispatched (P2-4).
+  - A repair that settles on the first sheet is not saved twice (P3).
+- Remaining stop points (no artifact to continue with, or outside this scope):
+  - Operator-only paths:
+    - A refused `storyContinuation` range repair.
+    - A first sheet that is usable when its repaired sheet is safety-blocked.
+  - Admission of a continued story does not re-check the order's policy; only creation does.
+- Recorded blockers stay durable in the saved artifacts:
+  - `evidence.continued` on the story.
+  - The saved storyboard review.
+  - Sheet `status`.
+  - Page `delivery.floor`.
+- Recorded blockers are also logged as `engine_deferred_finding` JSON lines. Each line holds the order id, stage and codes, with no text, image or child content.
+- Still stopping, because there is no artifact to continue with:
+  - Non-continuable story codes.
+  - A storyboard preparation refusal or packet limit.
+  - Child-anchor holds.
+  - A sheet `invalid_review`.
+  - A page whose every attempt is safety-blocked.
+- Acceptance: offline only, zero provider calls. The 157-call/$12 caps are unchanged. Rollback: omit the spend-policy field.
+
 ## 2026-12-07 — A small storyboard finding no longer stops a whole book (local, unactivated)
 
 - The protected Omer order `cmxd345yd0002l102jqs9ojzf` held at the storyboard after 12 calls and $1.0126 in provider estimates. Its bound review raised one page-7 finding about the borrowed hat (continuity, basis unsupported). The one bound repair could change the page's composition but not the same frame's `props[borrowed_hat].state`. The repair review then held a direction/state contradiction. The order stays as the recorded failure; nothing about it was resumed or changed.

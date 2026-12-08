@@ -44,6 +44,8 @@ import { PAGE_EVIDENCE_RECOVERY } from '@/lib/personal-wizard/page-evidence-reco
 import { REVIEW_ERROR_RECOVERY } from '@/lib/personal-wizard/review-error-recovery-policy';
 import { QA_FRAME_REPAIR_COMPLETE, qaFrameRepairAllowsStep, qaFrameRepairAuthoritySchema, qaFrameRepairTargetSteps } from './qa-frame-repair-policy';
 
+import { BOOK_RECORD_CONTINUE_V1 } from '@/lib/personal-wizard/book-continue-policy';
+
 export const ENGINE_SITE_PROTOCOL = 'engine-site/v1' as const;
 export const STORYBOARD_APPEARANCE_SOURCE = 'storyboard-appearance-source/v1' as const;
 export const ENGINE_STORYBOARD_HELD = 'engine_storyboard_held' as const;
@@ -174,6 +176,8 @@ export const engineOrderAuthoritySchema = z.object({
   storyboardRefusalRecoveryPolicy: z.literal(STORYBOARD_REFUSAL_RECOVERY_V1).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation. Absent: any blocking storyboard finding holds the book (storyboard-localized-finding/v1). */
   storyboardLocalizedFindingPolicy: z.literal(STORYBOARD_LOCALIZED_FINDING_V1).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation. Absent: every quality hold stops the book (book-record-continue/v1). */
+  bookContinuationPolicy: z.literal(BOOK_RECORD_CONTINUE_V1).optional(),
   /** Include a description-only child's order-bound appearance in the storyboard planner and reviewer. */
   storyboardAppearanceSource: z.literal(STORYBOARD_APPEARANCE_SOURCE).optional(),
   /** Opus author through Message Batches (polled across invocations). Only within the current customer bundle. */
@@ -326,6 +330,9 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRefusalRepairPolicy'], message: 'refusal_repair_current_engine_only' });
   if (value.storyboardRefusalRecoveryPolicy !== undefined && !current)
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardRefusalRecoveryPolicy'], message: 'refusal_recovery_current_engine_only' });
+  // The page floor lives on the delivery ladder: continuation without it would still park pages and stop on a held sheet.
+  if (value.bookContinuationPolicy !== undefined && (!current || !value.pageDeliveryPolicy))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['bookContinuationPolicy'], message: 'book_continuation_current_engine_only' });
   if (value.storyboardLocalizedFindingPolicy !== undefined && (!current || !value.storyboardBindingPolicy || !value.storyboardConcurrencyPolicy))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['storyboardLocalizedFindingPolicy'], message: 'localized_finding_current_engine_only' });
   if (value.storyboardAppearanceSource !== undefined && !current)

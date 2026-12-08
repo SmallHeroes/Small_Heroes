@@ -17,7 +17,7 @@ import type { GenerateGPTImageInput, BookDesignReferenceRole } from '@/lib/gener
 import { canonicalJson } from '@/lib/personal-wizard/request-acceptance';
 import { normalizeText, type ReviewedPersonalBookRequest } from '@/lib/personal-wizard/contract';
 import type { PersonalWizardOptions } from '@/lib/personal-wizard/options';
-import { prepareCurrentPersonalStoryboard, compilePersonalStoryboard, currentPersonalStoryboardFrame, storyboardReviewDisposition, type PersonalStoryboard } from '@/lib/personal-wizard/storyboard';
+import { prepareCurrentPersonalStoryboard, compilePersonalStoryboard, currentPersonalStoryboardFrame, storyboardReviewDisposition, bookContinuationStoryboardAcceptance, type PersonalStoryboard } from '@/lib/personal-wizard/storyboard';
 import { PREPARATION_CONTRACTS } from '@/lib/personal-wizard/source-preparation-contracts';
 import { engineBoardCompileFlags, engineCompanionScaleUnconfigured, enginePreparationContracts, engineStoryboardContracts } from './storyboard-concurrency-policy';
 import type { EngineOrderAuthority } from './contract';
@@ -32,7 +32,7 @@ import { companionIdentityReference } from '@/lib/personal-wizard/companion-iden
 import { auditionSheetDesigns, auditionSheetContext, auditionSheetPrompt, auditionEntitySheetPrompt, assessAuditionReview, attemptStatus,
   selectAuditionAttempt, localEvaluationEligible, attemptStatus as assessedAttemptStatus, sameSheetContext, sheetRepairPrompt, TYPED_PAGE_CORRECTION_VERSION, BOUND_PAGE_RETRY_POLICY, ReviewedAuditionError, type AuditionAttempt, type SavedSheet, type SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { AUDITION_REVIEW_CAPACITY_VERSION } from '@/lib/personal-wizard/audition-review-capacity';
-import { auditionPageContext, LANDMARK_DESIGN_HEAD_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION, pageDeliverable, referenceStatus } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import { auditionPageContext, LANDMARK_DESIGN_HEAD_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION, pageDeliverable, pageShippable, referenceStatus } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { auditionJudgePayload } from '@/lib/personal-wizard/audition-provider-payload';
 import { runNativeBookFrames } from '@/lib/personal-wizard/native-page-proof-frames';
 import { NATIVE_BOOK_FRAMES } from '@/lib/personal-wizard/native-page-proof';
@@ -72,6 +72,8 @@ import { admitEngineBindingParent,prepareEngineBoundStoryboard,engineBoundRepair
   engineBoundDepartureRecord,prepareEngineBoundDeparture } from './storyboard-binding';
 import type { StoryboardRepair, AnyStoryboardRepair } from '@/lib/personal-wizard/storyboard-repair';
 import { prepareEngineInitialStoryboards } from './storyboard-initial-stage';
+import { BOOK_RECORD_CONTINUE_V1 } from '@/lib/personal-wizard/book-continue-policy';
+import { logDeferredFindings } from './deferred-findings';
 import { engineRefusalRepairAvailable, chainHasRefusalRepair } from './storyboard-refusal-repair-policy';
 import {assertEngineChildBindingPreparation,type AdmittedEngineChildBindingPreparation} from './local-trial-child-binding';
 import {assertEngineLocationRepairPreparation,locationRepairFindings,type AdmittedEngineLocationRepairPreparation} from './local-trial-location-repair';
@@ -81,6 +83,11 @@ import {assertEngineLocationV2RepairPreparation,locationV2RepairFindings,type Ad
 const hash = (v: unknown) => createHash('sha256').update(canonicalJson(v)).digest('hex');
 const dataURL = engineImageDataUrl;
 const supported = (status: string) => ['review_supported', 'review_supported_with_notes'].includes(status);
+/** book-record-continue/v1: a held storyboard is recorded and the book continues with it; otherwise exactly the existing stop. */
+function continueOrHold(runtime: EngineRuntime, stage: string, status: string) {
+  if (runtime.checkpoint.authority.bookContinuationPolicy !== BOOK_RECORD_CONTINUE_V1) engineSiteFail(ENGINE_STORYBOARD_HELD);
+  logDeferredFindings(runtime.checkpoint.authority.orderId, stage, [ENGINE_STORYBOARD_HELD + ':' + status]);
+}
 type OrderSnapshot = { ownerId: string; request: ReviewedPersonalBookRequest; options: PersonalWizardOptions;
   appearance: { kind: 'description'; description: string } | { kind: 'private_photo'; assetId: string };
   photoBytes?: { sha256: string; bytes: number } };
@@ -92,7 +99,8 @@ function restoreBoard(snapshot: OrderSnapshot, sourceResult: unknown, rawDraft: 
   const book = compilePersonalStoryboard(source, rawDraft, departure ? { ...engineBoardCompileFlags(authority), terminalDeparture: true } : engineBoardCompileFlags(authority));
   // The held BASE board (no child appearance) restores only under its typed population supplement, for its binding provenance; the bound
   // board the frames come from must itself be supported.
-  if (!supported(storyboardReviewDisposition(book, rawReview).disposition) &&
+  // book-record-continue/v1: a held board restores as it was; its held review is the deferred finding the book continued past.
+  if (!supported(storyboardReviewDisposition(book, rawReview).disposition) && authority?.bookContinuationPolicy !== BOOK_RECORD_CONTINUE_V1 &&
       !(existing === undefined && authority && engineHeldBoardSupplement(authority, book, rawReview, rawDraft))) engineSiteFail(ENGINE_STORYBOARD_HELD);
   return { book, source };
 }
@@ -124,11 +132,11 @@ export const engineChildAnchorPose = (authority: { purpose: string; currentEngin
   isCurrentCustomerEngine(authority) ? CHILD_ANCHOR_POSE_V3 : CHILD_ANCHOR_POSE_VERSION;
 
 /** Only the reviewed frame records feed materialization. Diagnostic rows also carry page numbers. */
-export function selectSupportedNativePages(saved: Readonly<Record<string, unknown>>, delivery?: typeof PAGE_DELIVERY_LADDER) {
+export function selectSupportedNativePages(saved: Readonly<Record<string, unknown>>, delivery?: typeof PAGE_DELIVERY_LADDER, continuation = false) {
   return NATIVE_BOOK_FRAMES.map(pageNumber => {
     const page = saved[`page_${pageNumber}`] as SavedPage | undefined;
     // page-delivery-ladder/v1: a delivered page's chosen attempt is deliverable (re-checked here, never trusted from the label).
-    const delivered = !!delivery && !!page?.delivery && pageDeliverable(page.chosen);
+    const delivered = !!delivery && !!page?.delivery && pageShippable(page.chosen, page.delivery, continuation);
     if (page?.pageNumber !== pageNumber || page.status !== 'qa_supported' && !delivered || !page.chosen?.candidate)
       engineSiteFail('engine_native_book_held');
     return page;
@@ -304,7 +312,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
       const parent=admitEngineBindingParent(runtime,snapshot,data.source,cap.initialPreparation.initial,data.initialRepair);
       const final=await prepareEngineBoundStoryboard(runtime,snapshot,data.source,ports,parent,existing);
       assertEngineChildBindingPreparation(cap,authority,runtime.checkpoint,undefined,snapshot);
-      if(!engineStoryboardSupported(final.diagnostic.status))engineSiteFail(ENGINE_STORYBOARD_HELD);
+      if(!engineStoryboardSupported(final.diagnostic.status))continueOrHold(runtime,'storyboard_bound',final.diagnostic.status);
       const companion=companionIdentityReference(snapshot.request.companion.id),companionBytes=readFileSync(companion.file);
       const companionImage={imageName:'reference_companion.png',imageSha:companion.sha256};put(companionImage,companionBytes);
       prepared={...data,childBindingParent:cap.origin,bindingParent:final.bindingParent,draft:final.draft,review:final.diagnostic.rawReview,
@@ -331,7 +339,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
       // A held base board continues ONLY into the child binding, under this order's typed population supplement (storyboard-binding); the
       // fresh bound review then decides. Absent the record, exactly the existing stop.
       if(!engineStoryboardSupported(initial.diagnostic.status)&&!(authority.storyboardBindingPolicy&&engineHeldInitialAdmitted(runtime,snapshot,source,initial,initialRepair)))
-        engineSiteFail(ENGINE_STORYBOARD_HELD);
+        continueOrHold(runtime,'storyboard_initial',initial.diagnostic.status);
       let design: string;
       let photo: { image: AuditionImage; asset: EnginePrivateAsset } | null = null;
       if (snapshot.appearance.kind === 'private_photo') {
@@ -406,7 +414,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
           final={diagnostic:departed.diagnostic,draft:departed.draft,bindingParent:departed.bindingParent};
         }
       }
-      if(!engineStoryboardSupported(final.diagnostic.status))engineSiteFail(ENGINE_STORYBOARD_HELD);
+      if(!engineStoryboardSupported(final.diagnostic.status))continueOrHold(runtime,'storyboard_final',final.diagnostic.status);
       const companion = companionIdentityReference(snapshot.request.companion.id);
       const companionImage = { imageName: 'reference_companion.png', imageSha: companion.sha256 };
       const companionBytes = readFileSync(companion.file); put(companionImage, companionBytes);
@@ -540,17 +548,19 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         const attempts = [first];
         if (hostedEntities && first.status !== 'qa_supported') {
           // One focused edit of the exact saved sheet (same drawing data plus source-derived obligations), then one fresh review.
-          attempts.push(await repairHostedSheet(HOSTED_ENTITIES_SPEC, {
+          const entityRepair = await repairHostedSheet(HOSTED_ENTITIES_SPEC, {
             db: args.db, runtime, first, contextSha: context.contextSha,
             sourceDigest: book.sourceDigest, storyboardDigest: book.storyboardDigest, child, companion,
             edit: (_requirements, findings) => render(HOSTED_ENTITIES_EDIT,
               direction + '\n' + hostedEntitiesCorrection(designs.entities, findings), [candidate, child, companion], 'book_design',
               ['rejected_edit_target', 'child_design_authority', 'companion_design_authority']),
             review: edited => reviewSheet(HOSTED_ENTITIES_REVIEW, edited, 1),
-          }));
+          });
+          // book-record-continue/v1 may settle on the first sheet itself: it is not a second attempt.
+          if (entityRepair !== first) attempts.push(entityRepair);
         }
         if (hostedRepair && first.status !== 'qa_supported') {
-          attempts.push(await repairHostedLocations({
+          const locationRepair = await repairHostedLocations({
             db: args.db, runtime, first, contextSha: context.contextSha,
             sourceDigest: book.sourceDigest, storyboardDigest: book.storyboardDigest,
             child, companion, acceptedEntities: sheets.entities.chosen.candidate,
@@ -572,10 +582,14 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
                 repairReferences, 'book_location_sheet', repairRoles);
             },
             review: edited => reviewSheet(HOSTED_LOCATIONS_REVIEW, edited, 1),
-          }));
+          });
+          if (locationRepair !== first) attempts.push(locationRepair);
         }
         const chosen = selectAuditionAttempt('sheet', attempts);
-        if (!chosen || chosen.status !== 'qa_supported') engineSiteFail('engine_reference_sheet_held');
+        // book-record-continue/v1: the best held sheet (never a safety-blocked one) is drawn from; its review is the deferred finding.
+        if (!chosen || chosen.status !== 'qa_supported' && (authority.bookContinuationPolicy !== BOOK_RECORD_CONTINUE_V1 ||
+            chosen.assessment.findings.some(f => f.impact === 'safety' || f.category === 'safety'))) engineSiteFail('engine_reference_sheet_held');
+        if (chosen.status !== 'qa_supported') logDeferredFindings(authority.orderId, `sheet_${role}`, ['engine_reference_sheet_held:' + chosen.status]);
         const previous = repair ? (currentRepair ? [...currentRepair.previousLocations, repair.attempt]
           : args.locationsV2RepairPreparation?.previousLocationAttempts ?? [repair.attempt]) : [];
         sheets[role] = { ...context, chosen, attempts: [...structuredClone(previous), ...attempts], status: chosen.status };
@@ -585,11 +599,13 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         const references = [child, companion, refs.entities.image, refs.locations.image];
         const current = { request: snapshot.request, writerResult: prepared.source, options: snapshot.options,
           readerFraming: READER_PORTRAIT_FRAMING_VERSION, ...(openingState ? { locationsOpeningState: openingState } : {}) };
+        const continuedBoard = authority.bookContinuationPolicy === BOOK_RECORD_CONTINUE_V1 ? bookContinuationStoryboardAcceptance(book, prepared.review) : undefined;
         const result = await runQaFrameRepair({ runtime, repair: frameRepair, references, put, render, judge: judged, identity,
           pictureBookReview: pictureBook, savedPageRecovery: authority.savedPageRecoveryPolicy
             ? { version: authority.savedPageRecoveryPolicy, canReask: () => false } : undefined,
           originalContext: (page, predecessor) => auditionPageContext(book,
-            currentPersonalStoryboardFrame(book, prepared.review, page, current).context, page, restored.source.companionDescription,
+            (continuedBoard === undefined ? currentPersonalStoryboardFrame(book, prepared.review, page, current)
+              : currentPersonalStoryboardFrame(book, prepared.review, page, current, continuedBoard)).context, page, restored.source.companionDescription,
             references, refs, page > 1 && book.sequence.pages[page - 1].sceneId === book.sequence.pages[page - 2].sceneId ? predecessor : null,
             LANDMARK_DESIGN_HEAD_VERSION, LANDMARK_COVERAGE_TOPOLOGY_VERSION, true,
             undefined, openingState, authority.landmarkReviewCatalogue) });
@@ -650,6 +666,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         ...(authority.reviewCalibrationPolicy ? { reviewCalibration: authority.reviewCalibrationPolicy } : {}),
         ...(authority.reviewErrorRecoveryPolicy ? { reviewErrorRecovery: authority.reviewErrorRecoveryPolicy } : {}),
         ...(authority.pageDeliveryPolicy ? { pageDelivery: authority.pageDeliveryPolicy } : {}),
+        ...(authority.pageDeliveryPolicy && authority.bookContinuationPolicy ? { bookContinuation: authority.bookContinuationPolicy } : {}),
         ...(authority.pageEvidenceRecoveryPolicy ? { pageEvidence: authority.pageEvidenceRecoveryPolicy } : {}),
         ...(engineCompanionScaleUnconfigured(authority, snapshot) ? { companionScaleUnconfigured: true as const } : {}),
         ...(landmarkReview ? { landmarkReviewContinuation: { pageNumber: landmarkReview.pageNumber, candidateSha: landmarkReview.candidateSha } } : {}),
@@ -716,7 +733,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
       }
       if(recovery?.localReaderCompletion)await runtime.save('native_evaluation_diagnostics',
         NATIVE_BOOK_FRAMES.map(n=>saved[`page_${n}`]??null));
-      const pages = recovery?.localReaderCompletion ? selectLocalEvaluationPages(saved) : selectSupportedNativePages(saved, authority.pageDeliveryPolicy);
+      const pages = recovery?.localReaderCompletion ? selectLocalEvaluationPages(saved) : selectSupportedNativePages(saved, authority.pageDeliveryPolicy, authority.bookContinuationPolicy === BOOK_RECORD_CONTINUE_V1);
       if (!recovery?.localReaderCompletion && pictureBook === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW && audition.status !== 'qa_supported_audition' &&
           !(authority.pageDeliveryPolicy && audition.status === 'delivered_with_residuals'))
         engineSiteFail('engine_native_book_held');

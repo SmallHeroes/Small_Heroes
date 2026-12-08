@@ -19,6 +19,7 @@ import { childStoryProfile, assertChildStoryProfile, CHILD_AUTHOR_INSTRUCTIONS, 
 import { resolveChildStoryShape } from './simple-story-shape-policy';
 import { MOMENTUM_AUTHOR_INSTRUCTIONS, MOMENTUM_EDITOR_INSTRUCTIONS } from './simple-story-momentum-policy';
 import { SIMPLE_WRITING_ROLES } from './simple-writing-roles';
+import { BOOK_RECORD_CONTINUE_V1, type BookContinuePolicy } from './book-continue-policy';
 
 /** The writing-contract version each explicit experience must return; one mapping for schema, preparation and source. */
 function experienceVersion(experience: SimpleStoryExperience) {
@@ -344,6 +345,62 @@ export function checkSimpleStory(prepared: PreparedSimpleStory, story: SimpleSto
     words: { target: metrics.target, perPage: metrics.pages.map(page => page.words), total: metrics.totalWords } };
 }
 
+/** Hard checks a book may continue past under book-record-continue/v1. The counts are structural (the schema already fixes them). */
+// excluded_subject is never continued: the parent's avoid list is a child-safety and trust boundary, not a deferrable finding.
+const STORY_CONTINUABLE = new Set(['unknown_fact', 'interest_unmapped', 'moment_pages', 'dash_in_prose', 'direction_in_prose',
+  'child_name_missing', 'companion_name_missing']);
+/** Hard checks of the page map and moments: data only, so a deterministic correction removes them. Prose codes stay recorded. */
+const STORY_DATA_CODES = ['unknown_fact', 'interest_unmapped', 'moment_pages'];
+export type ContinuedSimpleStory = { policy: BookContinuePolicy; story: SimpleStoryDraft; deferred: string[];
+  corrections: { droppedFactIds: string[]; renamedFactIds: { from: string; to: string }[]; interestAdded: { factId: string; page: number } | null;
+    droppedMomentPages: number[]; clampedMomentPage: number | null } };
+
+/**
+ * book-record-continue/v1 for the story: the edited story's hard findings become deferred findings and the book continues.
+ * Only the page map and the resilience moments are corrected, deterministically from the brief (a fact id is matched ignoring case
+ * and spaces or dropped; the first interest whose words appear on a page is mapped there, else on page 1; out-of-range or repeated
+ * moments are dropped, and if none remains the first is clamped onto the book). Prose is never rewritten: a prose finding is
+ * recorded and kept. Returns null when there is nothing to continue past or when a finding is not continuable.
+ */
+export function continueSimpleStory(prepared: PreparedSimpleStory, story: SimpleStoryDraft): ContinuedSimpleStory | null {
+  const check = checkSimpleStory(prepared, story), { brief } = prepared, count = brief.beats;
+  if (!check.hard.length || check.hard.some(code => !STORY_CONTINUABLE.has(code))) return null;
+  const key = (id: string) => id.normalize('NFKC').replace(/\s+/gu, '').toLowerCase();
+  const approved = new Map(brief.facts.map(fact => [key(fact.id), fact.id]));
+  const droppedFactIds: string[] = [], renamedFactIds: { from: string; to: string }[] = [];
+  const pageMap = story.pageMap.map(row => ({ ...row, factIds: [...new Set(row.factIds.flatMap(id => {
+    const hit = approved.get(key(id));
+    if (!hit) { droppedFactIds.push(id); return []; }
+    if (hit !== id) renamedFactIds.push({ from: id, to: hit });
+    return [hit];
+  }))] }));
+  const interests = brief.facts.filter(fact => fact.kind === 'interest');
+  let interestAdded: ContinuedSimpleStory['corrections']['interestAdded'] = null;
+  if (interests.length && !interests.some(fact => pageMap.some(row => row.factIds.includes(fact.id)))) {
+    const pages = story.pages.map(page => comparableText(page.text));
+    const found = interests.flatMap(fact => { const page = pages.findIndex(text => text.includes(comparableText(fact.value)));
+      return page < 0 ? [] : [{ factId: fact.id, page: page + 1 }]; })[0];
+    interestAdded = found ?? { factId: interests[0].id, page: 1 };
+    const row = pageMap[interestAdded.page - 1];
+    row.factIds = row.factIds.length < 8 ? [...row.factIds, interestAdded.factId] : [...row.factIds.slice(0, 7), interestAdded.factId];
+  }
+  const seen = new Set<number>(), droppedMomentPages: number[] = [];
+  let resilienceMoments = story.resilienceMoments.filter(moment => {
+    const keep = moment.page >= 1 && moment.page <= count && !seen.has(moment.page);
+    if (keep) seen.add(moment.page); else droppedMomentPages.push(moment.page);
+    return keep;
+  });
+  let clampedMomentPage: number | null = null;
+  if (!resilienceMoments.length) {
+    clampedMomentPage = Math.min(count, Math.max(1, story.resilienceMoments[0].page));
+    resilienceMoments = [{ ...story.resilienceMoments[0], page: clampedMomentPage }];
+  }
+  const continued = { ...story, pageMap, resilienceMoments };
+  if (checkSimpleStory(prepared, continued).hard.some(code => STORY_DATA_CODES.includes(code))) return null;
+  return { policy: BOOK_RECORD_CONTINUE_V1, story: continued, deferred: [...check.hard],
+    corrections: { droppedFactIds, renamedFactIds, interestAdded, droppedMomentPages, clampedMomentPage } };
+}
+
 /** Human-readable findings handed to the editor, never hidden prompt edits. */
 export function editorFindings(prepared: PreparedSimpleStory, check: ReturnType<typeof checkSimpleStory>): string[] {
   const { brief } = prepared, w = prepared.book.wordsPerPage, out: string[] = [];
@@ -396,7 +453,8 @@ export type SimpleStoryGenerate = (call: SimpleStoryCall) => Promise<{ output: u
  * no deterministic rewriting: the manuscript is the editor's text (trimmed by the existing contract),
  * and a book whose edited text fails a hard check is not produced.
  */
-export async function writeSimpleStory(prepared: PreparedSimpleStory, generate: SimpleStoryGenerate, args: { model: string; reservedUsd: number }) {
+export async function writeSimpleStory(prepared: PreparedSimpleStory, generate: SimpleStoryGenerate,
+  args: { model: string; reservedUsd: number; continuePolicy?: BookContinuePolicy }) {
   const source = { version: 'personal-simple-writing-source/v1' as const, engineVersion: prepared.version,
     requestId: prepared.accepted.requestId, optionsFingerprint: prepared.accepted.optionsFingerprint,
     characterDigest: prepared.brief.companion.characterDigest, bookDigest: digest(prepared.book) };
@@ -419,13 +477,17 @@ export async function writeSimpleStory(prepared: PreparedSimpleStory, generate: 
   const editor = simpleEditorCall(prepared, draft, findings);
   const { editorChanges = [], ...edited } = await call(editor);
   const finalCheck = checkSimpleStory(prepared, edited);
+  // book-record-continue/v1: the hard findings are recorded in the evidence and the corrected story continues (continueSimpleStory).
+  if (args.continuePolicy !== undefined && args.continuePolicy !== BOOK_RECORD_CONTINUE_V1) fail('simple_story_continue_policy');
+  const continued = args.continuePolicy && finalCheck.hard.length ? continueSimpleStory(prepared, edited) : null;
   const evidence = { source, shape: prepared.shape.id, seed: prepared.seed, appearance: prepared.book.companion.appearance,
     draft, draftCheck, findings, edited, editorChanges, finalCheck,
-    calls: { author: digest({ i: author.instructions, x: author.input }), editor: digest({ i: editor.instructions, x: editor.input }) } };
-  if (finalCheck.hard.length) fail(`simple_story_${finalCheck.hard[0]}`, { ...evidence, accounting: accounting() });
+    calls: { author: digest({ i: author.instructions, x: author.input }), editor: digest({ i: editor.instructions, x: editor.input }) },
+    ...(continued ? { continued } : {}) };
+  if (finalCheck.hard.length && !continued) fail(`simple_story_${finalCheck.hard[0]}`, { ...evidence, accounting: accounting() });
   let result: PersonalStoryResult;
   // The existing contract trims; a whitespace-only field passes the model schema but not the contract.
-  try { result = compileSimpleStory(prepared, edited, accounting()); }
+  try { result = compileSimpleStory(prepared, continued?.story ?? edited, accounting()); }
   catch { fail('simple_story_compile_invalid', { ...evidence, accounting: accounting() }); }
   return { result, evidence };
 }

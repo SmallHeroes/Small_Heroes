@@ -36,6 +36,8 @@ import type { EngineOrderAuthority } from './contract';
 import { engineSiteFail, ENGINE_STORY_COMPARISON_RETRY_HELD, ENGINE_STORY_CONTENT_REPAIR_REFUSED, ENGINE_STORY_READING_HELD, ENGINE_STORY_READING_INVALID, ENGINE_STORYBOARD_PREPARATION_REFUSED, ENGINE_STORY_PREPARATION_REFUSED, ENGINE_STORYBOARD_PACKET_LIMIT } from './contract';
 import { ENGINE_RESPONSES_OUTPUT_LIMIT, isStoryComparisonStep, STORY_COMPARISON_RETRY_SLOT } from './story-comparison-retry-policy';
 import { engineRefusalOutsideCalls } from './failure-policy';
+import { BOOK_RECORD_CONTINUE_V1 } from '@/lib/personal-wizard/book-continue-policy';
+import { logDeferredFindings } from './deferred-findings';
 import {compactSchemaDefinitions} from '@/scripts/personal-opus-storyboard-transport';
 import {LOCAL_INITIAL_REPAIR_WIRE_BYTES,LOCAL_INITIAL_REPAIR_RESERVE_MICRO_USD,STORYBOARD_REPAIR_CAPACITY,HOSTED_STORYBOARD_REPAIR_WIRE_BYTES,engineStoryboardSpan,storyboardRepairReserveMicroUsd} from './local-trial-recovery-policy';
 import type {SimpleStoryboardDiagnosticCall} from '@/lib/personal-wizard/simple-storyboard-diagnostic';
@@ -112,16 +114,39 @@ export type EngineStoryReadingOutcome={step:EngineStoryReadingStep}&(
 /** Same four story operations and exact wire construction as the native recipe; no default transport. */
 export async function prepareEngineStorySource(runtime:EngineRuntime,snapshot:StorySnapshot,ports:EngineProviderPorts,db?:PrismaClient){
  // The story writer's and source compiler's refusal of a saved answer, outside any call, is named (failure-policy), never a transient retry.
+ // book-record-continue/v1: each story hold below is recorded and the book continues with the story it has (the readings' findings stay
+ // in the saved readings; a refused reading or repair is named in `deferred`). Every decision is from saved receipts, so a replay agrees.
+ const continueBook=runtime.checkpoint.authority.bookContinuationPolicy===BOOK_RECORD_CONTINUE_V1;
  return engineRefusalOutsideCalls(runtime,ENGINE_STORY_PREPARATION_REFUSED,async runtime=>{
+ const deferred:string[]=[];
+ const repairOrOriginal=async(original:Awaited<ReturnType<typeof readEngineStorySource>>)=>{
+  try{return await readEngineStoryRepair(sameOrderStoryStage(runtime, ENGINE_STORY_REPAIR_EDITOR), snapshot, ports, original, db) ?? original;}
+  catch(error){
+   // A replay without the meter (saved-story verification) of a run whose repair editor was never dispatched reproduces that run: the
+   // original refused the repair before dispatch (budget), so the replay keeps the original story too. A dispatched editor replays as before.
+   const unmeteredReplay=error instanceof EngineSiteError&&error.code==='engine_story_content_repair_meter_required'&&!db&&
+    !runtime.checkpoint.calls[ENGINE_STORY_REPAIR_EDITOR];
+   if(!continueBook||runtime.signal.aborted||!(error instanceof EngineSiteError)||error.code!==ENGINE_STORY_CONTENT_REPAIR_REFUSED&&!unmeteredReplay)throw error;
+   deferred.push(unmeteredReplay?`${ENGINE_STORY_CONTENT_REPAIR_REFUSED}:unmetered_replay`
+    :`${ENGINE_STORY_CONTENT_REPAIR_REFUSED}:${trustedIdentifier((error as Error&{cause?:unknown}).cause)??'unnamed'}`);
+   return original;
+  }
+ };
  const {source,outcomes} = runtime.checkpoint.authority.storyContinuation
    ? await readEngineStoryContinuation(runtime, snapshot, ports, db)
    : await readEngineStorySource(runtime, snapshot, ports).then(async original =>
-     runtime.checkpoint.authority.appearanceContinuation ? original
-       : await readEngineStoryRepair(sameOrderStoryStage(runtime, ENGINE_STORY_REPAIR_EDITOR), snapshot, ports, original, db) ?? original);
+     runtime.checkpoint.authority.appearanceContinuation ? original : await repairOrOriginal(original));
  // A settled answer the strict compiler refuses is the same decision on every replay: a quality hold, never an infrastructure retry.
- const readings=outcomes.map(outcome=>outcome.status==='admitted'?outcome.reading:engineSiteFail(ENGINE_STORY_READING_INVALID));
- if(readings.some(reading=>reading.findings.some(simpleStoryFindingIsMaterial)))engineSiteFail(ENGINE_STORY_READING_HELD);
- return {source,readings};
+ const readings=outcomes.flatMap(outcome=>outcome.status==='admitted'?[outcome.reading]
+  :continueBook?(deferred.push(`${ENGINE_STORY_READING_INVALID}:${outcome.step}:${outcome.refusal}`),[]):engineSiteFail(ENGINE_STORY_READING_INVALID));
+ if(readings.some(reading=>reading.findings.some(simpleStoryFindingIsMaterial))){
+  if(!continueBook)engineSiteFail(ENGINE_STORY_READING_HELD);
+  deferred.push(ENGINE_STORY_READING_HELD);
+ }
+ const evidence=source.simpleSource.evidence;
+ if(evidence&&typeof evidence==='object'&&'continued' in evidence)deferred.push('simple_story_hard_checks');
+ if(deferred.length)logDeferredFindings(runtime.checkpoint.authority.orderId,'story',deferred);
+ return {source,readings,...(deferred.length?{deferred}:{})};
  });
 }
 /**
@@ -196,7 +221,8 @@ export async function readEngineStorySource(runtime:EngineRuntime,snapshot:Story
    :prepareEngineResponse(authority,'story_editor',prepareSolWritingWire(call).payload,x=>call.schema.parse(x),ports));
   if(!answer.usage||answer.estimatedMicroUsd===null)engineSiteFail('engine_story_usage_unknown');records[call.stage]=answer;
   return {output:answer.output,usage:answer.usage,estimatedUsd:answer.estimatedMicroUsd/1e6};
- },{model:SIMPLE_WRITING_ROLES.label,reservedUsd:authority.budget.maximumMicroUsd/1e6});
+ },{model:SIMPLE_WRITING_ROLES.label,reservedUsd:authority.budget.maximumMicroUsd/1e6,
+  ...(authority.bookContinuationPolicy?{continuePolicy:authority.bookContinuationPolicy}:{})});
  const source = createEngineStoryApiSource(authority, snapshot.request, snapshot.options, seed, generated, records);
  return readStoryCandidate(reader, snapshot, ports, source, ENGINE_STORY_READINGS);
 }
@@ -243,7 +269,14 @@ async function readStoryCandidate(runtime: EngineRuntime, snapshot: StorySnapsho
   const numbered = causalSourceReviewPacket(packet);
   const body={model:'gpt-6.1-sol',store:false,service_tier:'default',reasoning:{effort:'medium'},instructions:numbered.instructions,
    input:canonicalJson({packetDigest:numbered.packetDigest,packet:numbered.packet}),max_output_tokens:16_000,text:{format:zodTextFormat(numbered.schema,'engine_story_reading')}};
-  const answer=await callStoryReading(runtime,step,body,ports);
+  let answer:Awaited<ReturnType<typeof callStoryReading>>;
+  try{answer=await callStoryReading(runtime,step,body,ports);}
+  catch(error){
+   // book-record-continue/v1: a comparison whose one output retry is spent becomes a refused reading, which the caller records.
+   if(authority.bookContinuationPolicy!==BOOK_RECORD_CONTINUE_V1||runtime.signal.aborted||!(error instanceof EngineSiteError)||
+      error.code!==ENGINE_STORY_COMPARISON_RETRY_HELD)throw error;
+   outcomes.push({step,status:'refused',refusal:ENGINE_STORY_COMPARISON_RETRY_HELD,raw:null});return {source,outcomes};
+  }
   let checked:Awaited<ReturnType<typeof compileCausalSourceReadingWithCorrection>>;
   try{
    checked=await compileCausalSourceReadingWithCorrection(packet,answer.output,
@@ -305,7 +338,7 @@ export async function readEngineStoryRepair(runtime: EngineRuntime, snapshot: St
   let repaired;
   try {
     repaired = createRepairedSimpleStorySource(request, original.source, readings, engineSolStoryEditorRecord(result),
-      options, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD / 1e6, policy);
+      options, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD / 1e6, policy, undefined, authority.bookContinuationPolicy);
   } catch (error) {
     if (!runtime.signal.aborted && error instanceof SimpleStorySourceError)
       throw Object.assign(new EngineSiteError(ENGINE_STORY_CONTENT_REPAIR_REFUSED), { cause: error });
@@ -363,7 +396,7 @@ export async function readEngineStoryContinuation(runtime: EngineRuntime, snapsh
   const answer = await runtime.call(plan);
   try {
     const { source } = createRepairedSimpleStorySource(snapshot.request, ready.parent.source, ready.readings, engineSolStoryEditorRecord(answer),
-      snapshot.options, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD / 1e6, STORY_CONTENT_REPAIR_RANGE_POLICY, binding.scope);
+      snapshot.options, STORY_CONTENT_REPAIR_RESERVE_MICRO_USD / 1e6, STORY_CONTENT_REPAIR_RANGE_POLICY, binding.scope, authority.bookContinuationPolicy);
     return await readStoryCandidate(runtime, snapshot, ports, source, STORY_CONTINUATION_READINGS);
   } catch (error) {
     if (error instanceof SimpleStorySourceError && !runtime.signal.aborted)

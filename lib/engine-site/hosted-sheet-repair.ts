@@ -7,6 +7,8 @@ import { EngineSiteError, engineSiteFail, type EngineOrderAuthority } from './co
 import type { EngineRuntime } from './durable-worker';
 import { inspectEngineOrderMeter } from './order-meter';
 import { hostedLocationsHoldSchema, type HostedLocationsHold } from './hosted-locations-policy';
+import { BOOK_RECORD_CONTINUE_V1 } from '@/lib/personal-wizard/book-continue-policy';
+import { logDeferredFindings } from './deferred-findings';
 
 export type HostedSheetHold = HostedLocationsHold;
 /** One reference sheet's bounded hosted repair: its two slots, its parent record, its hold field and the reasons it may edit. */
@@ -55,13 +57,20 @@ export async function repairHostedSheet(spec: HostedSheetRepairSpec, args: {
 }): Promise<AuditionAttempt> {
   const { runtime, first } = args;
   const { authority } = runtime.checkpoint;
+  // book-record-continue/v1: a non-safety hold returns the attempt it held (the caller selects the best sheet and records the finding);
+  // a safety hold, and every hold without the policy, stops exactly as before.
+  const settle = (attempt: AuditionAttempt, index: 0 | 1, reason: HostedSheetHold['reason'], found: readonly AuditionFinding[]): AuditionAttempt => {
+    if (authority.bookContinuationPolicy !== BOOK_RECORD_CONTINUE_V1 || reason === 'safety') holdHostedSheet(spec, runtime, index, reason, found);
+    logDeferredFindings(authority.orderId, `sheet_${spec.role}`, [`:${reason}`]);
+    return attempt;
+  };
   if (!spec.enabled(authority) || first.attempt !== 0 || first.status !== attemptStatus('sheet', first))
     engineSiteFail(`engine_hosted_${spec.role}_repair_scope`);
 
   const findings = first.assessment?.findings.filter(f => f.impact !== 'detail') ?? [];
   const reason = hostedSheetHoldReason(first.assessment, findings);
   if (first.status !== 'held' || !first.review || !first.candidate || !spec.repairable(authority).includes(reason))
-    holdHostedSheet(spec, runtime, 0, reason, findings);
+    return settle(first, 0, reason, findings);
   // A paid edit is useful only with room for its review. Subsequent invocations replay the same
   // claim and result, so they must not count the already-spent edit reserve again.
   if (!runtime.checkpoint.calls[spec.edit]) {
@@ -70,7 +79,7 @@ export async function repairHostedSheet(spec: HostedSheetRepairSpec, args: {
     const reserve = spec.steps.reduce((total, step) => total + step.maximumMicroUsd, 0);
     if (meter.logicalCalls + spec.steps.length > authority.budget.maximumCalls ||
         meter.accountedMicroUsd + reserve > authority.budget.maximumMicroUsd)
-      holdHostedSheet(spec, runtime, 0, 'budget', findings);
+      return settle(first, 0, 'budget', findings);
   }
   const requirements = [...new Set(findings.map(f => f.requirement))];
   await runtime.save(spec.parent, {
@@ -85,14 +94,14 @@ export async function repairHostedSheet(spec: HostedSheetRepairSpec, args: {
     edited = await args.edit(requirements, findings);
   } catch (error) {
     if (error instanceof EngineSiteError && error.code === 'engine_image_reserve_insufficient')
-      holdHostedSheet(spec, runtime, 0, 'budget', findings);
+      return settle(first, 0, 'budget', findings);
     throw error;
   }
-  if (edited.imageSha === first.candidate.imageSha) holdHostedSheet(spec, runtime, 1, 'unchanged_image', findings);
+  if (edited.imageSha === first.candidate.imageSha) return settle(first, 1, 'unchanged_image', findings);
   const second = await args.review(edited);
   if (second.status !== 'qa_supported') {
     const remaining = second.assessment?.findings.filter(f => f.impact !== 'detail') ?? [];
-    holdHostedSheet(spec, runtime, 1, hostedSheetHoldReason(second.assessment, remaining), remaining);
+    return settle(second, 1, hostedSheetHoldReason(second.assessment, remaining), remaining);
   }
   return second;
 }
