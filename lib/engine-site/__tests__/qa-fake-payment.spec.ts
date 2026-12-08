@@ -48,7 +48,12 @@ describe('fake-payment QA scope', () => {
     expect(engineQaMaxOrders({ ENGINE_SITE_QA_MAX_ORDERS: '3' })).toBe(3);
     expect(engineQaMaxOrders({ ENGINE_SITE_QA_MAX_ORDERS: '11' })).toBe(11);
     expect(engineQaMaxOrders({ ENGINE_SITE_QA_MAX_ORDERS: '20' })).toBe(20);
-    expect(engineQaMaxOrders({ ENGINE_SITE_QA_MAX_ORDERS: '21' })).toBe(1);
+    // 20 retained QA orders on staging: the next slot needs 21 (12/08).
+    expect(engineQaMaxOrders({ ENGINE_SITE_QA_MAX_ORDERS: '21' })).toBe(21);
+    expect(engineQaMaxOrders({ ENGINE_SITE_QA_MAX_ORDERS: '40' })).toBe(40);
+    expect(engineQaMaxOrders({ ENGINE_SITE_QA_MAX_ORDERS: '41' })).toBe(1);
     expect(engineQaMaxOrders({ ENGINE_SITE_QA_MAX_ORDERS: '50' })).toBe(1);
+    expect(engineQaMaxOrders({ ENGINE_SITE_QA_MAX_ORDERS: '0' })).toBe(1);
+    expect(engineQaMaxOrders({ ENGINE_SITE_QA_MAX_ORDERS: '21.5' })).toBe(1);
   });
 });
