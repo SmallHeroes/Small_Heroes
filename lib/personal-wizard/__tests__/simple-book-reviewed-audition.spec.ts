@@ -4173,14 +4173,23 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         }
       });
 
-      it('Codex HOLD 396D8EC1 P2: a suspected copy inside a failed identity check still gates like the same finding cited as cast:companion', async () => {
-        const suspected = await run(cite(/^page_2_0_qa$/, [{ kind: 'possible', impact: 'story' }], 'defect', 'identity'), single);
-        const first = suspected.page2!.attempts[0];
-        expect(first.assessment!.findings).toContainEqual(expect.objectContaining({ category: 'identity', verdict: 'uncertain', impact: 'story',
-          requirement: expect.stringMatching(/^possible_instance:/) }));
-        expect(pageDeliverable(first)).toBe(false);
-        expect(suspected.page2!.chosen.attempt).not.toBe(0);
-        expect(suspected.drawn).toContain('page_2_1');
+      it('Codex HOLD 396D8EC1/444BBB25 P2: a suspected copy inside a failed identity check gates exactly like cast:companion, a clean recheck included', async () => {
+        // Only the first review fails; any same-image recheck (page_2_0_qa2) comes back clean, as in Codex's probe.
+        for (const options of [single, { ...single, pageEvidence: PAGE_EVIDENCE_RECOVERY }]) {
+          const suspected = await run(cite(/^page_2_0_qa$/, [{ kind: 'possible', impact: 'story' }], 'defect', 'identity'), options);
+          const companion = await run(input => ({ judge: async (...a: Parameters<Input['judge']>) => {
+            const reply = await input.judge(...a);
+            return a[0] !== 'page_2_0_qa' ? reply : { ...reply, checks: reply.checks.map((c: any) => c.category === 'identity' ? { ...c, verdict: 'defect',
+              observation: 'Synthetic duplicate', correction: 'Remove the copy', issues: [issue('story', 'cast:companion', 'possible copy note')] } : c) };
+          } }), options);
+          const first = suspected.page2!.attempts[0];
+          expect(first.assessment!.findings).toContainEqual(expect.objectContaining({ category: 'identity', verdict: 'defect', impact: 'story',
+            requirement: expect.stringMatching(/^possible_instance:/) }));
+          expect(pageDeliverable(first)).toBe(false);
+          expect(suspected.page2!.chosen.attempt, 'a clean same-image recheck never clears the identity check').not.toBe(0);
+          expect(suspected.drawn).toEqual(companion.drawn);
+          expect(suspected.drawn).toContain('page_2_1');
+        }
       });
 
       it('Codex HOLD 396D8EC1 P2: a single-instance run without the delivery ladder is refused before any drawing', async () => {
@@ -4195,8 +4204,8 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         expect(unsafe.page2!.attempts[0].status).toBe('ineligible_safety');
         expect(unsafe.h.prompts.get('page_2_1')).toContain(PAGE_LADDER_SAFE_REDRAW_RULES);
         const identityLabel = await run(cite(/^page_2_0_qa$/, [{ kind: 'possible', impact: 'identity' }], 'defect'), single);
-        // The suspicion keeps its own certainty (uncertain) and its protected identity label, which alone keeps it from shipping.
-        expect(identityLabel.page2!.attempts[0].assessment!.findings).toContainEqual(expect.objectContaining({ impact: 'identity', verdict: 'uncertain' }));
+        // A protected suspicion is never lowered: it keeps the check's definite verdict and its identity label.
+        expect(identityLabel.page2!.attempts[0].assessment!.findings).toContainEqual(expect.objectContaining({ impact: 'identity', verdict: 'defect' }));
         expect(pageDeliverable(identityLabel.page2!.attempts[0])).toBe(false);
       });
     });

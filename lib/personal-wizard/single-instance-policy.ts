@@ -49,12 +49,12 @@ export function normalizeDuplicateFinding<F extends { category: string; requirem
   if (!f.bound) return f;
   const certain = SINGLE_INSTANCE_REQUIREMENT.test(f.requirement), possible = POSSIBLE_INSTANCE_REQUIREMENT.test(f.requirement);
   if (!certain && !possible) return f;
-  // Codex HOLD 396D8EC1: the duplicate's certainty always comes from its requirement, protected or not. A safety or identity label is
-  // kept; a certain copy is otherwise always a story defect; a suspicion is a detail unless it sits inside a safety, identity or
-  // anatomy check, where it keeps its label so that check still gates.
-  const impact = PROTECTED_IMPACTS.has(f.impact) ? f.impact : certain ? 'story'
-    : PROTECTED_CATEGORIES.has(f.category) ? f.impact : 'detail';
-  return { ...f, verdict: certain ? 'defect' : 'uncertain', impact };
+  // A certain copy is always a definite defect: story, or its own safety/identity label (Codex HOLD 9E6EC0BA F1, 396D8EC1).
+  if (certain) return { ...f, verdict: 'defect', impact: PROTECTED_IMPACTS.has(f.impact) ? f.impact : 'story' };
+  // A suspicion is only ever LOWERED for an unprotected finding. Labelled safety/identity, or inside a safety, identity or anatomy check,
+  // it keeps the check's verdict and its label untouched, so no recheck or evidence path can clear that check (Codex HOLD 444BBB25 P2).
+  if (PROTECTED_IMPACTS.has(f.impact) || PROTECTED_CATEGORIES.has(f.category)) return f;
+  return { ...f, verdict: 'uncertain', impact: 'detail' };
 }
 const PROTECTED_IMPACTS = new Set(['safety', 'identity']);
 const PROTECTED_CATEGORIES = new Set(['safety', 'identity', 'anatomy']);
