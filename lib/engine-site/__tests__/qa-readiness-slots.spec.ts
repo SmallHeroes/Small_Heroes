@@ -26,7 +26,8 @@ function setQaEnvironment(maxOrders: string) {
 afterEach(() => { vi.unstubAllEnvs(); vi.resetAllMocks(); });
 
 describe('QA readiness with ten retained orders', () => {
-  it.each([[10, 10, 0], [11, 11, 1], [21, 1, 0]] as const)('config %d reads as max=%d, available=%d', async (configured, maximum, free) => {
+  // 44bf9b77 raised the QA bound to 40: 21 and 40 are valid; above it the configuration falls back to one order.
+  it.each([[10, 10, 0], [11, 11, 1], [21, 21, 11], [40, 40, 30], [41, 1, 0]] as const)('config %d reads as max=%d, available=%d', async (configured, maximum, free) => {
     setQaEnvironment(String(configured));
     runtime.query.mockResolvedValue([{ safe: true }]);
     runtime.slots.mockResolvedValue(10);
