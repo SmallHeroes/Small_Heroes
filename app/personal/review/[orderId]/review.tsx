@@ -4,6 +4,7 @@ import type { QaStoryboardIssue, QaStoryboardReview } from '@/lib/engine-site/qa
 import type { QaStoryReading } from '@/lib/engine-site/qa-story-readings';
 import type { SavedPageHold } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import type { FrameSweepRow } from '@/lib/personal-wizard/frame-review-sweep';
+import type { BookDeferredFindings } from '@/lib/engine-site/book-deferred-findings';
 const storyReviewTitle = 'ביקורת הטקסט עצרה את הספר';
 const qualityHoldCopy: Partial<Record<string, { title: string; reason: string; reviewsExpected?: true }>> = {
   engine_story_preparation_refused: {
@@ -55,7 +56,36 @@ export function PaymentNoticeList({cases,dismiss,disabled}:{cases:PaymentCase[];
 }
 type BookReview = { kind?: 'book'; paymentCases?:PaymentCase[]; bookSha256: string; previousDecisionSha256: string | null; policySha256: string;
   policy: { mode: 'required' | 'off' }; readiness: string; holdReason: string | null; previewUrl: string; pdfUrl: string;
-  history: { actorId: string; decidedAt: string; decision: string; bookSha256: string; reason: string }[] };
+  history: { actorId: string; decidedAt: string; decision: string; bookSha256: string; reason: string }[];
+  deferredFindings?: BookDeferredFindings };
+const deliveryReasonLabels: Record<string, string> = {
+  edit_exhausted: 'נמסר אחרי שניסיונות התיקון נוצלו', protected_finding: 'נמסר עם ממצא שהביקורת סימנה',
+  identity: 'נמסר עם ממצא בדמיון לילד', no_confirmed_defect: 'נמסר בלי פגם מאומת', unusable_evidence: 'נמסר כשראיות הביקורת לא היו שמישות',
+  unsafe_or_invalid: 'נמסר אחרי תשובת ביקורת לא תקינה',
+};
+/** book-deferred-findings/v1: what the finished book carried past its own gates, per page (operator-only reviewer notes). */
+export function DeferredFindingsList({ findings }: { findings?: BookDeferredFindings }) {
+  if (!findings) return null;
+  if (findings.version === 'none') return <section aria-label="ממצאים שנשמרו בצד"><h2>ממצאים שנשמרו בצד</h2>
+    <p>לא נשמר דוח ממצאים לאיורים בספר הזה.</p></section>;
+  if (findings.version === 'unavailable') return <section aria-label="ממצאים שנשמרו בצד"><h2>ממצאים שנשמרו בצד</h2>
+    <p>דוח הממצאים קיים אך לא נקרא. אין לראות בכך אישור שהאיורים נקיים.</p></section>;
+  return <section aria-label="ממצאים שנשמרו בצד"><h2>ממצאים שנשמרו בצד</h2>
+    {findings.pages.length === 0 ? <p>כל האיורים עברו ביקורת בלי ממצא שנשמר בצד.</p> : findings.pages.map(page =>
+      <section key={page.pageNumber} style={{ paddingBlock: 12, borderBlockStart: '1px solid #ddd' }}>
+        <h3>{page.pageNumber ? `עמוד ${page.pageNumber}` : 'כריכה'}</h3>
+        <p>{page.status === 'qa_supported' ? 'עבר ביקורת' : 'נמסר עם ממצאים'}
+          {page.deliveryReason && ` · ${deliveryReasonLabels[page.deliveryReason] ?? page.deliveryReason}`}
+          {page.floor && ' · נמסר כרצפה: לא היה ניסיון עובר, נבחר הטוב מבין הניסיונות הבטוחים'}
+          {page.attempt !== null && ` · ניסיון ${page.attempt + 1}`}
+          {page.identityScore !== null && ` · דמיון לילד ${page.identityScore.toFixed(2)}`}
+          {page.landmarkUnverified && ' · ציון דרך לא אומת'}{page.scaleTolerated && ' · גודל הדמות הנלווית נסבל'}</p>
+        {page.residuals.length > 0 && <ul>{page.residuals.map((r, n) => <li key={n}>
+          <bdi>{r.note}</bdi> <small>({r.impact ? impactLabels[r.impact as QaStoryboardIssue['impact']] ?? r.impact : ''}{r.category ? ` · ${r.category}` : ''})</small>
+        </li>)}</ul>}
+      </section>)}
+  </section>;
+}
 type StopDiagnosis={chain:{name:string;code?:string}[];at?:string};
 /** The saved stop diagnosis (error classes, trusted constant codes, one source location): technical evidence for the operator, never a decision. */
 function StopDiagnosisDetails({diagnosis}:{diagnosis?:StopDiagnosis|null}){
@@ -316,6 +346,7 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       <p>מצב קבלה: {data.readiness}. מצב אישור המפעיל: {data.policy.mode === 'required' ? 'נדרש' : 'כבוי'}. {data.holdReason}</p>
       <p><a href={data.previewUrl} target="_blank" rel="noreferrer">לקריאה ולהאזנה בתצוגת מפעיל</a>{' · '}<a href={data.pdfUrl} target="_blank" rel="noreferrer">לבדיקת ה־PDF</a></p>
       <p>האישור נקשר לבתים של גרסת הספר: <code>{data.bookSha256}</code></p>
+      <DeferredFindingsList findings={data.deferredFindings} />
       <label>סיבת ההחלטה <textarea value={reason} onChange={e => setReason(e.target.value)} maxLength={500} rows={3} /></label>
       <p><button disabled={busy || !reason.trim()} onClick={() => void act('approve')}>אישור למסירה בכפוף לקבלה האוטומטית</button>{' '}
         <button disabled={busy || !reason.trim()} onClick={() => void act('reject')}>דחייה והעברה להחזר</button></p>

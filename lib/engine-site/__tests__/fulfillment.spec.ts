@@ -28,6 +28,7 @@ import { engineOrderSteps, engineRecipeSteps, type EngineSpendPolicy } from '../
 import { evaluateAutomaticAcceptance } from '../delivery-gate';
 import { ENGINE_CURRENT_CUSTOMER_V9 } from '../current-engine-policy';
 import { NATIVE_RESIDUAL_REPORT, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { readBookDeferredFindings } from '../book-deferred-findings';
 const entry = vi.hoisted(() => ({ db: null as any, storage: null as any }));
 vi.mock('@/lib/prisma', () => ({ prisma: new Proxy({}, { get(_t,k) { if (entry.db) return entry.db[k]; throw Error('production_db_forbidden'); } }) }));
 vi.mock('@/lib/engine-site/private-storage', async original => ({ ...await original<any>(), productionEnginePrivateStorage: () => entry.storage }));
@@ -112,6 +113,13 @@ describe('page-delivery-ladder/v1 reaches the customer through the real material
     const reportAsset = await loadEnginePrivateAsset(s.db, cp.outputs[NATIVE_RESIDUAL_REPORT]);
     expect((await s.storage.read(reportAsset.key)).toString('utf8')).toContain(note);
     expect(JSON.stringify(c.book)).not.toContain(note);
+    // book-deferred-findings/v1: the operator review lists the same residual from the order's own report, bound to this order.
+    expect(await readBookDeferredFindings(s.db, s.storage, 'synthetic_order', cp)).toEqual({ version: PAGE_DELIVERY_LADDER,
+      pages: [{ pageNumber: 2, status: 'held', attempt: null, deliveryReason: null, floor: false, identityScore: null,
+        landmarkUnverified: false, scaleTolerated: false, residuals: [{ requirement: 'scene_plan', category: null, impact: null, note }] }] });
+    expect(await readBookDeferredFindings(s.db, s.storage, 'another_order', cp)).toEqual({ version: 'unavailable' });
+    const { pageDeliveryPolicy: _p, ...noLadder } = cp.authority;
+    expect(await readBookDeferredFindings(s.db, s.storage, 'synthetic_order', { ...cp, authority: noLadder } as typeof cp)).toEqual({ version: 'none' });
   }, 180_000);
   it('without the policy the same delivered page never reaches the reader (materialize refuses it)', async () => {
     const { pageDeliveryPolicy: _off, ...profile } = draft.engineProfile!;
