@@ -35,6 +35,7 @@ import { frameContinuityCorrections } from './frame-continuity';
 import { CALIBRATED_SCALE_REVIEW_RULES, COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
 import { candidateVisualIdentityGap, identityCorrectionLine, PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE, referenceNotAssessable } from './page-evidence-recovery-policy';
 import { LANDMARK_CONSISTENCY_ERRORS, REVIEW_ERROR_RECOVERY, reviewErrorRecoveryFromContext, unverifiedLandmarkNote } from './review-error-recovery-policy';
+import { SINGLE_INSTANCE_JUDGE_RULES, SINGLE_INSTANCE_RENDER_RULE, SINGLE_INSTANCE_REVIEW, singleInstanceFromContext } from './single-instance-policy';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
 import type { BookDesignReferenceRole } from '../generate-image';
 import type { PersonalWizardOptions } from './options';
@@ -1193,7 +1194,8 @@ export function auditionJudgeInstruction(kind: 'sheet' | 'page', context: unknow
       readerFramingJudgeInstruction(context) + materialImageInstruction(context) + (scale ? '\n'+SCALE_IMAGE_RULES : '')
       + (scale?.measurementTolerance !== undefined ? '\n' + CALIBRATED_SCALE_REVIEW_RULES : '')
       + (sourceConcurrencyFromContext(context)?'\n'+SOURCE_CONCURRENCY_IMAGE_RULES:'')
-      + (relations ? '\n' + sceneRelationPixelInstructions(relations) : '');
+      + (relations ? '\n' + sceneRelationPixelInstructions(relations) : '')
+      + (singleInstanceFromContext(context) ? '\n' + SINGLE_INSTANCE_JUDGE_RULES : '');
   }
   if (context && typeof context === 'object' && 'landmarkTopology' in context) fail('audition_landmark_contract');
   const c = context && typeof context === 'object' ? context as { role?: unknown; design?: unknown; locationsOpeningState?: unknown } : {};
@@ -1627,8 +1629,9 @@ export function auditionPageContext(book: PersonalStoryboard, packetContext: unk
   topology?: LandmarkTopologyVersion, structuralAnatomy?: true,
   scene?: { record: ScenePreservationRecord; referenceRoles: { role: string; imageSha: string }[] }, opening?: LocationsOpeningState,
   reviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE, reviewCalibration?: typeof REVIEW_CALIBRATION,
-  reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY) {
+  reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY, singleInstance?: typeof SINGLE_INSTANCE_REVIEW) {
   if (reviewErrorRecovery !== undefined && reviewErrorRecovery !== REVIEW_ERROR_RECOVERY) fail('audition_review_error_recovery_binding');
+  if (singleInstance !== undefined && singleInstance !== SINGLE_INSTANCE_REVIEW) fail('audition_single_instance_binding');
   if ((packetContext as { locationsOpeningState?: unknown } | null)?.locationsOpeningState !== opening?.sha256)
     fail('locations_opening_state_binding');
   const concurrency=sourceConcurrencyFromContext({packet:packetContext});
@@ -1667,7 +1670,9 @@ export function auditionPageContext(book: PersonalStoryboard, packetContext: unk
     ...(scene ? { scenePreservation: { version: SCENE_PRESERVATION_VERSION, record: scene.record, recordDigest: recordDigest(scene.record),
       referenceRoles: scene.referenceRoles } } : {}),
     // review-error-recovery/v1: bound here, so the live review and every re-derivation of this page read its answers the same way.
-    ...(reviewErrorRecovery ? { reviewErrorRecovery } : {}) };
+    ...(reviewErrorRecovery ? { reviewErrorRecovery } : {}),
+    // single-instance-review/v1: bound here, so the judge rule is chosen from the judged context itself on every re-derivation.
+    ...(singleInstance ? { singleInstance } : {}) };
   return { context, contextSha: previewQualityContextSha(context), checks: { ...checks, uniqueLandmarks },
     ...(reviewCatalogue ? { renderChecks: checks } : {}) };
 }
@@ -1844,6 +1849,8 @@ export async function illustrateReviewedAudition(args: {
   reviewCalibration?: typeof REVIEW_CALIBRATION;
   /** Opt-in (hosted QA spend policy): the re-ask names the validation error; an unusable landmark inventory reads as unverified. */
   reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
+  /** Opt-in (hosted QA spend policy): each page is drawn and reviewed as one instant; a second copy of a cast member or story object is a story issue. */
+  singleInstance?: typeof SINGLE_INSTANCE_REVIEW;
   /** Opt-in (hosted QA spend policy): a page that would park ships its best deliverable attempt, after one safe redraw when it has none. */
   pageDelivery?: typeof PAGE_DELIVERY_LADDER;
   /** Opt-in (hosted QA spend policy, on the ladder): book-record-continue/v1 ships the best safety-clean attempt instead of parking. */
@@ -1917,6 +1924,10 @@ export async function illustrateReviewedAudition(args: {
       !args.savedPageRecovery || args.reviewReask !== true || !args.landmarkTopology ||
       sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
     fail('audition_review_error_recovery_scope');
+  // single-instance-review/v1: the ordinary native page loop only (its context feeds every re-derivation); no continuation or repair mode.
+  if (args.singleInstance !== undefined && (args.singleInstance !== SINGLE_INSTANCE_REVIEW || !args.pageRetryPolicy || !args.savedPageRecovery ||
+      sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
+    fail('audition_single_instance_scope');
   // The ladder replaces only the ordinary page park; every QA operator continuation keeps its own park-and-resume contract.
   // Codex F10: ordinary host re-entry re-derives every ladder decision from its settled receipts. Provider-denied readmission
   // has a separate prefix of frames already re-derived and compared against the same sealed evidence.
@@ -2375,7 +2386,7 @@ export async function illustrateReviewedAudition(args: {
       scene ? scene.judgeRefs : canonical, refs, adjacentPredecessor, calibration || topology ? LANDMARK_DESIGN_HEAD_VERSION : undefined, topology, args.structuralAnatomy,
       scene ? { record: scene.record, referenceRoles: scene.judgeRoles } : undefined, args.current.locationsOpeningState,
       pageNumber >= (args.landmarkReviewContinuation?.pageNumber ?? 0) ? args.landmarkReviewCatalogue : undefined, args.reviewCalibration,
-      args.reviewErrorRecovery);
+      args.reviewErrorRecovery, args.singleInstance);
     // frame-continuity-draw/v1 (story pages): drawing and review share one context that binds the frame's physical state and, when an
     // earlier supported page of the same scene shows the same landmark instances, that page. The cover keeps its historical context.
     const continuity = args.frameContinuityDraw && pageNumber >= 1 ? frameContinuityDraw(framed.context, pages.flatMap(page => {
@@ -2495,8 +2506,9 @@ export async function illustrateReviewedAudition(args: {
     }
     // RSM-1: the page's closed paid attempts first; its next attempt continues after them, inside the same ceiling.
     const attempts = closedAttempts(closed, pageAttempts);
+    const oneInstant = args.singleInstance ? SINGLE_INSTANCE_RENDER_RULE : '';
     const base = `${packet.render.prompt}${suffix}\n${pageChecksPrompt(renderChecks, refs)}${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}` +
-      (continuity ? '\n' + continuity.prompt : '');
+      oneInstant + (continuity ? '\n' + continuity.prompt : '');
     const diagnoses: NonNullable<SavedPage['recovery']>['diagnoses'] = [];
     if (args.pageRetryPolicy) {
       const holdEvidence = (outcome: AuditionAttempt, reason: SavedPageHold['reason'], correctionBudgetExhausted = false) => {
@@ -2634,7 +2646,7 @@ export async function illustrateReviewedAudition(args: {
           const drawn = [...attempts.flatMap(a => a.candidate ? [a.candidate.imageSha] : []), ...canonical.map(ref => ref.imageSha)];
           // Canonical references only: the frame's own brief and physical state stay; no instruction names an earlier view it is not given.
           const canonicalBase = continuity?.reference ? `${packet.render.prompt}${suffix}\n${pageChecksPrompt(renderChecks, refs)}` +
-            `${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}\n${frameContinuityCorrections(framed.context, [], null)}` : base;
+            `${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}${oneInstant}\n${frameContinuityCorrections(framed.context, [], null)}` : base;
           const safe = await attemptOnce('page', String(pageNumber), index,
             canonicalBase + auditionCorrections(parent, 'page', TYPED_PAGE_CORRECTION_VERSION, evidence) + PAGE_LADDER_SAFE_REDRAW_RULES +
               (evidence ? PAGE_EVIDENCE_SAFE_REDRAW_RULE : ''), canonical, 'book_identity',

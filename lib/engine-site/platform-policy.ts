@@ -36,6 +36,7 @@ import { STORYBOARD_REPAIR_CAPACITY, STORYBOARD_SPAN_CAPACITY } from './local-tr
 import { MATERIAL_EVIDENCE_SPAN_RANGE } from '@/lib/personal-wizard/storyboard-material-function';
 import { BOUND_POPULATION_DISTINCTION_RECOVERY } from '@/lib/personal-wizard/storyboard-instance-distinction';
 import { REVIEW_ERROR_RECOVERY } from '@/lib/personal-wizard/review-error-recovery-policy';
+import { SINGLE_INSTANCE_REVIEW } from '@/lib/personal-wizard/single-instance-policy';
 
 export const ENGINE_RECIPE_VERSION = 'engine-site-native-production/v1';
 export const ENGINE_QA_QUEUE_DISPATCH = 'vercel-qa-queue/v1' as const;
@@ -72,6 +73,7 @@ export const engineSpendPolicySchema = z.object({
     frameContinuityDrawPolicy: z.literal(FRAME_CONTINUITY_DRAW).optional(),
     reviewCalibrationPolicy: z.literal(REVIEW_CALIBRATION).optional(),
     reviewErrorRecoveryPolicy: z.literal(REVIEW_ERROR_RECOVERY).optional(),
+    singleInstanceReviewPolicy: z.literal(SINGLE_INSTANCE_REVIEW).optional(),
     pageDeliveryPolicy: z.literal(PAGE_DELIVERY_LADDER).optional(),
     pageEvidenceRecoveryPolicy: z.literal(PAGE_EVIDENCE_RECOVERY).optional(),
     storyboardRepairCapacityPolicy: z.literal(STORYBOARD_REPAIR_CAPACITY).optional(),
@@ -87,7 +89,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
   const { hostedResponsesWaitPolicy, hostedLocationsRepairPolicy, locationsSheetDirectionPolicy, hostedSheetRepairPolicy, materialFunctionPolicy, storyComparisonPolicy, storyContentRepairPolicy,
     storyComparisonOutputRetryPolicy, savedPageRecoveryPolicy, pageRedrawRecoveryPolicy, narrationRetryPolicy,
     storyboardRequirementShapePolicy, storyboardRefusalRepairPolicy, storyboardRefusalRecoveryPolicy, storyboardLocalizedFindingPolicy, bookContinuationPolicy, storyboardAppearanceSource, coverCameraRecoveryPolicy,
-    landmarkReviewCatalogue, frameReviewMateriality, frameContinuityDrawPolicy, reviewCalibrationPolicy, reviewErrorRecoveryPolicy,
+    landmarkReviewCatalogue, frameReviewMateriality, frameContinuityDrawPolicy, reviewCalibrationPolicy, reviewErrorRecoveryPolicy, singleInstanceReviewPolicy,
     pageDeliveryPolicy, pageEvidenceRecoveryPolicy, storyboardRepairCapacityPolicy, storyboardSpanCapacityPolicy, materialEvidenceSpanPolicy,
     boundPopulationDistinctionPolicy } = policy.engineProfile;
   return { currentEngine: policy.engineProfile.version, authorTransport: ENGINE_AUTHOR_BATCH,
@@ -117,6 +119,7 @@ export function engineProfileAuthority(policy: EngineSpendPolicy) {
     ...(frameContinuityDrawPolicy ? { frameContinuityDrawPolicy } : {}),
     ...(reviewCalibrationPolicy ? { reviewCalibrationPolicy } : {}),
     ...(reviewErrorRecoveryPolicy ? { reviewErrorRecoveryPolicy } : {}),
+    ...(singleInstanceReviewPolicy ? { singleInstanceReviewPolicy } : {}),
     ...(pageDeliveryPolicy ? { pageDeliveryPolicy } : {}),
     ...(pageEvidenceRecoveryPolicy ? { pageEvidenceRecoveryPolicy } : {}),
     ...(storyboardRepairCapacityPolicy ? { storyboardRepairCapacityPolicy } : {}),
@@ -253,6 +256,8 @@ export function configuredEngineSpendPolicy(env: Readonly<Record<string, string 
     engineSiteFail('engine_review_calibration_scope_required');
   if (policy.engineProfile?.reviewErrorRecoveryPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy))
     engineSiteFail('engine_review_error_recovery_scope_required');
+  if (policy.engineProfile?.singleInstanceReviewPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy))
+    engineSiteFail('engine_single_instance_review_scope_required');
   if (policy.engineProfile?.pageDeliveryPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy ||
       !policy.engineProfile.pageRedrawRecoveryPolicy || engineOrderSteps(policy).length > policy.maximumCalls))
     engineSiteFail('engine_page_delivery_scope_required');
@@ -291,6 +296,7 @@ export function assertEnginePolicyCurrent(authority: EngineOrderAuthority, env: 
   if (authority.frameContinuityDrawPolicy !== profile.frameContinuityDrawPolicy) engineSiteFail('engine_runtime_policy_changed');
   if (authority.reviewCalibrationPolicy !== profile.reviewCalibrationPolicy) engineSiteFail('engine_runtime_policy_changed');
   if (authority.reviewErrorRecoveryPolicy !== profile.reviewErrorRecoveryPolicy) engineSiteFail('engine_runtime_policy_changed');
+  if (authority.singleInstanceReviewPolicy !== profile.singleInstanceReviewPolicy) engineSiteFail('engine_runtime_policy_changed');
   if (authority.pageDeliveryPolicy !== profile.pageDeliveryPolicy) engineSiteFail('engine_runtime_policy_changed');
   if (authority.pageEvidenceRecoveryPolicy !== profile.pageEvidenceRecoveryPolicy) engineSiteFail('engine_runtime_policy_changed');
   if (authority.storyboardRepairCapacityPolicy !== profile.storyboardRepairCapacityPolicy) engineSiteFail('engine_runtime_policy_changed');

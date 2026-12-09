@@ -27,6 +27,7 @@ import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-dr
 import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-policy';
 import { PAGE_EVIDENCE_RECOVERY } from '@/lib/personal-wizard/page-evidence-recovery-policy';
 import { REVIEW_ERROR_RECOVERY } from '@/lib/personal-wizard/review-error-recovery-policy';
+import { SINGLE_INSTANCE_REVIEW } from '@/lib/personal-wizard/single-instance-policy';
 import { syntheticEngineActivationEnv, syntheticEngineOrderInput, syntheticEngineQaEnv } from './synthetic-order';
 import { hash } from './fixtures';
 
@@ -454,6 +455,28 @@ describe('a delivered page reaches the book only under its policy and only when 
     expect(codeOf(() => selectSupportedNativePages(book(delivered({ identity: { ...passed, status: 'failed', resemblanceScore: .69, sameChild: false } })) as any,
       PAGE_DELIVERY_LADDER))).toBe('engine_native_book_held');
     expect(codeOf(() => selectSupportedNativePages(book(page(2, { status: 'held' })) as any, PAGE_DELIVERY_LADDER))).toBe('engine_native_book_held');
+  });
+});
+
+describe('single-instance review opt-in reaches the native page runner', () => {
+  const withSingle = () => engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
+    savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, singleInstanceReviewPolicy: SINGLE_INSTANCE_REVIEW } });
+  it('carries single-instance-review/v1 only with saved-page recovery, under the QA queue scope, with no new slots', async () => {
+    const policy = withSingle();
+    const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
+    expect(a).toMatchObject({ savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, singleInstanceReviewPolicy: SINGLE_INSTANCE_REVIEW });
+    expect(engineOrderSteps(policy)).toEqual(engineOrderSteps(newPolicy));
+    expect(engineOrderAuthoritySchema.safeParse({ ...a, savedPageRecoveryPolicy: undefined }).success).toBe(false);
+    const env = { ...activate, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake', GENERATION_SECRET: 'synthetic-only',
+      VERCEL_DEPLOYMENT_ID: 'dpl_synthetic' };
+    expect(configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(policy) })).toEqual(policy);
+    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...policy,
+      engineProfile: { ...policy.engineProfile, savedPageRecoveryPolicy: undefined } }) })).toThrow('engine_single_instance_review_scope_required');
+    for (const [chosen, expected] of [[policy, SINGLE_INSTANCE_REVIEW], [newPolicy, undefined]] as const) {
+      const f = await fixture('pass', 'pass', { policy: chosen });
+      await expect(f.run()).rejects.toBe(handoffBoundary);
+      expect(stages.pages.mock.calls.slice(-1)[0][0].singleInstance).toBe(expected);
+    }
   });
 });
 

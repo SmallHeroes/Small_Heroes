@@ -14,6 +14,7 @@ import { nativePageProofSteps, NATIVE_BOOK_FRAMES, NATIVE_BOOK_PAGE_ATTEMPTS, NA
 import { FRAME_CONTINUITY_DRAW } from './frame-continuity-draw-policy';
 import { REVIEW_CALIBRATION } from './review-calibration-policy';
 import { REVIEW_ERROR_RECOVERY } from './review-error-recovery-policy';
+import { SINGLE_INSTANCE_REVIEW } from './single-instance-policy';
 import { PAGE_EVIDENCE_RECOVERY } from './page-evidence-recovery-policy';
 type Input=Pick<Parameters<typeof illustrateReviewedAudition>[0],
   'book'|'rawReview'|'texts'|'current'|'child'|'companion'|'companionDescription'|'render'|'judge'|'identity'|'check'|'save'|'progress'|'reuseSheets'|'typedCorrections'>&{pages:readonly number[]};
@@ -36,6 +37,7 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
   frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
+  singleInstance?: typeof SINGLE_INSTANCE_REVIEW;
   pageDelivery?: typeof PAGE_DELIVERY_LADDER; pageEvidence?: typeof PAGE_EVIDENCE_RECOVERY; companionScaleUnconfigured?: true;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold; ownerAcceptance?: unknown},
   terminalRender=false,resumePages?:Partial<Record<number,SavedPage>>,spentReviewReasks=0,
@@ -108,12 +110,16 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   bookContinuation?: typeof BOOK_RECORD_CONTINUE_V1;
   /** page-evidence-recovery/v1: on the ladder only (doubt is rechecked or reported; identity corrections name the measured cause). */
   pageEvidence?: typeof PAGE_EVIDENCE_RECOVERY;
+  /** single-instance-review/v1: each page drawn and reviewed as one instant (saved-page recovery, no frame sweep). */
+  singleInstance?: typeof SINGLE_INSTANCE_REVIEW;
   /** The order's offered companion has no approved numeric range (engineStoryboardContracts): its book carries no scale authority. */
   companionScaleUnconfigured?: true;
   replayLandmarkFrames?: true;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold }){
   if(!args)fail('page_proof_scope');
-  const {resumePages,verifiedReadmissionPrefix,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,pageDelivery,pageEvidence,companionScaleUnconfigured,replayLandmarkFrames,bookContinuation,...base}=args;
+  const {resumePages,verifiedReadmissionPrefix,materialFunctionPolicy,pictureBookReview,spentReviewReasks,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,pageRedraw,coverCameraRecovery,coverContinuation,landmarkReviewCatalogue,landmarkReviewContinuation,frameReviewContinuation,frameSweep,frameContinuityDraw,reviewCalibration,reviewErrorRecovery,singleInstance,pageDelivery,pageEvidence,companionScaleUnconfigured,replayLandmarkFrames,bookContinuation,...base}=args;
+  if (singleInstance !== undefined && (singleInstance !== SINGLE_INSTANCE_REVIEW || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
+    fail('page_proof_scope');
   if (bookContinuation !== undefined && (bookContinuation !== BOOK_RECORD_CONTINUE_V1 || pageDelivery !== PAGE_DELIVERY_LADDER)) fail('page_proof_scope');
   if (companionScaleUnconfigured !== undefined && companionScaleUnconfigured !== true) fail('page_proof_scope');
   if (pageEvidence !== undefined && (pageEvidence !== PAGE_EVIDENCE_RECOVERY || pageDelivery !== PAGE_DELIVERY_LADDER)) fail('page_proof_scope');
@@ -167,7 +173,7 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   return fencedFrames(base,pageRetryPolicy ? 2 : NATIVE_BOOK_PAGE_ATTEMPTS,{reviewReask:true,pictureBookReview,replayAttempts,exhaustedFrameEdit,usedCurrentCorrection,pageRetryPolicy,savedPageRecovery,
     ...(pageRedraw?{pageRedraw}:{}), coverCameraRecovery, coverContinuation, landmarkReviewCatalogue, landmarkReviewContinuation, frameReviewContinuation, frameSweep,
     ...(frameContinuityDraw?{frameContinuityDraw}:{}), ...(reviewCalibration?{reviewCalibration}:{}), ...(reviewErrorRecovery?{reviewErrorRecovery}:{}),
-    ...(pageDelivery?{pageDelivery}:{}), ...(pageEvidence?{pageEvidence}:{}), ...(companionScaleUnconfigured?{companionScaleUnconfigured}:{}),
+    ...(singleInstance?{singleInstance}:{}), ...(pageDelivery?{pageDelivery}:{}), ...(pageEvidence?{pageEvidence}:{}), ...(companionScaleUnconfigured?{companionScaleUnconfigured}:{}),
     ...(bookContinuation?{bookContinuation}:{}),
     // book-record-continue/v1: a held storyboard is framed under the owner's standing acceptance, derived from this book and its review.
     ...(bookContinuation?(a=>a?{ownerAcceptance:a}:{})(bookContinuationStoryboardAcceptance(base.book,base.rawReview)):{})},true,

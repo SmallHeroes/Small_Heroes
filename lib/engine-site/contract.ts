@@ -42,6 +42,7 @@ import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-dr
 import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-policy';
 import { PAGE_EVIDENCE_RECOVERY } from '@/lib/personal-wizard/page-evidence-recovery-policy';
 import { REVIEW_ERROR_RECOVERY } from '@/lib/personal-wizard/review-error-recovery-policy';
+import { SINGLE_INSTANCE_REVIEW } from '@/lib/personal-wizard/single-instance-policy';
 import { QA_FRAME_REPAIR_COMPLETE, qaFrameRepairAllowsStep, qaFrameRepairAuthoritySchema, qaFrameRepairTargetSteps } from './qa-frame-repair-policy';
 
 import { BOOK_RECORD_CONTINUE_V1 } from '@/lib/personal-wizard/book-continue-policy';
@@ -154,6 +155,8 @@ export const engineOrderAuthoritySchema = z.object({
   reviewCalibrationPolicy: z.literal(REVIEW_CALIBRATION).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: the historical re-ask. */
   reviewErrorRecoveryPolicy: z.literal(REVIEW_ERROR_RECOVERY).optional(),
+  /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: the historical page draw and review. */
+  singleInstanceReviewPolicy: z.literal(SINGLE_INSTANCE_REVIEW).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on page redraw only. Absent: a held page parks the order. */
   pageDeliveryPolicy: z.literal(PAGE_DELIVERY_LADDER).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on the delivery ladder only. Absent: doubt can buy a redraw. */
@@ -261,6 +264,9 @@ export const engineOrderAuthoritySchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['reviewCalibrationPolicy'], message: 'review_calibration_bundle_incomplete' });
   if (value.reviewErrorRecoveryPolicy && (!current || !value.savedPageRecoveryPolicy))
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['reviewErrorRecoveryPolicy'], message: 'review_error_recovery_bundle_incomplete' });
+  // single-instance-review/v1 adds no slot; the QA frame sweep and frame repair keep their historical page contexts.
+  if (value.singleInstanceReviewPolicy && (!current || value.savedPageRecoveryPolicy !== SAVED_PAGE_RECOVERY || value.qaFrameSweep || value.qaFrameRepair))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['singleInstanceReviewPolicy'], message: 'single_instance_review_bundle_incomplete' });
   // The ladder's third drawing has its own reserved slots; the QA operator continuations keep their park-and-resume contract.
   if (value.pageDeliveryPolicy && (!current || value.savedPageRecoveryPolicy !== SAVED_PAGE_RECOVERY || !value.pageRedrawRecoveryPolicy ||
       value.coverContinuation || value.landmarkReviewContinuation || value.frameReviewContinuation || value.qaFrameSweep || value.qaFrameRepair ||
