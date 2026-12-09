@@ -45,12 +45,19 @@ export function singleInstanceRequirementIds(requirementIds: readonly string[], 
  * The certainty is carried by the cited requirement of EACH issue, never by the check's shared verdict or the model's impact label.
  * Only a bound duplicate requirement is normalized (bound ones exist only under the opt-in); safety and identity are never downgraded.
  */
-export function normalizeDuplicateFinding<F extends { requirement: string; bound: boolean; verdict: 'defect' | 'uncertain'; impact: string }>(f: F): F {
-  if (!f.bound || f.impact === 'safety' || f.impact === 'identity') return f;
-  if (SINGLE_INSTANCE_REQUIREMENT.test(f.requirement)) return { ...f, verdict: 'defect', impact: 'story' };
-  if (POSSIBLE_INSTANCE_REQUIREMENT.test(f.requirement)) return { ...f, verdict: 'uncertain', impact: 'detail' };
-  return f;
+export function normalizeDuplicateFinding<F extends { category: string; requirement: string; bound: boolean; verdict: 'defect' | 'uncertain'; impact: string }>(f: F): F {
+  if (!f.bound) return f;
+  const certain = SINGLE_INSTANCE_REQUIREMENT.test(f.requirement), possible = POSSIBLE_INSTANCE_REQUIREMENT.test(f.requirement);
+  if (!certain && !possible) return f;
+  // Codex HOLD 396D8EC1: the duplicate's certainty always comes from its requirement, protected or not. A safety or identity label is
+  // kept; a certain copy is otherwise always a story defect; a suspicion is a detail unless it sits inside a safety, identity or
+  // anatomy check, where it keeps its label so that check still gates.
+  const impact = PROTECTED_IMPACTS.has(f.impact) ? f.impact : certain ? 'story'
+    : PROTECTED_CATEGORIES.has(f.category) ? f.impact : 'detail';
+  return { ...f, verdict: certain ? 'defect' : 'uncertain', impact };
 }
+const PROTECTED_IMPACTS = new Set(['safety', 'identity']);
+const PROTECTED_CATEGORIES = new Set(['safety', 'identity', 'anatomy']);
 
 /** A report entry the operator must see although it is a detail: a suspected duplicate. */
 export const reportedDuplicateDetail = (f: { requirement: string; bound: boolean }) => f.bound && POSSIBLE_INSTANCE_REQUIREMENT.test(f.requirement);

@@ -70,9 +70,12 @@ const deliveryReasonLabels: Record<string, string> = {
 function DuplicateFindings({ residuals }: { residuals: { requirement: string; verdict: 'defect' | 'uncertain' | null }[] }) {
   const id = (r: { requirement: string }) => r.requirement.slice(r.requirement.indexOf(':') + 1);
   const duplicates = residuals.filter(r => /^(?:single|possible)_instance:/.test(r.requirement));
-  const certain = duplicates.filter(r => r.requirement.startsWith('single_instance:') && r.verdict === 'defect');
-  const suspected = duplicates.filter(r => r.verdict === 'uncertain');
+  // Exhaustive (Codex HOLD 396D8EC1 P2): certain only when the requirement AND the verdict say so; no saved verdict is "unknown";
+  // every other duplicate citation (possible_instance, or a certain requirement with an uncertain verdict) is a suspicion.
+  const isCertain = (r: typeof duplicates[number]) => r.requirement.startsWith('single_instance:') && r.verdict === 'defect';
+  const certain = duplicates.filter(isCertain);
   const unknown = duplicates.filter(r => r.verdict === null);
+  const suspected = duplicates.filter(r => r.verdict !== null && !isCertain(r));
   const names = (list: typeof duplicates) => [...new Set(list.map(id))].join(', ');
   return <>
     {certain.length > 0 && <p><strong>כפילות לא נפתרה:</strong> {names(certain)} מופיע/ה יותר מפעם אחת באיור שנמסר.</p>}

@@ -4121,10 +4121,10 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       // Codex HOLD 9E6EC0BA: certainty is carried by EACH cited requirement, never by the check's shared verdict or the impact label.
       type Cite = { kind: 'single' | 'possible'; n?: number; impact?: string };
       const ids = (a: Parameters<Input['judge']>, kind: Cite['kind']) => (a[2] as { requirementIds: string[] }).requirementIds.filter(id => id.startsWith(kind + '_instance:'));
-      const cite = (steps: RegExp, issues: Cite[], verdict: 'defect' | 'uncertain' = 'uncertain') => (input: Input) => ({ judge: async (...a: Parameters<Input['judge']>) => {
+      const cite = (steps: RegExp, issues: Cite[], verdict: 'defect' | 'uncertain' = 'uncertain', category = 'scene') => (input: Input) => ({ judge: async (...a: Parameters<Input['judge']>) => {
         const reply = await input.judge(...a);
         if (!steps.test(a[0])) return reply;
-        return { ...reply, checks: reply.checks.map((c: any) => c.category === 'scene' ? { ...c, verdict, observation: 'Synthetic duplicate',
+        return { ...reply, checks: reply.checks.map((c: any) => c.category === category ? { ...c, verdict, observation: 'Synthetic duplicate',
           correction: 'Remove the copy', issues: issues.map(i => issue(i.impact ?? 'story', ids(a, i.kind)[i.n ?? 0], `${i.kind} copy note`)) } : c) };
       } });
 
@@ -4173,12 +4173,30 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         }
       });
 
+      it('Codex HOLD 396D8EC1 P2: a suspected copy inside a failed identity check still gates like the same finding cited as cast:companion', async () => {
+        const suspected = await run(cite(/^page_2_0_qa$/, [{ kind: 'possible', impact: 'story' }], 'defect', 'identity'), single);
+        const first = suspected.page2!.attempts[0];
+        expect(first.assessment!.findings).toContainEqual(expect.objectContaining({ category: 'identity', verdict: 'uncertain', impact: 'story',
+          requirement: expect.stringMatching(/^possible_instance:/) }));
+        expect(pageDeliverable(first)).toBe(false);
+        expect(suspected.page2!.chosen.attempt).not.toBe(0);
+        expect(suspected.drawn).toContain('page_2_1');
+      });
+
+      it('Codex HOLD 396D8EC1 P2: a single-instance run without the delivery ladder is refused before any drawing', async () => {
+        const { pageDelivery: _ladder, ...noLadder } = single as Record<string, unknown>;
+        const y = await run(() => ({}), noLadder);
+        expect(y.error).toBe('audition_single_instance_scope');
+        expect(y.drawn).toEqual([]);
+      });
+
       it('controls: a duplicate citation labelled safety or identity is never downgraded', async () => {
         const unsafe = await run(cite(/^page_2_0_qa$/, [{ kind: 'single', impact: 'safety' }], 'defect'), single);
         expect(unsafe.page2!.attempts[0].status).toBe('ineligible_safety');
         expect(unsafe.h.prompts.get('page_2_1')).toContain(PAGE_LADDER_SAFE_REDRAW_RULES);
         const identityLabel = await run(cite(/^page_2_0_qa$/, [{ kind: 'possible', impact: 'identity' }], 'defect'), single);
-        expect(identityLabel.page2!.attempts[0].assessment!.findings).toContainEqual(expect.objectContaining({ impact: 'identity', verdict: 'defect' }));
+        // The suspicion keeps its own certainty (uncertain) and its protected identity label, which alone keeps it from shipping.
+        expect(identityLabel.page2!.attempts[0].assessment!.findings).toContainEqual(expect.objectContaining({ impact: 'identity', verdict: 'uncertain' }));
         expect(pageDeliverable(identityLabel.page2!.attempts[0])).toBe(false);
       });
     });

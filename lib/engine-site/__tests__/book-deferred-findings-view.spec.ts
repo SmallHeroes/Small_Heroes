@@ -5,6 +5,7 @@ import * as React from 'react';
 import { DeferredFindingsList } from '@/app/personal/review/[orderId]/review';
 import { PAGE_DELIVERY_LADDER, RESIDUAL_REPORT_PAGE_CAP } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { pageResidualReport } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import { normalizeDuplicateFinding } from '@/lib/personal-wizard/single-instance-policy';
 import { bookDeferredFindingsFrom } from '../book-deferred-findings';
 
 const { renderToStaticMarkup } = createRequire(import.meta.url)('react-dom/server') as { renderToStaticMarkup(node: React.ReactNode): string };
@@ -84,6 +85,21 @@ describe('book-deferred-findings/v1: the producer report read back against the d
     const mixed = html(bookDeferredFindingsFrom(produce([page(6, [finding(0, 'single_instance:eagle'), suspicion])]), delivered));
     expect(mixed).toMatch(/כפילות לא נפתרה:<\/strong> eagle /);
     expect(mixed).toMatch(/חשד לכפילות \(לא ודאי\):<\/strong> ball /);
+    // Codex HOLD 396D8EC1 P2: protected labels go through the producer too, and every duplicate gets exactly one heading.
+    const boat = { category: 'identity', verdict: 'uncertain', impact: 'identity', requirement: 'single_instance:paper_boat', note: 'Two boats.', bound: true };
+    const ribbon = { category: 'identity', verdict: 'defect', impact: 'identity', requirement: 'possible_instance:ribbon', note: 'Maybe two.', bound: true };
+    // As assessAuditionReview saves them (the assessment boundary normalizes; the producer copies).
+    const assessed = [boat, ribbon].map(f => normalizeDuplicateFinding(f as Parameters<typeof normalizeDuplicateFinding>[0]));
+    const normalized = html(bookDeferredFindingsFrom(produce([page(6, assessed)]), delivered));
+    expect(normalized).toMatch(/כפילות לא נפתרה:<\/strong> paper_boat /);
+    expect(normalized).toMatch(/חשד לכפילות \(לא ודאי\):<\/strong> ribbon /);
+    // A raw report whose verdicts disagree with the requirement is never shown as certain, and never dropped.
+    const raw = produce([page(6, [finding(0, 'single_instance:paper_boat'), finding(1, 'possible_instance:ribbon')])]);
+    raw.residualReport[0].residuals[0].verdict = 'uncertain';
+    raw.residualReport[0].residuals[1].verdict = 'defect';
+    const rawView = html(bookDeferredFindingsFrom(raw, delivered));
+    expect(rawView).not.toContain('כפילות לא נפתרה');
+    expect(rawView).toMatch(/חשד לכפילות \(לא ודאי\):<\/strong> paper_boat, ribbon /);
     // An older report saved without the verdict is never shown as certain.
     const old = produce([page(6, [finding(0, 'single_instance:eagle')])]);
     delete old.residualReport[0].residuals[0].verdict;

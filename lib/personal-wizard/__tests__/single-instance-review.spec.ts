@@ -46,12 +46,20 @@ it('single-instance-review/v1 is bound in the page context and only then adds it
 });
 
 it('Codex HOLD 9E6EC0BA: each bound duplicate citation carries its own certainty; safety, identity and unbound citations are untouched',()=>{
-  const f=(requirement:string,verdict:'defect'|'uncertain',impact:string,bound=true)=>({category:'props',requirement,verdict,impact,note:'n',bound});
+  const f=(requirement:string,verdict:'defect'|'uncertain',impact:string,bound=true,category='props')=>({category,requirement,verdict,impact,note:'n',bound});
   expect(normalizeDuplicateFinding(f('single_instance:ball','uncertain','detail'))).toMatchObject({verdict:'defect',impact:'story'});
   expect(normalizeDuplicateFinding(f('single_instance:ball','defect','continuity'))).toMatchObject({verdict:'defect',impact:'story'});
   expect(normalizeDuplicateFinding(f('possible_instance:hat','defect','story'))).toMatchObject({verdict:'uncertain',impact:'detail'});
-  for(const kept of [f('single_instance:ball','defect','safety'),f('possible_instance:hat','uncertain','identity'),
-    f('single_instance:ball','uncertain','detail',false),f('scene_plan','uncertain','story')])expect(normalizeDuplicateFinding(kept)).toEqual(kept);
+  // Codex HOLD 396D8EC1: certainty follows the requirement even for a protected label; the protected label itself is kept.
+  expect(normalizeDuplicateFinding(f('single_instance:boat','uncertain','identity'))).toMatchObject({verdict:'defect',impact:'identity'});
+  expect(normalizeDuplicateFinding(f('possible_instance:ribbon','defect','identity'))).toMatchObject({verdict:'uncertain',impact:'identity'});
+  expect(normalizeDuplicateFinding(f('single_instance:ball','defect','safety'))).toMatchObject({verdict:'defect',impact:'safety'});
+  // Inside a safety, identity or anatomy check a suspicion keeps its label (so the check still gates); a certain copy is never a detail.
+  for(const category of ['identity','safety','anatomy']){
+    expect(normalizeDuplicateFinding(f('possible_instance:fox','defect','story',true,category))).toMatchObject({verdict:'uncertain',impact:'story'});
+    expect(normalizeDuplicateFinding(f('single_instance:fox','uncertain','detail',true,category))).toMatchObject({verdict:'defect',impact:'story'});
+  }
+  for(const kept of [f('single_instance:ball','uncertain','detail',false),f('scene_plan','uncertain','story')])expect(normalizeDuplicateFinding(kept)).toEqual(kept);
 });
 
 it('an unknown single-instance marker refuses, in the context reader and in the builder',async()=>{

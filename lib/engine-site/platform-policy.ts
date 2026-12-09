@@ -256,7 +256,9 @@ export function configuredEngineSpendPolicy(env: Readonly<Record<string, string 
     engineSiteFail('engine_review_calibration_scope_required');
   if (policy.engineProfile?.reviewErrorRecoveryPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy))
     engineSiteFail('engine_review_error_recovery_scope_required');
-  if (policy.engineProfile?.singleInstanceReviewPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy))
+  // Codex HOLD 396D8EC1 P2: a duplicate suspicion is reported only by the ladder's residual report, so the opt-in requires the ladder.
+  if (policy.engineProfile?.singleInstanceReviewPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy ||
+      !policy.engineProfile.pageDeliveryPolicy))
     engineSiteFail('engine_single_instance_review_scope_required');
   if (policy.engineProfile?.pageDeliveryPolicy && (!policy.qaWorkerDispatch || !policy.engineProfile.savedPageRecoveryPolicy ||
       !policy.engineProfile.pageRedrawRecoveryPolicy || engineOrderSteps(policy).length > policy.maximumCalls))

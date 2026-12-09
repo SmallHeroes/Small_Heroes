@@ -459,20 +459,28 @@ describe('a delivered page reaches the book only under its policy and only when 
 });
 
 describe('single-instance review opt-in reaches the native page runner', () => {
-  const withSingle = () => engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
-    savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, singleInstanceReviewPolicy: SINGLE_INSTANCE_REVIEW } });
-  it('carries single-instance-review/v1 only with saved-page recovery, under the QA queue scope, with no new slots', async () => {
-    const policy = withSingle();
+  // Codex HOLD 396D8EC1 P2: the opt-in needs the delivery ladder, whose residual report is the only place a suspicion is shown.
+  const withLadderOnly = () => {
+    const draft = engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
+      pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY, pageDeliveryPolicy: PAGE_DELIVERY_LADDER } });
+    return engineSpendPolicySchema.parse({ ...draft, maximumCalls: engineOrderSteps(draft).length });
+  };
+  const withSingle = () => { const ladder = withLadderOnly();
+    return engineSpendPolicySchema.parse({ ...ladder, engineProfile: { ...ladder.engineProfile, singleInstanceReviewPolicy: SINGLE_INSTANCE_REVIEW } }); };
+  it('carries single-instance-review/v1 only with saved-page recovery and the delivery ladder, under the QA queue scope, with no new slots', async () => {
+    const policy = withSingle(), ladderOnly = withLadderOnly();
     const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
     expect(a).toMatchObject({ savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, singleInstanceReviewPolicy: SINGLE_INSTANCE_REVIEW });
-    expect(engineOrderSteps(policy)).toEqual(engineOrderSteps(newPolicy));
+    expect(engineOrderSteps(policy)).toEqual(engineOrderSteps(ladderOnly));
     expect(engineOrderAuthoritySchema.safeParse({ ...a, savedPageRecoveryPolicy: undefined }).success).toBe(false);
     const env = { ...activate, ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake', GENERATION_SECRET: 'synthetic-only',
       VERCEL_DEPLOYMENT_ID: 'dpl_synthetic' };
     expect(configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(policy) })).toEqual(policy);
-    expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...policy,
-      engineProfile: { ...policy.engineProfile, savedPageRecoveryPolicy: undefined } }) })).toThrow('engine_single_instance_review_scope_required');
-    for (const [chosen, expected] of [[policy, SINGLE_INSTANCE_REVIEW], [newPolicy, undefined]] as const) {
+    const without = (missing: string) => () => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...policy,
+      engineProfile: { ...policy.engineProfile, [missing]: undefined } }) });
+    expect(without('savedPageRecoveryPolicy')).toThrow(/_scope_required$/);
+    expect(without('pageDeliveryPolicy')).toThrow('engine_single_instance_review_scope_required');
+    for (const [chosen, expected] of [[policy, SINGLE_INSTANCE_REVIEW], [ladderOnly, undefined]] as const) {
       const f = await fixture('pass', 'pass', { policy: chosen });
       await expect(f.run()).rejects.toBe(handoffBoundary);
       expect(stages.pages.mock.calls.slice(-1)[0][0].singleInstance).toBe(expected);

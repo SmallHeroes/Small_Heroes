@@ -1941,6 +1941,7 @@ export async function illustrateReviewedAudition(args: {
     fail('audition_review_error_recovery_scope');
   // single-instance-review/v1: the ordinary native page loop only (its context feeds every re-derivation); no continuation or repair mode.
   if (args.singleInstance !== undefined && (args.singleInstance !== SINGLE_INSTANCE_REVIEW || !args.pageRetryPolicy || !args.savedPageRecovery ||
+      args.pageDelivery !== PAGE_DELIVERY_LADDER ||
       sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
     fail('audition_single_instance_scope');
   // The ladder replaces only the ordinary page park; every QA operator continuation keeps its own park-and-resume contract.
