@@ -14,7 +14,7 @@ import { refundOrderPayment, prismaRefundFence } from '@/lib/payment-refunds';
 import { syntheticMaterializedEngineBook } from './synthetic-book';
 import { loadEngineReaderBook } from '../reader';
 import { handleEngineBookRead, handleEngineBookStatus } from '../reader-http';
-import { loadEnginePrivateAsset } from '../private-assets';
+import { assetBytesSha256, loadEnginePrivateAsset } from '../private-assets';
 import { ensureEngineLaunchPolicy, readEngineLaunchPolicy, changeEngineLaunchPolicy } from '../launch-policy';
 import { policyDigest } from '../delivery-gate';
 import { readEngineOperatorHistory } from '../operator-review-store';
@@ -73,9 +73,10 @@ describe('page-delivery-ladder/v1 reaches the customer through the real material
     chosen: { ...p.chosen, status: 'held', assessment: { ...p.chosen.assessment,
       findings: [{ category: 'scene', verdict: 'defect', impact: 'story', requirement: 'scene_plan', note, bound: true }],
       counts: { ...p.chosen.assessment.counts, story: 1 } } } });
-  const report = { version: PAGE_DELIVERY_LADDER, residualReport: [{ pageNumber: 2, status: 'held', residuals: [{ requirement: 'scene_plan', note }] }] };
+  const report = () => ({ version: PAGE_DELIVERY_LADDER, residualReport: [{ pageNumber: 2, status: 'held', imageSha: assetBytesSha256(image),
+    residuals: [{ requirement: 'scene_plan', note }] }] });
   it('a complete book with a safe, still-held story page is materialized, accepted, ready and sent; the residual stays private', async () => {
-    const s = await syntheticMaterializedEngineBook(image, audio, { policy: ladder, editPages: delivered, outputs: { [NATIVE_RESIDUAL_REPORT]: report } });
+    const s = await syntheticMaterializedEngineBook(image, audio, { policy: ladder, editPages: delivered, outputs: { [NATIVE_RESIDUAL_REPORT]: report() } });
     stores.push(s);
     const c = await s.finish();
     expect(c.book.pages).toHaveLength(9);
@@ -114,12 +115,15 @@ describe('page-delivery-ladder/v1 reaches the customer through the real material
     expect((await s.storage.read(reportAsset.key)).toString('utf8')).toContain(note);
     expect(JSON.stringify(c.book)).not.toContain(note);
     // book-deferred-findings/v1: the operator review lists the same residual from the order's own report, bound to this order.
-    expect(await readBookDeferredFindings(s.db, s.storage, 'synthetic_order', cp)).toEqual({ version: PAGE_DELIVERY_LADDER,
+    const images = new Map(c.book.pages.map(p => [p.pageNumber, p.image.sha256]));
+    expect(await readBookDeferredFindings(s.db, s.storage, 'synthetic_order', cp, images)).toEqual({ version: PAGE_DELIVERY_LADDER,
       pages: [{ pageNumber: 2, status: 'held', attempt: null, deliveryReason: null, floor: false, identityScore: null,
-        landmarkUnverified: false, scaleTolerated: false, residuals: [{ requirement: 'scene_plan', category: null, impact: null, note }] }] });
-    expect(await readBookDeferredFindings(s.db, s.storage, 'another_order', cp)).toEqual({ version: 'unavailable' });
+        landmarkUnverified: false, scaleTolerated: false, residualCount: 1, residuals: [{ requirement: 'scene_plan', category: null, impact: null, note }] }] });
+    expect(await readBookDeferredFindings(s.db, s.storage, 'another_order', cp, images)).toEqual({ version: 'unavailable' });
+    // A report about another drawing of page 2 than the one this book delivers is never shown as this book's findings.
+    expect(await readBookDeferredFindings(s.db, s.storage, 'synthetic_order', cp, new Map([...images, [2, 'f'.repeat(64)]]))).toEqual({ version: 'unavailable' });
     const { pageDeliveryPolicy: _p, ...noLadder } = cp.authority;
-    expect(await readBookDeferredFindings(s.db, s.storage, 'synthetic_order', { ...cp, authority: noLadder } as typeof cp)).toEqual({ version: 'none' });
+    expect(await readBookDeferredFindings(s.db, s.storage, 'synthetic_order', { ...cp, authority: noLadder } as typeof cp, images)).toEqual({ version: 'none' });
   }, 180_000);
   it('without the policy the same delivered page never reaches the reader (materialize refuses it)', async () => {
     const { pageDeliveryPolicy: _off, ...profile } = draft.engineProfile!;

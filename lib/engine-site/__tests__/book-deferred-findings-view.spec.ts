@@ -3,7 +3,9 @@ import { createRequire } from 'node:module';
 import { createElement } from 'react';
 import * as React from 'react';
 import { DeferredFindingsList } from '@/app/personal/review/[orderId]/review';
-import { PAGE_DELIVERY_LADDER } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { PAGE_DELIVERY_LADDER, RESIDUAL_REPORT_PAGE_CAP } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { pageResidualReport } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import { bookDeferredFindingsFrom } from '../book-deferred-findings';
 
 const { renderToStaticMarkup } = createRequire(import.meta.url)('react-dom/server') as { renderToStaticMarkup(node: React.ReactNode): string };
 const html = (findings: Parameters<typeof DeferredFindingsList>[0]['findings']) => renderToStaticMarkup(createElement(DeferredFindingsList, { findings }));
@@ -13,9 +15,9 @@ describe('book-deferred-findings/v1 operator view', () => {
   it('lists each carried page with its delivery reason, floor and non-detail notes', () => {
     const out = html({ version: PAGE_DELIVERY_LADDER, pages: [
       { pageNumber: 0, status: 'qa_supported', attempt: 1, deliveryReason: null, floor: false, identityScore: .82, landmarkUnverified: true,
-        scaleTolerated: false, residuals: [] },
+        scaleTolerated: false, residualCount: 0, residuals: [] },
       { pageNumber: 6, status: 'held', attempt: 2, deliveryReason: 'edit_exhausted', floor: true, identityScore: .74, landmarkUnverified: false,
-        scaleTolerated: true, residuals: [{ requirement: 'scene_plan', category: 'scene', impact: 'story', note: 'The eagle appears twice.' }] },
+        scaleTolerated: true, residualCount: 1, residuals: [{ requirement: 'scene_plan', category: 'scene', impact: 'story', note: 'The eagle appears twice.' }] },
     ] });
     expect(out).toContain('כריכה');
     expect(out).toContain('ציון דרך לא אומת');
@@ -25,6 +27,7 @@ describe('book-deferred-findings/v1 operator view', () => {
     expect(out).toContain('ניסיון 3');
     expect(out).toContain('The eagle appears twice.');
     expect(out).toContain('עלילה');
+    expect(out).not.toContain('כפילות לא נפתרה');
   });
   it('says plainly when nothing was carried, when there is no report, and never reads an unreadable report as clean', () => {
     expect(html({ version: PAGE_DELIVERY_LADDER, pages: [] })).toContain('כל האיורים עברו ביקורת');
@@ -33,5 +36,53 @@ describe('book-deferred-findings/v1 operator view', () => {
     expect(unavailable).toContain('לא נקרא');
     expect(unavailable).not.toContain('כל האיורים עברו');
     expect(html(undefined)).toBe('');
+  });
+});
+
+describe('book-deferred-findings/v1: the producer report read back against the delivered book (Codex HOLD 6F43607C P2)', () => {
+  beforeEach(() => { vi.stubGlobal('React', React); });
+  const sha = (c: string) => c.repeat(64);
+  const delivered = new Map(Array.from({ length: 9 }, (_, n) => [n, sha(n.toString(16))]));
+  const finding = (n: number, requirement = 'scene_plan') => ({ category: 'scene', verdict: 'defect', impact: 'story', requirement, note: `finding ${n}`, bound: true });
+  const page = (pageNumber: number, findings: unknown[], imageSha = delivered.get(pageNumber)!) => ({ pageNumber, status: 'held',
+    delivery: { version: PAGE_DELIVERY_LADDER, reason: 'edit_exhausted', ladderAttempt: null },
+    chosen: { attempt: 1, candidate: { imageName: `page_${pageNumber}_1.png`, imageSha }, identity: null, assessment: { findings } } });
+  const produce = (pages: unknown[]) => JSON.parse(JSON.stringify({ version: PAGE_DELIVERY_LADDER, residualReport: pageResidualReport(pages as any) }));
+
+  it('44 findings on one page: the producer writes them all and the reader shows all 44 (the old reader capped at 40 and showed nothing)', () => {
+    const raw = produce([page(6, Array.from({ length: 44 }, (_, n) => finding(n)))]);
+    const read = bookDeferredFindingsFrom(raw, delivered);
+    expect(read).toMatchObject({ version: PAGE_DELIVERY_LADDER, pages: [{ pageNumber: 6, residualCount: 44 }] });
+    expect(read.version === PAGE_DELIVERY_LADDER && read.pages[0].residuals).toHaveLength(44);
+    expect(html(read)).toContain('finding 43');
+  });
+
+  it('above the shared bound the producer cuts and records the true total; the reader says so', () => {
+    const raw = produce([page(2, Array.from({ length: RESIDUAL_REPORT_PAGE_CAP + 3 }, (_, n) => finding(n)))]);
+    expect(raw.residualReport[0].residuals).toHaveLength(RESIDUAL_REPORT_PAGE_CAP);
+    expect(raw.residualReport[0].residualCount).toBe(RESIDUAL_REPORT_PAGE_CAP + 3);
+    const read = bookDeferredFindingsFrom(raw, delivered);
+    expect(html(read)).toContain(`מוצגים ${RESIDUAL_REPORT_PAGE_CAP} מתוך ${RESIDUAL_REPORT_PAGE_CAP + 3}`);
+    // A count that does not exceed the list is not a truthful total.
+    expect(bookDeferredFindingsFrom({ ...raw, residualReport: [{ ...raw.residualReport[0], residualCount: 3 }] }, delivered)).toEqual({ version: 'unavailable' });
+  });
+
+  it('an unresolved duplicate is named explicitly in the operator view', () => {
+    const read = bookDeferredFindingsFrom(produce([page(6, [finding(0, 'single_instance:eagle'), finding(1, 'single_instance:ball')])]), delivered);
+    expect(html(read)).toContain('כפילות לא נפתרה');
+    expect(html(read)).toContain('eagle, ball');
+  });
+
+  it('page numbers are the book pages 0..8, each once; each entry describes the image the book delivers for that page', () => {
+    const one = produce([page(3, [finding(0)])]);
+    const at = (patch: Record<string, unknown>) => ({ ...one, residualReport: [{ ...one.residualReport[0], ...patch }] });
+    expect(bookDeferredFindingsFrom(one, delivered)).toMatchObject({ version: PAGE_DELIVERY_LADDER });
+    for (const bad of [at({ pageNumber: 9 }), at({ pageNumber: -1 }), at({ pageNumber: 2.5 }), at({ imageSha: sha('f') }), at({ imageSha: undefined }),
+      { ...one, residualReport: [one.residualReport[0], one.residualReport[0]] }, { version: PAGE_DELIVERY_LADDER }, { residualReport: [] }, 'corrupt', 7])
+      expect(bookDeferredFindingsFrom(bad, delivered)).toEqual({ version: 'unavailable' });
+    // A report saved for a different drawing of the page (or another book) is never shown as this book's findings.
+    expect(bookDeferredFindingsFrom(produce([page(3, [finding(0)], sha('e'))]), delivered)).toEqual({ version: 'unavailable' });
+    expect(bookDeferredFindingsFrom(one, new Map())).toEqual({ version: 'unavailable' });
+    expect(bookDeferredFindingsFrom(null, delivered)).toEqual({ version: 'none' });
   });
 });

@@ -209,7 +209,8 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
     const policy = await readEngineLaunchPolicy(ports.db);
     const history = await readEngineOperatorHistory(ports.db, context.checkpoint.authority), previous = history[history.length - 1];
     const readiness = await ports.db.bookReadiness.findUnique({ where: { orderId_scope: { orderId, scope: ENGINE_BOOK_SCOPE } } });
-    const deferredFindings = await readBookDeferredFindings(ports.db, ports.storage(), orderId, context.checkpoint);
+    const deferredFindings = await readBookDeferredFindings(ports.db, ports.storage(), orderId, context.checkpoint,
+      new Map(context.book.pages.map(p => [p.pageNumber, p.image.sha256])));
     return NextResponse.json({ kind:'book',paymentCases,orderId, bookSha256: context.bookSha256, policy, policySha256: policyDigest(policy), deferredFindings,
       previousDecisionSha256: previous ? operatorDecisionDigest(previous) : null, history,
       readiness: readiness?.status ?? 'pending', holdReason: context.order.deliveryHoldReason,

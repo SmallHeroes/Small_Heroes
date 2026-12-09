@@ -27,6 +27,12 @@ export const AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED = 'audition_page_correcti
 export const PAGE_DELIVERY_LADDER = 'page-delivery-ladder/v1' as const;
 /** The private operator output holding a delivered book's residual report (never part of the customer's reader). */
 export const NATIVE_RESIDUAL_REPORT = 'native_residual_report' as const;
+/**
+ * One shared bound for the residual report (Codex HOLD 6F43607C P2): the producer writes at most this many residuals per page and records
+ * the true total in residualCount; the operator reader accepts exactly this bound. A page's findings are bounded by its review schema
+ * (4 issues per quality check, plus derived anatomy, scene-relation, scale and per-landmark findings), far below it.
+ */
+export const RESIDUAL_REPORT_PAGE_CAP = 256 as const;
 /** The ladder's safe redraw returned bytes already drawn for this page (or a reference's): it earns no review. */
 export const AUDITION_PAGE_LADDER_UNCHANGED = 'audition_page_ladder_unchanged' as const;
 /** A page-redraw-recovery drawing returned the held parent's exact bytes: no second review, the parent's own hold reason stands. */

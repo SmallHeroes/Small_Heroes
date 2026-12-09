@@ -80,9 +80,13 @@ export function DeferredFindingsList({ findings }: { findings?: BookDeferredFind
           {page.attempt !== null && ` · ניסיון ${page.attempt + 1}`}
           {page.identityScore !== null && ` · דמיון לילד ${page.identityScore.toFixed(2)}`}
           {page.landmarkUnverified && ' · ציון דרך לא אומת'}{page.scaleTolerated && ' · גודל הדמות הנלווית נסבל'}</p>
+        {page.residuals.some(r => r.requirement.startsWith('single_instance:')) &&
+          <p><strong>כפילות לא נפתרה:</strong> {page.residuals.filter(r => r.requirement.startsWith('single_instance:'))
+            .map(r => r.requirement.slice('single_instance:'.length)).join(', ')} מופיע/ה יותר מפעם אחת באיור שנמסר.</p>}
         {page.residuals.length > 0 && <ul>{page.residuals.map((r, n) => <li key={n}>
           <bdi>{r.note}</bdi> <small>({r.impact ? impactLabels[r.impact as QaStoryboardIssue['impact']] ?? r.impact : ''}{r.category ? ` · ${r.category}` : ''})</small>
         </li>)}</ul>}
+        {page.residualCount > page.residuals.length && <p>מוצגים {page.residuals.length} מתוך {page.residualCount} ממצאים.</p>}
       </section>)}
   </section>;
 }
