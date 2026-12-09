@@ -26,13 +26,22 @@ it('single-instance-review/v1 is bound in the page context and only then adds it
   expect(before.context).not.toHaveProperty('singleInstance');
   expect(after.context).toMatchObject({singleInstance:SINGLE_INSTANCE_REVIEW});
   expect(after.contextSha).not.toBe(before.contextSha);
-  const {singleInstance,...rest}=after.context as Record<string,unknown>;
+  const {singleInstance,requirementIds,...rest}=after.context as Record<string,unknown> & {requirementIds:string[]};
   expect(singleInstance).toBe(SINGLE_INSTANCE_REVIEW);
-  expect(rest).toEqual(before.context);
+  const {requirementIds:oldIds,...oldRest}=before.context as Record<string,unknown> & {requirementIds:string[]};
+  expect(rest).toEqual(oldRest);
+  // The only other change: one typed duplicate requirement per bound cast member and story object (never a landmark), appended in order.
+  const landmarks=new Set((before.context as any).checks.uniqueLandmarks.map((l:{id:string})=>l.id));
+  const expected=oldIds.flatMap(id=>{const m=/^(?:cast|entity):(.+)$/.exec(id);return m&&!landmarks.has(m[1])?['single_instance:'+m[1]]:[];});
+  expect(expected.length).toBeGreaterThan(0);
+  expect(requirementIds).toEqual([...oldIds,...new Set(expected)]);
+  expect(requirementIds.some(id=>[...landmarks].some(l=>id==='single_instance:'+l))).toBe(false);
   const old=auditionJudgeInstruction('page',before.context),next=auditionJudgeInstruction('page',after.context);
   expect(old).not.toContain('SINGLE INSTANT');
   expect(next).toBe(old+'\n'+SINGLE_INSTANCE_JUDGE_RULES);
-  expect(SINGLE_INSTANCE_JUDGE_RULES).toMatch(/cast:ID/);expect(SINGLE_INSTANCE_JUDGE_RULES).toMatch(/entity:ID/);
+  expect(SINGLE_INSTANCE_JUDGE_RULES).toMatch(/single_instance:ID/);
+  // The controls Codex named stay non-copies in the rule text (model perception itself is not provable offline).
+  for(const control of [/Reflections/,/population/,/partly hidden/,/uncertain when you are not/])expect(SINGLE_INSTANCE_JUDGE_RULES).toMatch(control);
 });
 
 it('an unknown single-instance marker refuses, in the context reader and in the builder',async()=>{

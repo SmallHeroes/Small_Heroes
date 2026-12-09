@@ -1,6 +1,6 @@
 import { companionScaleFromContext, withCompanionScaleReview, assessCompanionScale, scaleRenderAppendix, scaleCoverage, SCALE_IMAGE_RULES, COMPANION_SCALE_SAMPLE_GATE, type CompanionScaleAuthority, type ScaleEvidence } from './companion-scale';
 import type { SparseLandmarkEvidence } from './landmark-topology';
-import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_LADDER_UNCHANGED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PAGE_REDRAW_UNCHANGED, PAGE_DELIVERY_LADDER, AUDITION_PIXEL_OUTPUT_LIMIT, AUDITION_REVIEW_DISPATCH_UNKNOWN, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, pageLadderHoldSchema, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, type SavedPageHold } from './saved-page-recovery-policy';
+import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_LADDER_UNCHANGED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PAGE_REDRAW_UNCHANGED, PAGE_DELIVERY_LADDER, AUDITION_PIXEL_OUTPUT_LIMIT, AUDITION_REVIEW_DISPATCH_UNKNOWN, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, coverContinuationHoldSchema, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_REASONS, PAGE_REDRAW_RECOVERY, pageLadderHoldSchema, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY, savedPageHoldSchema, RESIDUAL_REPORT_PAGE_CAP, type SavedPageHold } from './saved-page-recovery-policy';
 import { BOOK_RECORD_CONTINUE_V1 } from './book-continue-policy';
 import { sourceConcurrencyFromContext, SOURCE_CONCURRENCY_IMAGE_RULES, SOURCE_CONCURRENCY_VERSION } from './storyboard-source-concurrency';
 import { sceneRelationFindings, sceneRelationIds, sceneRelationPacket, sceneRelationsFromContext, sceneRelationPixelInstructions,
@@ -35,7 +35,8 @@ import { frameContinuityCorrections } from './frame-continuity';
 import { CALIBRATED_SCALE_REVIEW_RULES, COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
 import { candidateVisualIdentityGap, identityCorrectionLine, PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE, referenceNotAssessable } from './page-evidence-recovery-policy';
 import { LANDMARK_CONSISTENCY_ERRORS, REVIEW_ERROR_RECOVERY, reviewErrorRecoveryFromContext, unverifiedLandmarkNote } from './review-error-recovery-policy';
-import { SINGLE_INSTANCE_JUDGE_RULES, SINGLE_INSTANCE_RENDER_RULE, SINGLE_INSTANCE_REVIEW, singleInstanceFromContext } from './single-instance-policy';
+import { SINGLE_INSTANCE_JUDGE_RULES, SINGLE_INSTANCE_RENDER_RULE, SINGLE_INSTANCE_REVIEW, singleInstanceCorrection, singleInstanceFromContext,
+  singleInstanceRequirementIds, unresolvedDuplicate } from './single-instance-policy';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
 import type { BookDesignReferenceRole } from '../generate-image';
 import type { PersonalWizardOptions } from './options';
@@ -820,13 +821,16 @@ export function localEvaluationEligible(attempt: AuditionAttempt): attempt is Ch
  * page-delivery-ladder/v1: an attempt that may ship as its page's best attempt. Drawn and reviewed, safety clean, citations valid, the child
  * measured and passed, and no material safety, identity, cast:child or anatomy finding: an unsafe, unverified, wrong-child or deformed image
  * never ships. Story, continuity, landmark, companion-scale, cast:companion and detail residuals ship and are reported.
+ * single-instance-review/v1: a definite bound second copy of a cast member or story object is not deliverable either, so the ladder redraws
+ * and prefers a clean attempt; the continuation floor alone may still ship it, recorded (single_instance requirements exist only under it).
  */
 export function pageDeliverable(attempt: AuditionAttempt): attempt is Chosen {
   const a = attempt.assessment;
   return !!attempt.candidate && !!attempt.review && !!a && !a.safetyBlocked && !a.invalidCitations &&
     (attempt.status === 'held' || attempt.status === 'qa_supported') && identityPassed(attempt.identity) &&
     !a.findings.some(f => f.impact === 'safety' || f.impact === 'identity' || f.impact !== 'detail' &&
-      (f.category === 'anatomy' || f.category === 'identity' || f.category === 'safety' || /^(?:cast:child|anatomy:)/.test(f.requirement)));
+      (f.category === 'anatomy' || f.category === 'identity' || f.category === 'safety' || /^(?:cast:child|anatomy:)/.test(f.requirement)) ||
+      unresolvedDuplicate(f));
 }
 /**
  * page-evidence-recovery/v1 (Codex PE-F2): the attempt's normalized material findings (every non-detail finding, model-cited and derived)
@@ -875,13 +879,16 @@ export const PAGE_DELIVERY_REASONS = ['unusable_evidence', 'unsafe_or_invalid', 
 export function pageResidualReport(pages: readonly SavedPage[]) {
   return pages.flatMap(p => {
     const a = p.chosen.assessment, scale = a.companionScale;
-    const residuals = a.findings.filter(f => f.impact !== 'detail').map(f => ({ requirement: f.requirement.slice(0, 160), category: f.category,
+    const all = a.findings.filter(f => f.impact !== 'detail').map(f => ({ requirement: f.requirement.slice(0, 160), category: f.category,
       impact: f.impact, verdict: f.verdict, note: f.note.slice(0, 600) }));
+    const residuals = all.slice(0, RESIDUAL_REPORT_PAGE_CAP);
     const landmarkUnverified = a.landmarkReview?.unverified ?? null;
     const scaleTolerated = !!scale && 'tolerated' in scale;
     if (!p.delivery && !residuals.length && !landmarkUnverified && !scaleTolerated) return [];
     return [{ pageNumber: p.pageNumber, status: p.status, imageSha: p.chosen.candidate.imageSha, attempt: p.chosen.attempt,
-      delivery: p.delivery ?? null, identityScore: p.chosen.identity?.resemblanceScore ?? null, landmarkUnverified, scaleTolerated, residuals }];
+      delivery: p.delivery ?? null, identityScore: p.chosen.identity?.resemblanceScore ?? null, landmarkUnverified, scaleTolerated, residuals,
+      // The true total, so a reader can say when the shared bound cut the list (never reached by a schema-bound review).
+      ...(all.length > residuals.length ? { residualCount: all.length } : {}) }];
   });
 }
 
@@ -1598,6 +1605,8 @@ export function planBoundPageCorrection(prior: AuditionAttempt, context: unknown
     ...(relations && (relations.links.length || relations.orientations.length) ? [sceneRelationRenderInstructions(relations, decision.requirements)] : []),
     ...(orientationEdit ? ['Reorient the workpiece and align the hand with its working edge. Preserve the camera if this fixes the relation; adjust only the nearby view of the work if the required orientation is otherwise unreadable.'] : []),
     ...(scaleEdit ? ["Restore the companion's physical size relative to the unchanged child. Preserve comparable standing poses, depth, ground positions, identities and anatomy."] : []),
+    // single-instance-review/v1: a cited second copy gets an explicit removal instruction (no single_instance requirement exists without it).
+    ...(singleInstanceCorrection(decision.requirements) ? [singleInstanceCorrection(decision.requirements)] : []),
     'REQUIREMENTS TO CORRECT: ' + canonicalJson(decision.requirements),
     'FROZEN FRAME AND DESIGN DATA (not text to paint): ' + canonicalJson(currentSceneRenderSource(context)),
   ].join('\n');
@@ -1648,6 +1657,9 @@ export function auditionPageContext(book: PersonalStoryboard, packetContext: unk
   const uniqueLandmarks = reviewCatalogue ? bindLandmarkReviewCatalogue(checks.uniqueLandmarks, checks.instances!.entities) : checks.uniqueLandmarks;
   if (structuralAnatomy && topology !== LANDMARK_COVERAGE_TOPOLOGY_VERSION) fail('audition_anatomy_contract');
   if (structuralAnatomy) checks.requirementIds.push(...checks.castIdentity.map(a => `anatomy:${a.id}`));
+  // single-instance-review/v1: each visible cast member and story object (not a landmark, which has its own count) gets its own typed
+  // duplicate requirement, so a second copy is a bound finding the correction, the ladder and the report can name.
+  if (singleInstance) checks.requirementIds.push(...singleInstanceRequirementIds(checks.requirementIds, checks.uniqueLandmarks.map(l => l.id)));
   if (topology && checks.uniqueLandmarks.some(l => l.features.filter(f => f.decisive && f.aspect === 'kind').length !== 1)) fail('audition_landmark_contract');
   // instance-distinction/v1 (the book's bound record): page context v7 = v6 plus its marker and the frame's instance checks; it needs both.
   if (checks.instances && !structuralAnatomy) fail('audition_instance_contract');

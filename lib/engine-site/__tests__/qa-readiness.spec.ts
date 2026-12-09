@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GET } from '@/app/api/engine-site/v1/qa/readiness/route';
 import { SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { BOOK_RECORD_CONTINUE_V1 } from '@/lib/personal-wizard/book-continue-policy';
+import { SINGLE_INSTANCE_REVIEW } from '@/lib/personal-wizard/single-instance-policy';
 import { PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
 import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, engineOrderSteps, enginePolicyDigest, engineProfileAuthority,
@@ -385,6 +386,38 @@ describe('isolated Wizard QA read-only readiness', () => {
     runtime.parents.mockResolvedValue(1);
     runtime.bucket.mockResolvedValue({ data: { public: false } });
     expect(await (await GET()).json()).toMatchObject({ qaScope: true, spendPolicy: { bookContinuationPolicy: BOOK_RECORD_CONTINUE_V1 } });
+  });
+
+  it('pins single-instance-review/v1 to the queue-scoped QA profile: same slots and limits, a new digest, new orders only, exposed in readiness', async () => {
+    setQaEnvironment();
+    const parsed = JSON.parse(process.env.ENGINE_SITE_SPEND_POLICY!);
+    const former = { ...parsed, maximumCalls: 157, qaWorkerDispatch: ENGINE_QA_QUEUE_DISPATCH, engineProfile: { ...parsed.engineProfile,
+      savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY, pageDeliveryPolicy: PAGE_DELIVERY_LADDER } };
+    const env = { ...syntheticEngineActivationEnv(), ...syntheticEngineQaEnv(), ENGINE_SITE_QA_PAYMENT: 'fake',
+      ENGINE_SITE_QA_MAX_ORDERS: '7', GENERATION_SECRET: 'SYNTHETIC_GENERATION_KEY', VERCEL_DEPLOYMENT_ID: 'dpl_synthetic',
+      ENGINE_SITE_SPEND_POLICY: JSON.stringify(former) };
+    const before = configuredEngineSpendPolicy(env);
+    const next = { ...former, engineProfile: { ...former.engineProfile, singleInstanceReviewPolicy: SINGLE_INSTANCE_REVIEW } };
+    const scoped = { ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify(next) };
+    const after = configuredEngineSpendPolicy(scoped);
+    // No new slot, cap or call: the duplicate is corrected inside the page's existing edit and ladder redraw.
+    expect(engineOrderSteps(after)).toEqual(engineOrderSteps(before));
+    expect(enginePolicyDigest(after)).not.toBe(enginePolicyDigest(before));
+    const base = authority();
+    const order = (policy: typeof after) => engineOrderAuthoritySchema.parse({ ...base, ...engineProfileAuthority(policy), sourceRevision: policy.sourceRevision,
+      policySha256: enginePolicyDigest(policy), budget: { ...base.budget, maximumMicroUsd: 12_000_000, maximumCalls: 157, steps: engineOrderSteps(policy) } });
+    const bound = order(after), old = order(before);
+    expect([bound.singleInstanceReviewPolicy, old.singleInstanceReviewPolicy]).toEqual([SINGLE_INSTANCE_REVIEW, undefined]);
+    expect(() => assertEnginePolicyCurrent(bound, scoped)).not.toThrow();
+    expect(() => assertEnginePolicyCurrent(old, scoped)).toThrow('engine_runtime_policy_changed');
+    for (const [key, value] of Object.entries(scoped)) vi.stubEnv(key, value);
+    runtime.query.mockResolvedValue([{ safe: true }]);
+    runtime.slots.mockResolvedValue(6);
+    runtime.parents.mockResolvedValue(1);
+    runtime.bucket.mockResolvedValue({ data: { public: false } });
+    expect(await (await GET()).json()).toMatchObject({ qaScope: true, spendPolicy: { singleInstanceReviewPolicy: SINGLE_INSTANCE_REVIEW } });
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    expect((await (await GET()).json()).spendPolicy).not.toHaveProperty('singleInstanceReviewPolicy');
   });
 
   it('pins saved illustration recovery to protected Preview and adds no new budget slots', async () => {

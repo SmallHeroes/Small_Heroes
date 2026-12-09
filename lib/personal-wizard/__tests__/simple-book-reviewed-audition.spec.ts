@@ -57,8 +57,10 @@ import { LANDMARK_KIND_CONTRACT_VERSION } from '../storyboard-landmark-kind';
 import { canonicalJson } from '../request-acceptance';
 import { AUDITION_ANATOMY_VERSION, AUDITION_LOCAL_ANATOMY_REPAIR_VERSION } from '../audition-anatomy';
 import { auditionLocalAnatomyRepairPlan, repairReviewedAuditionPage } from '../simple-book-reviewed-audition';
-import { pageDeliverable, pageOnlyDoubt, pageResidualReport, PAGE_LADDER_SAFE_REDRAW_RULES } from '../simple-book-reviewed-audition';
+import { pageDeliverable, pageFloorDeliverable, pageOnlyDoubt, pageResidualReport, pageShippable, PAGE_LADDER_SAFE_REDRAW_RULES } from '../simple-book-reviewed-audition';
 import { PAGE_DELIVERY_LADDER } from '../saved-page-recovery-policy';
+import { BOOK_RECORD_CONTINUE_V1 } from '../book-continue-policy';
+import { SINGLE_INSTANCE_REVIEW } from '../single-instance-policy';
 import { candidateVisualIdentityGap, PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE } from '../page-evidence-recovery-policy';
 import { planGPTImageRequest } from '../../generate-image';
 import { sceneRepairStops } from '../../../scripts/personal-fresh-book-scene-repair';
@@ -4055,6 +4057,69 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(old.error).toBe('audition_saved_page_held');
       expect(old.hold).toMatchObject({ pageNumber: 2, attempts: 2, reason: 'edit_exhausted' });
       expect(old.drawn).not.toContain('page_3_0');
+    });
+
+    describe('single-instance-review/v1 through the real ladder (Codex HOLD 6F43607C P1)', () => {
+      const single = { ...ladderOptions, singleInstance: SINGLE_INSTANCE_REVIEW };
+      // The reviewer reports a definite second copy of the first listed cast member on the chosen steps (bound to its own typed requirement).
+      const duplicate = (steps: RegExp, verdict: 'defect' | 'uncertain' = 'defect') => (input: Input) => ({ judge: async (...a: Parameters<Input['judge']>) => {
+        const reply = await input.judge(...a);
+        if (!steps.test(a[0])) return reply;
+        const requirement = (a[2] as { requirementIds: string[] }).requirementIds.find(id => id.startsWith('single_instance:'))!;
+        expect(requirement).toBeDefined();
+        return findingReply(reply, verdict, requirement);
+      } });
+
+      it('the duplicate gets the bounded edit with an explicit removal line; still there, the safe redraw ships ahead of both copies', async () => {
+        const y = await run(duplicate(/^page_2_[01]_qa$/), single);
+        expect(y.error).toBeNull();
+        expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', 'page_2_2', ...rest]);
+        const edit = y.h.prompts.get('page_2_1')!;
+        expect(edit).toContain('ONE INSTANCE:');
+        expect(edit).toMatch(/REQUIREMENTS TO CORRECT: \["single_instance:[^"]+"\]/);
+        expect(y.page2!.attempts.slice(0, 2).every(a => !pageDeliverable(a))).toBe(true);
+        expect(y.page2!.chosen.attempt).toBe(2);
+        expect(y.page2!.delivery).toEqual({ version: PAGE_DELIVERY_LADDER, reason: 'edit_exhausted', ladderAttempt: 2 });
+        expect(y.page2!.chosen.assessment.findings.some(f => f.requirement.startsWith('single_instance:'))).toBe(false);
+      });
+
+      it('a clean correction is chosen over the duplicated first drawing; no ladder redraw is bought', async () => {
+        const y = await run(duplicate(/^page_2_0_qa$/), single);
+        expect(y.error).toBeNull();
+        expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', ...rest]);
+        expect(y.page2!.chosen.attempt).toBe(1);
+      });
+
+      it('three unresolved copies: without continuation the page parks; with it the floor ships and the report names the duplicate', async () => {
+        const parked = await run(duplicate(/^page_2_[012]_qa$/), single);
+        expect(parked.error).toBe('audition_saved_page_held');
+        expect(parked.hold).toMatchObject({ pageNumber: 2, attempts: 3 });
+        // The continuation floor (book-record-continue/v1; its ladder run is covered in book-continue-story.spec) reads the same attempts:
+        // the duplicated, safety-clean drawing is floor-shippable but never "deliverable", and its report entry names the duplicate.
+        // A real duplicated attempt (the corrected drawing that kept its copy) is the floor's input.
+        const kept = (await run(duplicate(/^page_2_[01]_qa$/), single)).page2!.attempts[1];
+        expect(kept.assessment!.findings.some(f => f.requirement.startsWith('single_instance:') && f.verdict === 'defect')).toBe(true);
+        const delivery = { version: PAGE_DELIVERY_LADDER, reason: 'edit_exhausted', ladderAttempt: 2, floor: BOOK_RECORD_CONTINUE_V1 } as any;
+        expect(pageDeliverable(kept)).toBe(false);
+        expect(pageFloorDeliverable(kept)).toBe(true);
+        expect(pageShippable(kept, delivery, true)).toBe(true);
+        const [entry] = pageResidualReport([{ pageNumber: 2, status: 'held', attempts: [kept], chosen: kept, delivery } as any]);
+        expect(entry.residuals).toContainEqual(expect.objectContaining({ impact: 'story', verdict: 'defect',
+          requirement: expect.stringMatching(/^single_instance:/) }));
+      });
+
+      it('a doubtful copy (uncertain) is reported, not redrawn; no flag means no single_instance requirement and the old bytes', async () => {
+        const doubt = await run(duplicate(/^page_2_[01]_qa$/, 'uncertain'), single);
+        expect(doubt.error).toBeNull();
+        expect(doubt.drawn).not.toContain('page_2_2');
+        const plain = await run(input => ({ judge: async (...a: Parameters<Input['judge']>) => {
+          expect((a[2] as { requirementIds: string[] }).requirementIds.some(id => id.startsWith('single_instance:'))).toBe(false);
+          expect(a[2]).not.toHaveProperty('singleInstance');
+          return input.judge(...a);
+        } }));
+        expect(plain.error).toBeNull();
+        for (const [step, prompt] of plain.h.prompts) expect(prompt, step).not.toContain('ONE INSTANT');
+      });
     });
 
     it('a wrong child twice gets one safe redraw from the canonical references only; a passing one ships and the book continues', async () => {
