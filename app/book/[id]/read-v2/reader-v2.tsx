@@ -57,7 +57,7 @@ function sceneAllowsAudio(scene: StoryScene | null, fallbackBookAudio: string | 
 type Props = {
   source: ReaderBookSource;
   /** Explicit presentation choice; does not alter source artwork or its quality status. */
-  presentation?: 'complete-artwork' | 'desktop-full-page';
+  presentation?: 'complete-artwork' | 'desktop-full-page' | 'full-page-art';
   /** Dev-only QA flags from query string (stripped in production). */
   devLayoutFlags?: DevLayoutQueryFlags;
 };
