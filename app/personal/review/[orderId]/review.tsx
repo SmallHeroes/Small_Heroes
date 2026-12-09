@@ -63,6 +63,23 @@ const deliveryReasonLabels: Record<string, string> = {
   identity: 'נמסר עם ממצא בדמיון לילד', no_confirmed_defect: 'נמסר בלי פגם מאומת', unusable_evidence: 'נמסר כשראיות הביקורת לא היו שמישות',
   unsafe_or_invalid: 'נמסר אחרי תשובת ביקורת לא תקינה',
 };
+/**
+ * single-instance-review/v1 findings by their OWN certainty: a certain copy (single_instance, verdict defect), a suspicion
+ * (possible_instance, or any uncertain one), and a duplicate finding saved without its certainty, which is never shown as certain.
+ */
+function DuplicateFindings({ residuals }: { residuals: { requirement: string; verdict: 'defect' | 'uncertain' | null }[] }) {
+  const id = (r: { requirement: string }) => r.requirement.slice(r.requirement.indexOf(':') + 1);
+  const duplicates = residuals.filter(r => /^(?:single|possible)_instance:/.test(r.requirement));
+  const certain = duplicates.filter(r => r.requirement.startsWith('single_instance:') && r.verdict === 'defect');
+  const suspected = duplicates.filter(r => r.verdict === 'uncertain');
+  const unknown = duplicates.filter(r => r.verdict === null);
+  const names = (list: typeof duplicates) => [...new Set(list.map(id))].join(', ');
+  return <>
+    {certain.length > 0 && <p><strong>כפילות לא נפתרה:</strong> {names(certain)} מופיע/ה יותר מפעם אחת באיור שנמסר.</p>}
+    {suspected.length > 0 && <p><strong>חשד לכפילות (לא ודאי):</strong> {names(suspected)} אולי מופיע/ה פעמיים. כדאי להסתכל.</p>}
+    {unknown.length > 0 && <p><strong>ממצא כפילות בלי רמת ודאות שמורה:</strong> {names(unknown)}. כדאי להסתכל.</p>}
+  </>;
+}
 /** book-deferred-findings/v1: what the finished book carried past its own gates, per page (operator-only reviewer notes). */
 export function DeferredFindingsList({ findings }: { findings?: BookDeferredFindings }) {
   if (!findings) return null;
@@ -80,9 +97,7 @@ export function DeferredFindingsList({ findings }: { findings?: BookDeferredFind
           {page.attempt !== null && ` · ניסיון ${page.attempt + 1}`}
           {page.identityScore !== null && ` · דמיון לילד ${page.identityScore.toFixed(2)}`}
           {page.landmarkUnverified && ' · ציון דרך לא אומת'}{page.scaleTolerated && ' · גודל הדמות הנלווית נסבל'}</p>
-        {page.residuals.some(r => r.requirement.startsWith('single_instance:')) &&
-          <p><strong>כפילות לא נפתרה:</strong> {page.residuals.filter(r => r.requirement.startsWith('single_instance:'))
-            .map(r => r.requirement.slice('single_instance:'.length)).join(', ')} מופיע/ה יותר מפעם אחת באיור שנמסר.</p>}
+        <DuplicateFindings residuals={page.residuals} />
         {page.residuals.length > 0 && <ul>{page.residuals.map((r, n) => <li key={n}>
           <bdi>{r.note}</bdi> <small>({r.impact ? impactLabels[r.impact as QaStoryboardIssue['impact']] ?? r.impact : ''}{r.category ? ` · ${r.category}` : ''})</small>
         </li>)}</ul>}

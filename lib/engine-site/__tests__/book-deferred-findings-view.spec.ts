@@ -17,7 +17,7 @@ describe('book-deferred-findings/v1 operator view', () => {
       { pageNumber: 0, status: 'qa_supported', attempt: 1, deliveryReason: null, floor: false, identityScore: .82, landmarkUnverified: true,
         scaleTolerated: false, residualCount: 0, residuals: [] },
       { pageNumber: 6, status: 'held', attempt: 2, deliveryReason: 'edit_exhausted', floor: true, identityScore: .74, landmarkUnverified: false,
-        scaleTolerated: true, residualCount: 1, residuals: [{ requirement: 'scene_plan', category: 'scene', impact: 'story', note: 'The eagle appears twice.' }] },
+        scaleTolerated: true, residualCount: 1, residuals: [{ requirement: 'scene_plan', category: 'scene', impact: 'story', verdict: 'defect', note: 'The eagle appears twice.' }] },
     ] });
     expect(out).toContain('כריכה');
     expect(out).toContain('ציון דרך לא אומת');
@@ -71,6 +71,25 @@ describe('book-deferred-findings/v1: the producer report read back against the d
     const read = bookDeferredFindingsFrom(produce([page(6, [finding(0, 'single_instance:eagle'), finding(1, 'single_instance:ball')])]), delivered);
     expect(html(read)).toContain('כפילות לא נפתרה');
     expect(html(read)).toContain('eagle, ball');
+    expect(html(read)).not.toContain('חשד לכפילות');
+  });
+
+  it('Codex HOLD 9E6EC0BA F2: a suspicion keeps its certainty from producer to view and is never shown as a confirmed duplicate', () => {
+    const suspicion = { category: 'props', verdict: 'uncertain', impact: 'detail', requirement: 'possible_instance:ball', note: 'Might be the same ball.', bound: true };
+    const read = bookDeferredFindingsFrom(produce([page(6, [suspicion])]), delivered);
+    expect(read).toMatchObject({ pages: [{ residuals: [{ requirement: 'possible_instance:ball', verdict: 'uncertain' }] }] });
+    expect(html(read)).toContain('חשד לכפילות (לא ודאי)');
+    expect(html(read)).not.toContain('כפילות לא נפתרה');
+    // Mixed: the certain eagle and the suspected ball each under its own heading.
+    const mixed = html(bookDeferredFindingsFrom(produce([page(6, [finding(0, 'single_instance:eagle'), suspicion])]), delivered));
+    expect(mixed).toMatch(/כפילות לא נפתרה:<\/strong> eagle /);
+    expect(mixed).toMatch(/חשד לכפילות \(לא ודאי\):<\/strong> ball /);
+    // An older report saved without the verdict is never shown as certain.
+    const old = produce([page(6, [finding(0, 'single_instance:eagle')])]);
+    delete old.residualReport[0].residuals[0].verdict;
+    const oldView = html(bookDeferredFindingsFrom(old, delivered));
+    expect(oldView).toContain('ממצא כפילות בלי רמת ודאות שמורה');
+    expect(oldView).not.toContain('כפילות לא נפתרה');
   });
 
   it('page numbers are the book pages 0..8, each once; each entry describes the image the book delivers for that page', () => {

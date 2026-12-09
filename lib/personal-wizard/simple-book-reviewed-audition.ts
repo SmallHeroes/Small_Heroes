@@ -35,8 +35,8 @@ import { frameContinuityCorrections } from './frame-continuity';
 import { CALIBRATED_SCALE_REVIEW_RULES, COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
 import { candidateVisualIdentityGap, identityCorrectionLine, PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE, referenceNotAssessable } from './page-evidence-recovery-policy';
 import { LANDMARK_CONSISTENCY_ERRORS, REVIEW_ERROR_RECOVERY, reviewErrorRecoveryFromContext, unverifiedLandmarkNote } from './review-error-recovery-policy';
-import { SINGLE_INSTANCE_JUDGE_RULES, SINGLE_INSTANCE_RENDER_RULE, SINGLE_INSTANCE_REVIEW, singleInstanceCorrection, singleInstanceFromContext,
-  singleInstanceRequirementIds, unresolvedDuplicate } from './single-instance-policy';
+import { normalizeDuplicateFinding, reportedDuplicateDetail, SINGLE_INSTANCE_JUDGE_RULES, SINGLE_INSTANCE_RENDER_RULE, SINGLE_INSTANCE_REVIEW,
+  singleInstanceCorrection, singleInstanceFromContext, singleInstanceRequirementIds, unresolvedDuplicate } from './single-instance-policy';
 import type { PageChildResemblanceVisionResult } from '../generation-pipeline/page-child-resemblance-vision';
 import type { BookDesignReferenceRole } from '../generate-image';
 import type { PersonalWizardOptions } from './options';
@@ -697,8 +697,10 @@ export function assessAuditionReview(raw: unknown, candidateSha: string, context
     const advisoryFraming = (pictureBookReview === PICTURE_BOOK_REVIEW || pictureBookReview === PICTURE_BOOK_SCALE_REVIEW ||
       pictureBookReview === PICTURE_BOOK_SPARSE_LANDMARK_REVIEW) && bound && c.category === 'framing' &&
       c.verdict === 'uncertain' && i.requirement === 'framing' && i.impact === 'continuity';
-    return [{ category: c.category, verdict: c.verdict as 'defect' | 'uncertain',
-      impact: advisoryFraming ? 'detail' : i.impact, requirement: i.requirement, note: i.note, bound }];
+    // single-instance-review/v1: a bound duplicate citation carries its own certainty (single_instance vs possible_instance),
+    // whatever the shared check verdict or the impact label says (Codex HOLD 9E6EC0BA F1/F4). Re-derived identically on replay.
+    return [normalizeDuplicateFinding({ category: c.category, verdict: c.verdict as 'defect' | 'uncertain',
+      impact: (advisoryFraming ? 'detail' : i.impact) as Impact, requirement: i.requirement, note: i.note, bound })];
   }));
   if (anatomyCast) findings.push(...anatomyFindings(review.anatomy, anatomyCast));
   if (sceneRelations) for (const f of sceneRelationFindings(sceneRelations, review.sceneRelationEvidence)) findings.push({
@@ -879,7 +881,8 @@ export const PAGE_DELIVERY_REASONS = ['unusable_evidence', 'unsafe_or_invalid', 
 export function pageResidualReport(pages: readonly SavedPage[]) {
   return pages.flatMap(p => {
     const a = p.chosen.assessment, scale = a.companionScale;
-    const all = a.findings.filter(f => f.impact !== 'detail').map(f => ({ requirement: f.requirement.slice(0, 160), category: f.category,
+    // A suspected duplicate (possible_instance, always a detail) is kept so the operator sees the suspicion as a suspicion.
+    const all = a.findings.filter(f => f.impact !== 'detail' || reportedDuplicateDetail(f)).map(f => ({ requirement: f.requirement.slice(0, 160), category: f.category,
       impact: f.impact, verdict: f.verdict, note: f.note.slice(0, 600) }));
     const residuals = all.slice(0, RESIDUAL_REPORT_PAGE_CAP);
     const landmarkUnverified = a.landmarkReview?.unverified ?? null;

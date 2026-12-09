@@ -27,7 +27,8 @@ const reportSchema = z.object({ version: z.literal(PAGE_DELIVERY_LADDER), residu
 export type BookDeferredPage = {
   pageNumber: number; status: string; attempt: number | null; deliveryReason: string | null; floor: boolean; identityScore: number | null;
   landmarkUnverified: boolean; scaleTolerated: boolean; residualCount: number;
-  residuals: Array<{ requirement: string; category: string | null; impact: string | null; note: string }>;
+  /** verdict: the finding's own certainty ('defect' certain, 'uncertain' a suspicion); null in a report saved without it. */
+  residuals: Array<{ requirement: string; category: string | null; impact: string | null; verdict: 'defect' | 'uncertain' | null; note: string }>;
 };
 export type BookDeferredFindings = { version: typeof PAGE_DELIVERY_LADDER; pages: BookDeferredPage[] } | { version: 'none' } | { version: 'unavailable' };
 
@@ -61,6 +62,7 @@ export function bookDeferredFindingsFrom(raw: unknown, deliveredImages: Readonly
     deliveryReason: entry.delivery?.reason ?? null, floor: !!entry.delivery?.floor, identityScore: entry.identityScore ?? null,
     landmarkUnverified: !!entry.landmarkUnverified, scaleTolerated: entry.scaleTolerated === true,
     residualCount: entry.residualCount ?? entry.residuals.length,
-    residuals: entry.residuals.map(r => ({ requirement: r.requirement, category: r.category ?? null, impact: r.impact ?? null, note: r.note })),
+    residuals: entry.residuals.map(r => ({ requirement: r.requirement, category: r.category ?? null, impact: r.impact ?? null,
+      verdict: r.verdict === 'defect' ? 'defect' as const : r.verdict === 'uncertain' ? 'uncertain' as const : null, note: r.note })),
   })).sort((a, b) => a.pageNumber - b.pageNumber) };
 }

@@ -4062,12 +4062,12 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
     describe('single-instance-review/v1 through the real ladder (Codex HOLD 6F43607C P1)', () => {
       const single = { ...ladderOptions, singleInstance: SINGLE_INSTANCE_REVIEW };
       // The reviewer reports a definite second copy of the first listed cast member on the chosen steps (bound to its own typed requirement).
-      const duplicate = (steps: RegExp, verdict: 'defect' | 'uncertain' = 'defect') => (input: Input) => ({ judge: async (...a: Parameters<Input['judge']>) => {
+      const duplicate = (steps: RegExp) => (input: Input) => ({ judge: async (...a: Parameters<Input['judge']>) => {
         const reply = await input.judge(...a);
         if (!steps.test(a[0])) return reply;
         const requirement = (a[2] as { requirementIds: string[] }).requirementIds.find(id => id.startsWith('single_instance:'))!;
         expect(requirement).toBeDefined();
-        return findingReply(reply, verdict, requirement);
+        return findingReply(reply, 'defect', requirement);
       } });
 
       it('the duplicate gets the bounded edit with an explicit removal line; still there, the safe redraw ships ahead of both copies', async () => {
@@ -4108,17 +4108,78 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
           requirement: expect.stringMatching(/^single_instance:/) }));
       });
 
-      it('a doubtful copy (uncertain) is reported, not redrawn; no flag means no single_instance requirement and the old bytes', async () => {
-        const doubt = await run(duplicate(/^page_2_[01]_qa$/, 'uncertain'), single);
-        expect(doubt.error).toBeNull();
-        expect(doubt.drawn).not.toContain('page_2_2');
+      it('no flag: no duplicate requirement reaches the judge and no render prompt changes', async () => {
         const plain = await run(input => ({ judge: async (...a: Parameters<Input['judge']>) => {
-          expect((a[2] as { requirementIds: string[] }).requirementIds.some(id => id.startsWith('single_instance:'))).toBe(false);
+          expect((a[2] as { requirementIds: string[] }).requirementIds.some(id => /^(?:single|possible)_instance:/.test(id))).toBe(false);
           expect(a[2]).not.toHaveProperty('singleInstance');
           return input.judge(...a);
         } }));
         expect(plain.error).toBeNull();
         for (const [step, prompt] of plain.h.prompts) expect(prompt, step).not.toContain('ONE INSTANT');
+      });
+
+      // Codex HOLD 9E6EC0BA: certainty is carried by EACH cited requirement, never by the check's shared verdict or the impact label.
+      type Cite = { kind: 'single' | 'possible'; n?: number; impact?: string };
+      const ids = (a: Parameters<Input['judge']>, kind: Cite['kind']) => (a[2] as { requirementIds: string[] }).requirementIds.filter(id => id.startsWith(kind + '_instance:'));
+      const cite = (steps: RegExp, issues: Cite[], verdict: 'defect' | 'uncertain' = 'uncertain') => (input: Input) => ({ judge: async (...a: Parameters<Input['judge']>) => {
+        const reply = await input.judge(...a);
+        if (!steps.test(a[0])) return reply;
+        return { ...reply, checks: reply.checks.map((c: any) => c.category === 'scene' ? { ...c, verdict, observation: 'Synthetic duplicate',
+          correction: 'Remove the copy', issues: issues.map(i => issue(i.impact ?? 'story', ids(a, i.kind)[i.n ?? 0], `${i.kind} copy note`)) } : c) };
+      } });
+
+      it('F1: a certain copy labelled "detail" under an uncertain check is still a story defect: corrected, never shipped as clean', async () => {
+        const y = await run(cite(/^page_2_0_qa$/, [{ kind: 'single', impact: 'detail' }]), single);
+        expect(y.error).toBeNull();
+        expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', ...rest]);
+        const first = y.page2!.attempts[0];
+        expect(first.status).toBe('held');
+        expect(pageDeliverable(first)).toBe(false);
+        expect(first.assessment!.findings).toContainEqual(expect.objectContaining({ verdict: 'defect', impact: 'story', requirement: expect.stringMatching(/^single_instance:/) }));
+        expect(y.h.prompts.get('page_2_1')).toContain('ONE INSTANCE:');
+        expect(y.page2!.chosen.attempt).toBe(1);
+        // Kept through all three drawings, the same "detail" label still parks without continuation (never a silent clean delivery).
+        const kept = await run(cite(/^page_2_[012]_qa$/, [{ kind: 'single', impact: 'detail' }]), single);
+        expect(kept.error).toBe('audition_saved_page_held');
+      });
+
+      it('F3: a suspected copy alone buys no new drawing, with or without page-evidence recovery, and is reported as a suspicion', async () => {
+        for (const options of [single, { ...single, pageEvidence: PAGE_EVIDENCE_RECOVERY }]) {
+          const y = await run(cite(/^page_2_0_qa$/, [{ kind: 'possible', impact: 'story' }], 'defect'), options);
+          expect(y.error).toBeNull();
+          expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', ...rest]);
+          expect(y.page2!.chosen.attempt).toBe(0);
+          expect(y.page2!.status).toBe('qa_supported');
+          const entry = y.model.pageDelivery.residualReport.find((r: any) => r.pageNumber === 2);
+          expect(entry.residuals).toEqual([expect.objectContaining({ verdict: 'uncertain', impact: 'detail', requirement: expect.stringMatching(/^possible_instance:/) })]);
+        }
+      });
+
+      it('F4: a certain ball and a suspected hat in one check: only the certain one is corrected, each keeps its own certainty', async () => {
+        for (const verdict of ['defect', 'uncertain'] as const) {
+          const y = await run(cite(/^page_2_[01]_qa$/, [{ kind: 'single', n: 0 }, { kind: 'possible', n: 1 }], verdict), single);
+          expect(y.error).toBeNull();
+          const edit = y.h.prompts.get('page_2_1')!;
+          const certain = y.page2!.attempts[0].assessment!.findings.find(f => f.requirement.startsWith('single_instance:'))!;
+          const suspected = y.page2!.attempts[0].assessment!.findings.find(f => f.requirement.startsWith('possible_instance:'))!;
+          expect([certain.verdict, certain.impact, suspected.verdict, suspected.impact]).toEqual(['defect', 'story', 'uncertain', 'detail']);
+          expect(edit).toContain(`REQUIREMENTS TO CORRECT: ${JSON.stringify([certain.requirement])}`);
+          const hat = suspected.requirement.replace('possible_instance:', '');
+          expect(edit.split('\n').find(l => l.startsWith('ONE INSTANCE:'))).not.toContain(hat);
+          // The kept correction's report: the certain copy as a story defect, the suspicion as an uncertain detail.
+          const [entry] = pageResidualReport([{ pageNumber: 2, status: 'held', attempts: [y.page2!.attempts[1]], chosen: y.page2!.attempts[1] } as any]);
+          expect(entry.residuals.map((r: any) => [r.requirement.split(':')[0], r.verdict, r.impact]).sort())
+            .toEqual([['possible_instance', 'uncertain', 'detail'], ['single_instance', 'defect', 'story']]);
+        }
+      });
+
+      it('controls: a duplicate citation labelled safety or identity is never downgraded', async () => {
+        const unsafe = await run(cite(/^page_2_0_qa$/, [{ kind: 'single', impact: 'safety' }], 'defect'), single);
+        expect(unsafe.page2!.attempts[0].status).toBe('ineligible_safety');
+        expect(unsafe.h.prompts.get('page_2_1')).toContain(PAGE_LADDER_SAFE_REDRAW_RULES);
+        const identityLabel = await run(cite(/^page_2_0_qa$/, [{ kind: 'possible', impact: 'identity' }], 'defect'), single);
+        expect(identityLabel.page2!.attempts[0].assessment!.findings).toContainEqual(expect.objectContaining({ impact: 'identity', verdict: 'defect' }));
+        expect(pageDeliverable(identityLabel.page2!.attempts[0])).toBe(false);
       });
     });
 

@@ -118,7 +118,7 @@ describe('page-delivery-ladder/v1 reaches the customer through the real material
     const images = new Map(c.book.pages.map(p => [p.pageNumber, p.image.sha256]));
     expect(await readBookDeferredFindings(s.db, s.storage, 'synthetic_order', cp, images)).toEqual({ version: PAGE_DELIVERY_LADDER,
       pages: [{ pageNumber: 2, status: 'held', attempt: null, deliveryReason: null, floor: false, identityScore: null,
-        landmarkUnverified: false, scaleTolerated: false, residualCount: 1, residuals: [{ requirement: 'scene_plan', category: null, impact: null, note }] }] });
+        landmarkUnverified: false, scaleTolerated: false, residualCount: 1, residuals: [{ requirement: 'scene_plan', category: null, impact: null, verdict: null, note }] }] });
     expect(await readBookDeferredFindings(s.db, s.storage, 'another_order', cp, images)).toEqual({ version: 'unavailable' });
     // A report about another drawing of page 2 than the one this book delivers is never shown as this book's findings.
     expect(await readBookDeferredFindings(s.db, s.storage, 'synthetic_order', cp, new Map([...images, [2, 'f'.repeat(64)]]))).toEqual({ version: 'unavailable' });

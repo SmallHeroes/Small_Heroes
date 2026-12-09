@@ -3,7 +3,7 @@ import {personalStoryboardFixture} from './personal-storyboard-fixture';
 import {resolvePersonalWizardOptions} from '../options';
 import {preparePersonalStoryboard,compilePersonalStoryboard} from '../storyboard';
 import {auditionPageContext,auditionJudgeInstruction,LANDMARK_DESIGN_HEAD_VERSION,LANDMARK_COVERAGE_TOPOLOGY_VERSION} from '../simple-book-reviewed-audition';
-import {SINGLE_INSTANCE_REVIEW,SINGLE_INSTANCE_JUDGE_RULES,singleInstanceFromContext} from '../single-instance-policy';
+import {SINGLE_INSTANCE_REVIEW,SINGLE_INSTANCE_JUDGE_RULES,singleInstanceFromContext,normalizeDuplicateFinding} from '../single-instance-policy';
 import {REVIEW_ERROR_RECOVERY} from '../review-error-recovery-policy';
 
 const contextFor=async(singleInstance?:typeof SINGLE_INSTANCE_REVIEW)=>{
@@ -32,16 +32,26 @@ it('single-instance-review/v1 is bound in the page context and only then adds it
   expect(rest).toEqual(oldRest);
   // The only other change: one typed duplicate requirement per bound cast member and story object (never a landmark), appended in order.
   const landmarks=new Set((before.context as any).checks.uniqueLandmarks.map((l:{id:string})=>l.id));
-  const expected=oldIds.flatMap(id=>{const m=/^(?:cast|entity):(.+)$/.exec(id);return m&&!landmarks.has(m[1])?['single_instance:'+m[1]]:[];});
-  expect(expected.length).toBeGreaterThan(0);
-  expect(requirementIds).toEqual([...oldIds,...new Set(expected)]);
-  expect(requirementIds.some(id=>[...landmarks].some(l=>id==='single_instance:'+l))).toBe(false);
+  const subjects=[...new Set(oldIds.flatMap(id=>{const m=/^(?:cast|entity):(.+)$/.exec(id);return m&&!landmarks.has(m[1])?[m[1]]:[];}))];
+  expect(subjects.length).toBeGreaterThan(1);
+  expect(requirementIds).toEqual([...oldIds,...subjects.map(s=>'single_instance:'+s),...subjects.map(s=>'possible_instance:'+s)]);
+  expect(requirementIds.some(id=>[...landmarks].some(l=>id.endsWith('_instance:'+l)))).toBe(false);
   const old=auditionJudgeInstruction('page',before.context),next=auditionJudgeInstruction('page',after.context);
   expect(old).not.toContain('SINGLE INSTANT');
   expect(next).toBe(old+'\n'+SINGLE_INSTANCE_JUDGE_RULES);
-  expect(SINGLE_INSTANCE_JUDGE_RULES).toMatch(/single_instance:ID/);
+  expect(SINGLE_INSTANCE_JUDGE_RULES).toMatch(/single_instance:ID when you are sure/);
+  expect(SINGLE_INSTANCE_JUDGE_RULES).toMatch(/possible_instance:ID when it might be/);
   // The controls Codex named stay non-copies in the rule text (model perception itself is not provable offline).
-  for(const control of [/Reflections/,/population/,/partly hidden/,/uncertain when you are not/])expect(SINGLE_INSTANCE_JUDGE_RULES).toMatch(control);
+  for(const control of [/Reflections/,/population/,/partly hidden/,/independently of any other issue in the same check/])expect(SINGLE_INSTANCE_JUDGE_RULES).toMatch(control);
+});
+
+it('Codex HOLD 9E6EC0BA: each bound duplicate citation carries its own certainty; safety, identity and unbound citations are untouched',()=>{
+  const f=(requirement:string,verdict:'defect'|'uncertain',impact:string,bound=true)=>({category:'props',requirement,verdict,impact,note:'n',bound});
+  expect(normalizeDuplicateFinding(f('single_instance:ball','uncertain','detail'))).toMatchObject({verdict:'defect',impact:'story'});
+  expect(normalizeDuplicateFinding(f('single_instance:ball','defect','continuity'))).toMatchObject({verdict:'defect',impact:'story'});
+  expect(normalizeDuplicateFinding(f('possible_instance:hat','defect','story'))).toMatchObject({verdict:'uncertain',impact:'detail'});
+  for(const kept of [f('single_instance:ball','defect','safety'),f('possible_instance:hat','uncertain','identity'),
+    f('single_instance:ball','uncertain','detail',false),f('scene_plan','uncertain','story')])expect(normalizeDuplicateFinding(kept)).toEqual(kept);
 });
 
 it('an unknown single-instance marker refuses, in the context reader and in the builder',async()=>{

@@ -16,9 +16,12 @@
  * it the same way the live review did. Absent, every judge and render byte is exactly as before.
  */
 export const SINGLE_INSTANCE_REVIEW = 'single-instance-review/v1' as const;
+/** A cited, CERTAIN second depiction. Under the opt-in the assessment always reads it as a story defect (Codex HOLD 9E6EC0BA F1). */
 export const SINGLE_INSTANCE_REQUIREMENT = /^single_instance:/;
+/** A cited, UNCERTAIN possible second depiction: always an uncertain detail, reported as a suspicion, never a redraw (F2-F4). */
+export const POSSIBLE_INSTANCE_REQUIREMENT = /^possible_instance:/;
 
-export const SINGLE_INSTANCE_JUDGE_RULES = `SINGLE INSTANT, SINGLE INSTANCE (${SINGLE_INSTANCE_REVIEW}): the picture shows ONE instant. Each listed cast member and each listed story object is ONE individual, and requirementIds lists single_instance:ID for each. Look for every depiction of it anywhere in the picture, including trees, sky, background and small distant figures. A second depiction of the same character or the same story object (the same animal both perched and landing, the same ball in two places, the child twice) is a story issue cited ONLY against single_instance:ID for that individual (not cast:ID or entity:ID): verdict defect when you are sure it is the same individual, uncertain when you are not. Members of a set-dressing population listed in context.checks.instances (when present) are not story objects. Reflections, shadows, printed motifs and look-alike set dressing are not copies. One clear depiction partly hidden by the frame or by another object is one instance.`;
+export const SINGLE_INSTANCE_JUDGE_RULES = `SINGLE INSTANT, SINGLE INSTANCE (${SINGLE_INSTANCE_REVIEW}): the picture shows ONE instant. Each listed cast member and each listed story object is ONE individual, and requirementIds lists single_instance:ID and possible_instance:ID for each. Look for every depiction of it anywhere in the picture, including trees, sky, background and small distant figures. Cite a second depiction of the same character or the same story object (the same animal both perched and landing, the same ball in two places, the child twice) as its own issue in the check where you see it, ONLY against that individual's duplicate requirement (not cast:ID or entity:ID), and choose the requirement by YOUR certainty for THAT individual, independently of any other issue in the same check: single_instance:ID when you are sure it is the same individual shown twice, possible_instance:ID when it might be. The check verdict is defect if any issue in it is single_instance:ID. Members of a set-dressing population listed in context.checks.instances (when present) are not story objects. Reflections, shadows, printed motifs and look-alike set dressing are not copies. One clear depiction partly hidden by the frame or by another object is one instance.`;
 
 export const SINGLE_INSTANCE_RENDER_RULE = `\nONE INSTANT: draw a single moment, never a sequence of moments in one picture. Each character and each story object appears exactly once; never show the same character or object a second time elsewhere in the picture (in a tree, in the sky or in the background).`;
 
@@ -28,14 +31,29 @@ export function singleInstanceCorrection(requirements: readonly string[]) {
   return ids.length ? `ONE INSTANCE: ${ids.join(', ')} ${ids.length === 1 ? 'appears' : 'appear'} more than once in this picture. Keep only the one depiction that matches the frozen frame's moment, holder and position, and remove every other copy, filling its area with the surrounding scene. Do not add anything in its place.` : '';
 }
 
-/** The typed duplicate requirements for a page's bound cast and story-object requirements (landmarks keep their own count). */
+/** The typed duplicate requirements (certain, then possible) for a page's bound cast and story objects (landmarks keep their own count). */
 export function singleInstanceRequirementIds(requirementIds: readonly string[], landmarkIds: readonly string[]) {
   const landmarks = new Set(landmarkIds);
-  return requirementIds.flatMap(id => {
+  const ids = requirementIds.flatMap(id => {
     const m = /^(?:cast|entity):(.+)$/.exec(id);
-    return m && !landmarks.has(m[1]) ? [`single_instance:${m[1]}`] : [];
+    return m && !landmarks.has(m[1]) ? [m[1]] : [];
   }).filter((id, i, all) => all.indexOf(id) === i);
+  return [...ids.map(id => `single_instance:${id}`), ...ids.map(id => `possible_instance:${id}`)];
 }
+
+/**
+ * The certainty is carried by the cited requirement of EACH issue, never by the check's shared verdict or the model's impact label.
+ * Only a bound duplicate requirement is normalized (bound ones exist only under the opt-in); safety and identity are never downgraded.
+ */
+export function normalizeDuplicateFinding<F extends { requirement: string; bound: boolean; verdict: 'defect' | 'uncertain'; impact: string }>(f: F): F {
+  if (!f.bound || f.impact === 'safety' || f.impact === 'identity') return f;
+  if (SINGLE_INSTANCE_REQUIREMENT.test(f.requirement)) return { ...f, verdict: 'defect', impact: 'story' };
+  if (POSSIBLE_INSTANCE_REQUIREMENT.test(f.requirement)) return { ...f, verdict: 'uncertain', impact: 'detail' };
+  return f;
+}
+
+/** A report entry the operator must see although it is a detail: a suspected duplicate. */
+export const reportedDuplicateDetail = (f: { requirement: string; bound: boolean }) => f.bound && POSSIBLE_INSTANCE_REQUIREMENT.test(f.requirement);
 
 /** A definite, bound, material duplicate: the ladder never treats an attempt carrying one as deliverable. */
 export const unresolvedDuplicate = (f: { requirement: string; bound: boolean; verdict: string; impact: string }) =>
