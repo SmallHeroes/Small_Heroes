@@ -1,6 +1,7 @@
 'use client';
 
-import { keepLastWordTogether, splitIntoSentences, type DesktopSpread } from '@/lib/book-layout';
+import { splitIntoSentences, type DesktopSpread } from '@/lib/book-layout';
+import { useReaderSentence } from './keep-last-word-context';
 import styles from '../reader-v2.module.css';
 import { SceneIllustration } from './SceneIllustration';
 import { StickerSlots } from './StickerSlots';
@@ -53,6 +54,7 @@ export function DesktopBookPageSideSurface({
   side,
   textureOnly = false,
 }: SideProps) {
+  const sentenceText = useReaderSentence();
   if (side === 'illustration') {
     return (
       <>
@@ -89,7 +91,7 @@ export function DesktopBookPageSideSurface({
           <div className={`${styles.proseBody} ${styles.storyText}`}>
             {(spread.preserveStoredText ? [spread.text] : splitIntoSentences(spread.text)).map((sentence, index) => (
               <p key={index} className={styles.sentence} style={spread.preserveStoredText ? { whiteSpace: 'pre-wrap' } : undefined}>
-                {keepLastWordTogether(sentence)}
+                {sentenceText(sentence)}
               </p>
             ))}
           </div>

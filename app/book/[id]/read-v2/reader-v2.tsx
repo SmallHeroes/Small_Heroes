@@ -19,6 +19,7 @@ import type { PowerCardRenderInput } from '@/lib/power-cards/types';
 import { DesktopBookSpread } from './components/DesktopBookSpread';
 import { DesktopPhysicalPageTurn } from './components/DesktopPhysicalPageTurn';
 import { MobileBookPage } from './components/MobileBookPage';
+import { KeepLastWordContext } from './components/keep-last-word-context';
 import { useDesktopPhysicalPageTurn } from './components/useDesktopPhysicalPageTurn';
 import { PowerCardEndScreen } from './components/PowerCardEndScreen';
 import {
@@ -796,7 +797,7 @@ export default function ReaderV2({
     }
 
     return (
-      <>
+      <KeepLastWordContext.Provider value={presentation === 'full-page-art'}>
         <div className={styles.desktopOnly}>
           {desktopSpread ? (
             <DesktopBookSpread
@@ -817,7 +818,7 @@ export default function ReaderV2({
           {mobilePage ? <MobileBookPage page={mobilePage} isCurrent immersive={presentation === 'desktop-full-page'} /> : null}
           {sceneFooter}
         </div>
-      </>
+      </KeepLastWordContext.Provider>
     );
   };
 

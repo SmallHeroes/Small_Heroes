@@ -2277,16 +2277,69 @@
 }
 
 @media (min-width: 1024px) {
+  .rootReaderReady[data-reader-presentation='desktop-full-page'][data-artwork-fit='contain'] .leftPageMaskedIllustration .illustrationImg,
+  .rootReaderReady[data-reader-presentation='desktop-full-page'][data-artwork-fit='contain'] .openPageIllustration .illustrationImg {
+    object-fit: cover;
+    object-position: center center;
+  }
+
+  .rootReaderReady[data-reader-presentation='desktop-full-page'][data-artwork-fit='contain'] .illustrationFrame.leftPageMaskedIllustration,
+  .rootReaderReady[data-reader-presentation='desktop-full-page'][data-artwork-fit='contain'] .leftPageMaskedIllustration.illustrationPlaceholder {
+    left: var(--book-image-mask-window-x);
+    top: var(--book-image-mask-window-y);
+    width: var(--book-image-mask-window-w);
+    height: var(--book-image-mask-window-h);
+  }
+
+  .rootReaderReady[data-reader-presentation='desktop-full-page'][data-artwork-fit='contain'] .openTextSafe {
+    right: 12%;
+    left: 8%;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    padding: 0;
+    overflow-y: auto;
+  }
+
+  .rootReaderReady[data-reader-presentation='desktop-full-page'][data-artwork-fit='contain'] .openTextSafe .storyText {
+    width: 100%;
+    flex-shrink: 0;
+    margin-block: auto;
+    font-size: clamp(13px, 2.1dvh, 18px);
+    line-height: 1.5;
+    letter-spacing: 0;
+    text-align: right;
+  }
+
+  .rootReaderReady[data-reader-presentation='desktop-full-page'][data-artwork-fit='contain'] .openTextSafe .sentence {
+    margin-bottom: .16em;
+  }
+
+  .rootReaderReady[data-reader-presentation='desktop-full-page'][data-artwork-fit='contain'] .openTextSafe .sentence:last-child {
+    margin-bottom: 0;
+  }
+}
+
+/* A shorter desktop page still needs enough line capacity in the narrower column. */
+@media (min-width: 1024px) and (max-height: 700px) {
+  .rootReaderReady[data-reader-presentation='desktop-full-page'][data-artwork-fit='contain'] .openTextSafe .storyText {
+    line-height: 1.4;
+  }
+}
+
+/* full-page-art desktop page (its own rules; desktop-full-page above is unchanged, Codex HOLD 6F43607C). */
+@media (min-width: 1024px) {
   /* Fill the page. A 2:3 source loses about a sixth of its height; picture-book heads, sky and the thrown object sit
      high, ground sits low, so the crop keeps more of the top (about 5% off the top, 12% off the bottom). */
-  .rootReaderReady:is([data-reader-presentation='desktop-full-page'], [data-reader-presentation='full-page-art'])[data-artwork-fit='contain'] .leftPageMaskedIllustration .illustrationImg,
-  .rootReaderReady:is([data-reader-presentation='desktop-full-page'], [data-reader-presentation='full-page-art'])[data-artwork-fit='contain'] .openPageIllustration .illustrationImg {
+  .rootReaderReady[data-reader-presentation='full-page-art'][data-artwork-fit='contain'] .leftPageMaskedIllustration .illustrationImg,
+  .rootReaderReady[data-reader-presentation='full-page-art'][data-artwork-fit='contain'] .openPageIllustration .illustrationImg {
     object-fit: cover;
     object-position: center 30%;
   }
 
-  .rootReaderReady:is([data-reader-presentation='desktop-full-page'], [data-reader-presentation='full-page-art'])[data-artwork-fit='contain'] .illustrationFrame.leftPageMaskedIllustration,
-  .rootReaderReady:is([data-reader-presentation='desktop-full-page'], [data-reader-presentation='full-page-art'])[data-artwork-fit='contain'] .leftPageMaskedIllustration.illustrationPlaceholder {
+  .rootReaderReady[data-reader-presentation='full-page-art'][data-artwork-fit='contain'] .illustrationFrame.leftPageMaskedIllustration,
+  .rootReaderReady[data-reader-presentation='full-page-art'][data-artwork-fit='contain'] .leftPageMaskedIllustration.illustrationPlaceholder {
     left: var(--book-image-mask-window-x);
     top: var(--book-image-mask-window-y);
     width: var(--book-image-mask-window-w);
@@ -2294,7 +2347,7 @@
   }
 
   /* A balanced column that sits a little above the middle on a short page and grows into the page on a long one. */
-  .rootReaderReady:is([data-reader-presentation='desktop-full-page'], [data-reader-presentation='full-page-art'])[data-artwork-fit='contain'] .openTextSafe {
+  .rootReaderReady[data-reader-presentation='full-page-art'][data-artwork-fit='contain'] .openTextSafe {
     right: 12%;
     left: 8%;
     display: flex;
@@ -2305,7 +2358,7 @@
     overflow-y: auto;
   }
 
-  .rootReaderReady:is([data-reader-presentation='desktop-full-page'], [data-reader-presentation='full-page-art'])[data-artwork-fit='contain'] .openTextSafe .storyText {
+  .rootReaderReady[data-reader-presentation='full-page-art'][data-artwork-fit='contain'] .openTextSafe .storyText {
     width: 100%;
     flex-shrink: 0;
     margin-block: auto;
@@ -2315,19 +2368,18 @@
     text-align: right;
   }
 
-  .rootReaderReady:is([data-reader-presentation='desktop-full-page'], [data-reader-presentation='full-page-art'])[data-artwork-fit='contain'] .openTextSafe .sentence {
+  .rootReaderReady[data-reader-presentation='full-page-art'][data-artwork-fit='contain'] .openTextSafe .sentence {
     margin-bottom: .16em;
     text-wrap: pretty;
   }
 
-  .rootReaderReady:is([data-reader-presentation='desktop-full-page'], [data-reader-presentation='full-page-art'])[data-artwork-fit='contain'] .openTextSafe .sentence:last-child {
+  .rootReaderReady[data-reader-presentation='full-page-art'][data-artwork-fit='contain'] .openTextSafe .sentence:last-child {
     margin-bottom: 0;
   }
 }
 
-/* A shorter desktop page still needs enough line capacity in the narrower column. */
 @media (min-width: 1024px) and (max-height: 700px) {
-  .rootReaderReady:is([data-reader-presentation='desktop-full-page'], [data-reader-presentation='full-page-art'])[data-artwork-fit='contain'] .openTextSafe .storyText {
+  .rootReaderReady[data-reader-presentation='full-page-art'][data-artwork-fit='contain'] .openTextSafe .storyText {
     line-height: 1.4;
   }
 }

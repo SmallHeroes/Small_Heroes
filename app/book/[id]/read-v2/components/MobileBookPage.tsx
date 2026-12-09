@@ -1,7 +1,8 @@
 'use client';
 
 import type { MobilePage } from '@/lib/book-layout';
-import { getDirectionTemplate, keepLastWordTogether, templateCssVars, tokensToCssVars, splitIntoSentences, splitTextByRhythm } from '@/lib/book-layout';
+import { getDirectionTemplate, templateCssVars, tokensToCssVars, splitIntoSentences, splitTextByRhythm } from '@/lib/book-layout';
+import { useReaderSentence } from './keep-last-word-context';
 import styles from '../reader-v2.module.css';
 import { SceneIllustration } from './SceneIllustration';
 import { StickerSlots } from './StickerSlots';
@@ -16,6 +17,7 @@ export function MobileBookPage({ page, isCurrent, immersive = false }: Props) {
   const template = getDirectionTemplate(page.direction);
   const cssVars = { ...tokensToCssVars(), ...templateCssVars(template) };
   const paperPanel = page.textPresentation === 'paper_panel';
+  const sentenceText = useReaderSentence();
 
   if (immersive) {
     return (
@@ -75,7 +77,7 @@ export function MobileBookPage({ page, isCurrent, immersive = false }: Props) {
           <div className={styles.mobilePaperProse}>
             {(page.preserveStoredText ? [page.text] : splitIntoSentences(page.text)).map((sentence, i) => (
               <p key={i} className={styles.sentence} style={page.preserveStoredText ? { whiteSpace: 'pre-wrap' } : undefined}>
-                {keepLastWordTogether(sentence)}
+                {sentenceText(sentence)}
               </p>
             ))}
           </div>
