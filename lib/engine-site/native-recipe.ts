@@ -480,6 +480,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
       // view from prepared_source (book-deferred-findings readBookStoryboardDeferred).
       if (authority.bookContinuationPolicy === BOOK_RECORD_CONTINUE_V1) await runtime.save(STORYBOARD_DEFERRED_OUTPUT, storyboardDeferredRecord({
         storyboardDigest: book.storyboardDigest, reviewDigest: storyboardReviewDisposition(book, prepared.review).reviewDigest,
+        reviewSha256: canonicalHash(prepared.review),
         acceptance: bookContinuationStoryboardAcceptance(book, prepared.review),
         boundRepairRefused: prepared.bindingParent !== undefined && prepared.childBindingParent === undefined &&
           prepared.bindingRepair === undefined && prepared.bindingDeparture === undefined &&

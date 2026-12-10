@@ -58,7 +58,7 @@ type BookReview = { kind?: 'book'; paymentCases?:PaymentCase[]; bookSha256: stri
   policy: { mode: 'required' | 'off' }; readiness: string; holdReason: string | null; previewUrl: string; pdfUrl: string;
   history: { actorId: string; decidedAt: string; decision: string; bookSha256: string; reason: string }[];
   deferredFindings?: BookDeferredFindings; storyboardDeferred?: BookStoryboardDeferred };
-/** book-storyboard-deferred/v1: the held storyboard the finished book was drawn from (operator-only reviewer notes). */
+/** book-storyboard-deferred/v2: the held storyboard the finished book was drawn from (operator-only reviewer notes). */
 export function StoryboardDeferredSection({ deferred }: { deferred?: BookStoryboardDeferred }) {
   if (!deferred || deferred.version === 'none') return null;
   if (deferred.version === 'unavailable') return <section aria-label="לוח האיורים"><h2>לוח האיורים</h2>

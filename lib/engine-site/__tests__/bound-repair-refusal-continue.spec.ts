@@ -44,7 +44,7 @@ describe('book-record-continue/v1: a refused bound repair continues with the hel
   });
 });
 
-describe('book-storyboard-deferred/v1: the finished-book operator view lists the held storyboard (Codex HOLD 00712D28 P2-3)', () => {
+describe('book-storyboard-deferred/v2: the finished-book operator view lists the held storyboard (Codex HOLD 00712D28 P2-3)', () => {
   beforeEach(() => { vi.stubGlobal('React', React); });
   const acceptance = (n: number, observation = 'The fox is drawn on page 3 but the text says it stayed home.') => ({
     version: STORYBOARD_OWNER_ACCEPTANCE_VERSION, storyboardDigest: 'a'.repeat(64), reviewDigest: 'b'.repeat(64), acceptedBy: BOOK_RECORD_CONTINUE_V1,
@@ -53,13 +53,13 @@ describe('book-storyboard-deferred/v1: the finished-book operator view lists the
       : { scope: 'page' as const, pageNumber: i % 9, category: 'continuity', verdict: 'contradiction' as const, observation }) });
 
 
-  const D = 'a'.repeat(64);
-  const record = (n: number, refused: boolean, observation?: string) => storyboardDeferredRecord({ storyboardDigest: D, reviewDigest: 'b'.repeat(64),
+  const D = 'a'.repeat(64), R = 'e'.repeat(64);
+  const record = (n: number, refused: boolean, observation?: string) => storyboardDeferredRecord({ storyboardDigest: D, reviewDigest: 'b'.repeat(64), reviewSha256: R,
     acceptance: n ? acceptance(n, observation) as never : undefined, boundRepairRefused: refused });
 
   it('round-trips the derived record of the book\'s own board and renders every finding with the refusal note', () => {
-    const view = bookStoryboardDeferredFrom(JSON.parse(JSON.stringify(record(2, true))), D);
-    expect(view).toMatchObject({ version: BOOK_STORYBOARD_DEFERRED_V1, held: true, boundRepairRefused: true, findingCount: 2 });
+    const view = bookStoryboardDeferredFrom(JSON.parse(JSON.stringify(record(2, true))), D, R);
+    expect(view).toMatchObject({ version: 'book-storyboard-deferred/v2', reviewSha256: R, held: true, boundRepairRefused: true, findingCount: 2 });
     const html = renderToStaticMarkup(createElement(StoryboardDeferredSection, { deferred: view }));
     expect(html).toContain('לוח האיורים');
     expect(html).toContain('התיקון האוטומטי של לוח האיורים נדחה');
@@ -70,17 +70,20 @@ describe('book-storyboard-deferred/v1: the finished-book operator view lists the
   it('every policy book has a record: an admitted board is saved clean (held: false) and is the ONLY way to read none (Codex HOLD 3976B292)', () => {
     const clean = record(0, true);
     expect(clean).toMatchObject({ held: false, boundRepairRefused: false, findingCount: 0, findings: [] });
-    expect(bookStoryboardDeferredFrom(clean, D)).toEqual({ version: 'none' });
+    expect(bookStoryboardDeferredFrom(clean, D, R)).toEqual({ version: 'none' });
     // A record of another board (e.g. the initial board's supported review) is never this book's clean storyboard.
-    expect(bookStoryboardDeferredFrom(clean, 'c'.repeat(64))).toEqual({ version: 'unavailable' });
-    expect(bookStoryboardDeferredFrom(record(1, false), 'c'.repeat(64))).toEqual({ version: 'unavailable' });
+    expect(bookStoryboardDeferredFrom(clean, 'c'.repeat(64), R)).toEqual({ version: 'unavailable' });
+    expect(bookStoryboardDeferredFrom(record(1, false), 'c'.repeat(64), R)).toEqual({ version: 'unavailable' });
+    // A record derived from another saved review of the same board (or a blank one) never reads as this book's (Codex HOLD 57643120).
+    expect(bookStoryboardDeferredFrom(clean, D, 'f'.repeat(64))).toEqual({ version: 'unavailable' });
+    expect(bookStoryboardDeferredFrom({ ...clean, reviewSha256: '' }, D, R)).toEqual({ version: 'unavailable' });
     // A clean record cannot carry findings, and a held one must.
-    expect(bookStoryboardDeferredFrom({ ...clean, findingCount: 1 }, D)).toEqual({ version: 'unavailable' });
-    expect(bookStoryboardDeferredFrom({ ...record(1, false), findings: [], findingCount: 0 }, D)).toEqual({ version: 'unavailable' });
+    expect(bookStoryboardDeferredFrom({ ...clean, findingCount: 1 }, D, R)).toEqual({ version: 'unavailable' });
+    expect(bookStoryboardDeferredFrom({ ...record(1, false), findings: [], findingCount: 0 }, D, R)).toEqual({ version: 'unavailable' });
   });
 
   it('never throws while building: long text is cut and the list is capped with its true count shown', () => {
-    const view = bookStoryboardDeferredFrom(record(130, false, 'x'.repeat(5000)), D);
+    const view = bookStoryboardDeferredFrom(record(130, false, 'x'.repeat(5000)), D, R);
     if (view.version !== BOOK_STORYBOARD_DEFERRED_V1) throw Error('expected a record');
     expect(view.findings).toHaveLength(120);
     expect(view.findingCount).toBe(130);
@@ -90,7 +93,7 @@ describe('book-storyboard-deferred/v1: the finished-book operator view lists the
 
   it('an unreadable record is shown as unavailable, never as a clean storyboard; none renders nothing', () => {
     for (const raw of [null, {}, { version: BOOK_STORYBOARD_DEFERRED_V1 }, { ...record(1, false), extra: 1 }])
-      expect(bookStoryboardDeferredFrom(raw, D)).toEqual({ version: 'unavailable' });
+      expect(bookStoryboardDeferredFrom(raw, D, R)).toEqual({ version: 'unavailable' });
     expect(renderToStaticMarkup(createElement(StoryboardDeferredSection, { deferred: { version: 'unavailable' } })))
       .toContain('אין לראות בכך אישור שלוח האיורים עבר ביקורת');
     expect(renderToStaticMarkup(createElement(StoryboardDeferredSection, { deferred: { version: 'none' } }))).toBe('');

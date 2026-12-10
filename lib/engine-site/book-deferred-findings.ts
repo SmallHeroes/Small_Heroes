@@ -1,4 +1,5 @@
 import 'server-only';
+import { canonicalHash } from '@/lib/canonical-json';
 import type { PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { NATIVE_RESIDUAL_REPORT, PAGE_DELIVERY_LADDER, RESIDUAL_REPORT_PAGE_CAP } from '@/lib/personal-wizard/saved-page-recovery-policy';
@@ -57,9 +58,9 @@ export async function readBookDeferredFindings(db: PrismaClient, storage: Engine
 
 export type BookStoryboardDeferred = StoryboardDeferredRecord | StoryboardDeferredLegacy | { version: 'none' } | { version: 'unavailable' };
 /**
- * book-storyboard-deferred/v1: the storyboard a book-record-continue/v1 book was drawn from (STORYBOARD_DEFERRED_OUTPUT), for the
+ * book-storyboard-deferred/v2: the storyboard a book-record-continue/v1 book was drawn from (STORYBOARD_DEFERRED_OUTPUT), for the
  * finished-book operator view, bound to the storyboard the delivered book's manifest names (bookStoryboardDigest). 'none' ONLY from a
- * record of this exact board whose review admitted it (held: false). A record of another board, one that does not parse, or one bound to
+ * record of this exact board and this exact saved review (reviewSha256) whose review admitted it (held: false). A record of another board or another review, one that does not parse, or one bound to
  * another order is unavailable. A book with no record (saved before it existed) gets the unverified legacy view of its own saved
  * prepared_source review (same board digest required), never 'none'; a missing or unreadable prepared_source is unavailable.
  */
@@ -73,18 +74,21 @@ export async function readBookStoryboardDeferred(db: PrismaClient, storage: Engi
     return JSON.parse((await readEnginePrivateBytes(storage, asset)).toString('utf8')) as unknown;
   };
   try {
-    const id = checkpoint.outputs[STORYBOARD_DEFERRED_OUTPUT];
-    if (id) return bookStoryboardDeferredFrom(await read(id), bookStoryboardDigest);
+    // Both views start from the book's own saved prepared_source: its board and its inner review must both name the delivered board.
     const preparedId = checkpoint.outputs.prepared_source;
     if (!preparedId) return { version: 'unavailable' };
-    const prepared = await read(preparedId) as { storyboardDigest?: unknown; review?: unknown };
-    if (prepared.storyboardDigest !== bookStoryboardDigest) return { version: 'unavailable' };
+    const prepared = await read(preparedId) as { storyboardDigest?: unknown; review?: { storyboardDigest?: unknown } };
+    if (prepared.storyboardDigest !== bookStoryboardDigest || prepared.review?.storyboardDigest !== bookStoryboardDigest) return { version: 'unavailable' };
+    const id = checkpoint.outputs[STORYBOARD_DEFERRED_OUTPUT];
+    if (id) return bookStoryboardDeferredFrom(await read(id), bookStoryboardDigest, canonicalHash(prepared.review));
     return storyboardDeferredLegacy(prepared.review);
   } catch { return { version: 'unavailable' }; }
 }
-export function bookStoryboardDeferredFrom(raw: unknown, bookStoryboardDigest: string): BookStoryboardDeferred {
+/** A record counts only for the delivered board AND the exact saved review it was derived from (reviewSha256); anything else is unavailable. */
+export function bookStoryboardDeferredFrom(raw: unknown, bookStoryboardDigest: string, savedReviewSha256: string): BookStoryboardDeferred {
   const parsed = storyboardDeferredSchema.safeParse(raw);
-  if (!parsed.success || parsed.data.storyboardDigest !== bookStoryboardDigest) return { version: 'unavailable' };
+  if (!parsed.success || parsed.data.storyboardDigest !== bookStoryboardDigest || parsed.data.reviewSha256 !== savedReviewSha256)
+    return { version: 'unavailable' };
   return parsed.data.held ? parsed.data : { version: 'none' };
 }
 
