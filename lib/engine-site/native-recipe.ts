@@ -42,7 +42,8 @@ import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
 import { READER_PORTRAIT_FRAMING_VERSION } from '@/lib/storybook-scene-framing';
 import { canonicalHash } from '@/lib/canonical-json';
 import { ENGINE_SITE_LAUNCH_OFFER } from './offer-definition';
-import { ENGINE_SAVED_PAGE_HELD, ENGINE_STORYBOARD_HELD, EngineSiteError, engineSiteFail } from './contract';
+import { ENGINE_SAVED_PAGE_HELD, ENGINE_STORYBOARD_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED, EngineSiteError, engineSiteFail } from './contract';
+import { engineErrorChain } from './failure-diagnosis';
 import { createNativeReviewCaller } from './native-page-review';
 import { FRAME_REVIEW_HOLD_OUTPUT } from './frame-review-materiality';
 import { FRAME_SWEEP_REVIEW_RULES, frameSweepRowsSchema } from '@/lib/personal-wizard/frame-review-sweep';
@@ -87,6 +88,19 @@ const supported = (status: string) => ['review_supported', 'review_supported_wit
 function continueOrHold(runtime: EngineRuntime, stage: string, status: string) {
   if (runtime.checkpoint.authority.bookContinuationPolicy !== BOOK_RECORD_CONTINUE_V1) engineSiteFail(ENGINE_STORYBOARD_HELD);
   logDeferredFindings(runtime.checkpoint.authority.orderId, stage, [ENGINE_STORYBOARD_HELD + ':' + status]);
+}
+/** The error codes of a refusal, outermost first (strings only; never messages or payloads). */
+export function boundRepairRefusalCodes(error: unknown): string[] {
+  return engineErrorChain(error).flatMap(e => e && typeof e === 'object' && 'code' in e && typeof (e as { code: unknown }).code === 'string'
+    ? [(e as { code: string }).code] : e instanceof Error && /^[a-z0-9_]+$/.test(e.message) ? [e.message] : []);
+}
+/**
+ * book-record-continue/v1: a bound repair whose answer the storyboard engine REFUSED (engine_storyboard_preparation_refused) continues with
+ * the held bound board. Not an abort, not an infrastructure or worker failure (those resume or stop as before), and never without the policy.
+ */
+export function boundRepairRefusalContinues(authority: EngineOrderAuthority, error: unknown) {
+  return authority.bookContinuationPolicy === BOOK_RECORD_CONTINUE_V1 && error instanceof EngineSiteError &&
+    error.code === ENGINE_STORYBOARD_PREPARATION_REFUSED;
 }
 type OrderSnapshot = { ownerId: string; request: ReviewedPersonalBookRequest; options: PersonalWizardOptions;
   appearance: { kind: 'description'; description: string } | { kind: 'private_photo'; assetId: string };
@@ -408,10 +422,15 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         }catch(error){
           // storyboard-terminal-departure/v1 (QA chain record only): the spent bound repair's own saved answer was cut at its output limit, so the
           // held bound board's one typed destination finding is corrected deterministically and reviewed in the unused repair-review slot.
-          if(!engineBoundRepairOutputCut(error)||!engineBoundDepartureRecord(authority,final.diagnostic.storyboardDigest))throw error;
-          const departed=await prepareEngineBoundDeparture(runtime,snapshot,source,ports,parent,existing,final);
-          bindingDeparture={record:departed.departure,heldReview:departed.heldReview};
-          final={diagnostic:departed.diagnostic,draft:departed.draft,bindingParent:departed.bindingParent};
+          if(engineBoundRepairOutputCut(error)&&engineBoundDepartureRecord(authority,final.diagnostic.storyboardDigest)){
+            const departed=await prepareEngineBoundDeparture(runtime,snapshot,source,ports,parent,existing,final);
+            bindingDeparture={record:departed.departure,heldReview:departed.heldReview};
+            final={diagnostic:departed.diagnostic,draft:departed.draft,bindingParent:departed.bindingParent};
+          }else if(boundRepairRefusalContinues(authority,error)){
+            // book-record-continue/v1 (12/09 order cmxgm2hpd): the one bound repair's answer was refused (e.g. it changed what its findings
+            // did not name). The held bound board stays exactly as reviewed; the refusal and that review are the deferred findings.
+            logDeferredFindings(authority.orderId,'storyboard_bound_repair',boundRepairRefusalCodes(error));
+          }else throw error;
         }
       }
       if(!engineStoryboardSupported(final.diagnostic.status))continueOrHold(runtime,'storyboard_final',final.diagnostic.status);
