@@ -57,13 +57,14 @@ export async function readBookDeferredFindings(db: PrismaClient, storage: Engine
 
 export type BookStoryboardDeferred = StoryboardDeferredRecord | StoryboardDeferredLegacy | { version: 'none' } | { version: 'unavailable' };
 /**
- * book-storyboard-deferred/v1: the held storyboard a book-record-continue/v1 book was drawn from (STORYBOARD_DEFERRED_OUTPUT), for the
- * finished-book operator view. A record that does not parse, or one bound to another order, is unavailable, never shown as clean. A book
- * with no record (saved before it existed) is read from its own saved prepared_source review (book-storyboard-deferred/legacy); 'none'
- * only when that saved review supports every check.
+ * book-storyboard-deferred/v1: the storyboard a book-record-continue/v1 book was drawn from (STORYBOARD_DEFERRED_OUTPUT), for the
+ * finished-book operator view, bound to the storyboard the delivered book's manifest names (bookStoryboardDigest). 'none' ONLY from a
+ * record of this exact board whose review admitted it (held: false). A record of another board, one that does not parse, or one bound to
+ * another order is unavailable. A book with no record (saved before it existed) gets the unverified legacy view of its own saved
+ * prepared_source review (same board digest required), never 'none'; a missing or unreadable prepared_source is unavailable.
  */
 export async function readBookStoryboardDeferred(db: PrismaClient, storage: EnginePrivateStorage, orderId: string,
-  checkpoint: Checkpoint): Promise<BookStoryboardDeferred> {
+  checkpoint: Checkpoint, bookStoryboardDigest: string): Promise<BookStoryboardDeferred> {
   if (checkpoint.authority.bookContinuationPolicy !== BOOK_RECORD_CONTINUE_V1) return { version: 'none' };
   const read = async (id: string) => {
     const asset = await loadEnginePrivateAsset(db, id);
@@ -73,15 +74,18 @@ export async function readBookStoryboardDeferred(db: PrismaClient, storage: Engi
   };
   try {
     const id = checkpoint.outputs[STORYBOARD_DEFERRED_OUTPUT];
-    if (id) return bookStoryboardDeferredFrom(await read(id));
-    const prepared = checkpoint.outputs.prepared_source;
-    if (!prepared) return { version: 'none' };
-    return storyboardDeferredLegacy((await read(prepared) as { review?: unknown }).review) ?? { version: 'none' };
+    if (id) return bookStoryboardDeferredFrom(await read(id), bookStoryboardDigest);
+    const preparedId = checkpoint.outputs.prepared_source;
+    if (!preparedId) return { version: 'unavailable' };
+    const prepared = await read(preparedId) as { storyboardDigest?: unknown; review?: unknown };
+    if (prepared.storyboardDigest !== bookStoryboardDigest) return { version: 'unavailable' };
+    return storyboardDeferredLegacy(prepared.review);
   } catch { return { version: 'unavailable' }; }
 }
-export function bookStoryboardDeferredFrom(raw: unknown): BookStoryboardDeferred {
+export function bookStoryboardDeferredFrom(raw: unknown, bookStoryboardDigest: string): BookStoryboardDeferred {
   const parsed = storyboardDeferredSchema.safeParse(raw);
-  return parsed.success ? parsed.data : { version: 'unavailable' };
+  if (!parsed.success || parsed.data.storyboardDigest !== bookStoryboardDigest) return { version: 'unavailable' };
+  return parsed.data.held ? parsed.data : { version: 'none' };
 }
 
 /** The pure read of an order's saved residual report against the images its book delivers (null: the ladder carried nothing). */

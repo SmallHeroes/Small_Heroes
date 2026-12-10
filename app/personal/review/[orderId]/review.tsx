@@ -62,11 +62,13 @@ type BookReview = { kind?: 'book'; paymentCases?:PaymentCase[]; bookSha256: stri
 export function StoryboardDeferredSection({ deferred }: { deferred?: BookStoryboardDeferred }) {
   if (!deferred || deferred.version === 'none') return null;
   if (deferred.version === 'unavailable') return <section aria-label="לוח האיורים"><h2>לוח האיורים</h2>
-    <p>רשומת לוח האיורים קיימת אך לא נקראה. אין לראות בכך אישור שלוח האיורים עבר ביקורת.</p></section>;
+    <p>רשומת לוח האיורים של הספר לא נקראה או אינה של הלוח שהספר צויר ממנו. אין לראות בכך אישור שלוח האיורים עבר ביקורת.</p></section>;
   const legacy = deferred.version === 'book-storyboard-deferred/legacy';
   return <section aria-label="לוח האיורים"><h2>לוח האיורים</h2>
     {legacy
-      ? <p>הספר נשמר לפני שנוספה רשומת לוח האיורים. אלה הבדיקות שלא עברו בביקורת לוח האיורים השמורה של הספר; ייתכן שחלקן הערות שלא עצרו את הלוח.</p>
+      ? <p>הספר נשמר לפני שנוספה רשומת לוח האיורים, ולכן מצב הלוח לא מאומת. {deferred.findingCount
+        ? 'אלה הבדיקות שלא עברו בביקורת לוח האיורים השמורה של הספר; ייתכן שחלקן הערות שלא עצרו את הלוח.'
+        : 'בביקורת השמורה לא נמצאו בדיקות שלא עברו, אבל אין לראות בכך אישור.'}</p>
       : <p>הספר צויר מלוח איורים שלא עבר את הביקורת שלו, לפי כלל ההמשך. הממצאים נשמרו בצד לטיפול אחרי שהספר קיים.</p>}
     {!legacy && deferred.boundRepairRefused && <p>התיקון האוטומטי של לוח האיורים נדחה, ולכן נשמר הלוח כפי שנבדק.</p>}
     <ul>{deferred.findings.map((finding, i) => <li key={i}>

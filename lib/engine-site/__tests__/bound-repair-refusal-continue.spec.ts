@@ -52,9 +52,14 @@ describe('book-storyboard-deferred/v1: the finished-book operator view lists the
       ? { scope: 'book' as const, category: 'continuity', verdict: 'uncertain' as const, observation }
       : { scope: 'page' as const, pageNumber: i % 9, category: 'continuity', verdict: 'contradiction' as const, observation }) });
 
-  it('round-trips the derived record and renders every finding with the refusal note', () => {
-    const view = bookStoryboardDeferredFrom(JSON.parse(JSON.stringify(storyboardDeferredRecord(acceptance(2) as never, true))));
-    expect(view).toMatchObject({ version: BOOK_STORYBOARD_DEFERRED_V1, boundRepairRefused: true, findingCount: 2 });
+
+  const D = 'a'.repeat(64);
+  const record = (n: number, refused: boolean, observation?: string) => storyboardDeferredRecord({ storyboardDigest: D, reviewDigest: 'b'.repeat(64),
+    acceptance: n ? acceptance(n, observation) as never : undefined, boundRepairRefused: refused });
+
+  it('round-trips the derived record of the book\'s own board and renders every finding with the refusal note', () => {
+    const view = bookStoryboardDeferredFrom(JSON.parse(JSON.stringify(record(2, true))), D);
+    expect(view).toMatchObject({ version: BOOK_STORYBOARD_DEFERRED_V1, held: true, boundRepairRefused: true, findingCount: 2 });
     const html = renderToStaticMarkup(createElement(StoryboardDeferredSection, { deferred: view }));
     expect(html).toContain('לוח האיורים');
     expect(html).toContain('התיקון האוטומטי של לוח האיורים נדחה');
@@ -62,9 +67,20 @@ describe('book-storyboard-deferred/v1: the finished-book operator view lists the
     expect(html).toContain('The fox is drawn on page 3');
   });
 
+  it('every policy book has a record: an admitted board is saved clean (held: false) and is the ONLY way to read none (Codex HOLD 3976B292)', () => {
+    const clean = record(0, true);
+    expect(clean).toMatchObject({ held: false, boundRepairRefused: false, findingCount: 0, findings: [] });
+    expect(bookStoryboardDeferredFrom(clean, D)).toEqual({ version: 'none' });
+    // A record of another board (e.g. the initial board's supported review) is never this book's clean storyboard.
+    expect(bookStoryboardDeferredFrom(clean, 'c'.repeat(64))).toEqual({ version: 'unavailable' });
+    expect(bookStoryboardDeferredFrom(record(1, false), 'c'.repeat(64))).toEqual({ version: 'unavailable' });
+    // A clean record cannot carry findings, and a held one must.
+    expect(bookStoryboardDeferredFrom({ ...clean, findingCount: 1 }, D)).toEqual({ version: 'unavailable' });
+    expect(bookStoryboardDeferredFrom({ ...record(1, false), findings: [], findingCount: 0 }, D)).toEqual({ version: 'unavailable' });
+  });
+
   it('never throws while building: long text is cut and the list is capped with its true count shown', () => {
-    const record = storyboardDeferredRecord(acceptance(130, 'x'.repeat(5000)) as never, false);
-    const view = bookStoryboardDeferredFrom(record);
+    const view = bookStoryboardDeferredFrom(record(130, false, 'x'.repeat(5000)), D);
     if (view.version !== BOOK_STORYBOARD_DEFERRED_V1) throw Error('expected a record');
     expect(view.findings).toHaveLength(120);
     expect(view.findingCount).toBe(130);
@@ -73,26 +89,30 @@ describe('book-storyboard-deferred/v1: the finished-book operator view lists the
   });
 
   it('an unreadable record is shown as unavailable, never as a clean storyboard; none renders nothing', () => {
-    for (const raw of [null, {}, { version: BOOK_STORYBOARD_DEFERRED_V1 }, { ...storyboardDeferredRecord(acceptance(1) as never, false), extra: 1 }])
-      expect(bookStoryboardDeferredFrom(raw)).toEqual({ version: 'unavailable' });
+    for (const raw of [null, {}, { version: BOOK_STORYBOARD_DEFERRED_V1 }, { ...record(1, false), extra: 1 }])
+      expect(bookStoryboardDeferredFrom(raw, D)).toEqual({ version: 'unavailable' });
     expect(renderToStaticMarkup(createElement(StoryboardDeferredSection, { deferred: { version: 'unavailable' } })))
       .toContain('אין לראות בכך אישור שלוח האיורים עבר ביקורת');
     expect(renderToStaticMarkup(createElement(StoryboardDeferredSection, { deferred: { version: 'none' } }))).toBe('');
   });
 
-  it('a book saved before the record existed shows its saved review checks, labelled as legacy, never none (Codex HOLD 513D3BD7)', () => {
+  it('a book saved before the record existed gets an unverified legacy view, never none, and only validated fields (Codex HOLD 3976B292)', () => {
     const check = (verdict: 'supported' | 'contradiction' | 'uncertain', observation: string) => ({ category: 'continuity', verdict, observation, extra: 1 });
     const review = { version: 'x', bookChecks: [check('supported', 'ok'), check('uncertain', 'Book-level doubt.')],
-      frames: [{ pageNumber: 0, checks: [check('supported', 'ok')] }, { pageNumber: 4, checks: [check('contradiction', 'Page four contradiction.')] }] };
+      frames: [{ pageNumber: 0, checks: [check('supported', 'ok')] },
+        { pageNumber: 4, checks: [{ ...check('contradiction', 'Page four contradiction.'), pageNumber: { hostile: true }, scope: 'book' }] }] };
     const legacy = storyboardDeferredLegacy(review);
-    expect(legacy).toMatchObject({ version: BOOK_STORYBOARD_DEFERRED_LEGACY, findingCount: 2,
-      findings: [{ scope: 'book', verdict: 'uncertain' }, { scope: 'page', pageNumber: 4, verdict: 'contradiction' }] });
+    expect(legacy).toEqual({ version: BOOK_STORYBOARD_DEFERRED_LEGACY, findingCount: 2, findings: [
+      { scope: 'book', category: 'continuity', verdict: 'uncertain', observation: 'Book-level doubt.' },
+      { scope: 'page', pageNumber: 4, category: 'continuity', verdict: 'contradiction', observation: 'Page four contradiction.' }] });
     const html = renderToStaticMarkup(createElement(StoryboardDeferredSection, { deferred: legacy }));
-    expect(html).toContain('הספר נשמר לפני שנוספה רשומת לוח האיורים');
+    expect(html).toContain('מצב הלוח לא מאומת');
     expect(html).toContain('Page four contradiction.');
     expect(html).not.toContain('התיקון האוטומטי');
-    // A saved review that supports every check is clean (none); one without the review shape throws (read as unavailable).
-    expect(storyboardDeferredLegacy({ bookChecks: [check('supported', 'ok')], frames: [] })).toBeUndefined();
+    // A saved review with no unsupported check is still not a confirmation; a review without the review shape throws (unavailable).
+    const empty = storyboardDeferredLegacy({ bookChecks: [check('supported', 'ok')], frames: [] });
+    expect(empty).toEqual({ version: BOOK_STORYBOARD_DEFERRED_LEGACY, findingCount: 0, findings: [] });
+    expect(renderToStaticMarkup(createElement(StoryboardDeferredSection, { deferred: empty }))).toContain('אין לראות בכך אישור');
     expect(() => storyboardDeferredLegacy({ frames: 'no' })).toThrow();
   });
 });

@@ -478,11 +478,12 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
       // the restored board and its saved review; deterministic, so a resume saves the identical record). Materialize too: an order that
       // passed native before this record existed gets it on its next run (Codex HOLD 513D3BD7); older finished books read the legacy
       // view from prepared_source (book-deferred-findings readBookStoryboardDeferred).
-      const acceptance = authority.bookContinuationPolicy === BOOK_RECORD_CONTINUE_V1 ? bookContinuationStoryboardAcceptance(book, prepared.review) : undefined;
-      if (acceptance) await runtime.save(STORYBOARD_DEFERRED_OUTPUT, storyboardDeferredRecord(acceptance,
-        prepared.bindingParent !== undefined && prepared.childBindingParent === undefined &&
-        prepared.bindingRepair === undefined && prepared.bindingDeparture === undefined &&
-        !!authority.storyboardBindingPolicy && engineBoundRepairAvailable(authority)));
+      if (authority.bookContinuationPolicy === BOOK_RECORD_CONTINUE_V1) await runtime.save(STORYBOARD_DEFERRED_OUTPUT, storyboardDeferredRecord({
+        storyboardDigest: book.storyboardDigest, reviewDigest: storyboardReviewDisposition(book, prepared.review).reviewDigest,
+        acceptance: bookContinuationStoryboardAcceptance(book, prepared.review),
+        boundRepairRefused: prepared.bindingParent !== undefined && prepared.childBindingParent === undefined &&
+          prepared.bindingRepair === undefined && prepared.bindingDeparture === undefined &&
+          !!authority.storyboardBindingPolicy && engineBoundRepairAvailable(authority) }));
       // prepared_source and the phase are two writes: a worker stopped between them resumes here with the verified saved source.
       if (runtime.checkpoint.phase === 'story') await runtime.advance('native');
     }
