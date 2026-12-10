@@ -23,6 +23,27 @@ export const storyboardDeferredSchema = z.object({
 }).strict().refine(r => r.findingCount >= r.findings.length, 'finding_count');
 export type StoryboardDeferredRecord = z.infer<typeof storyboardDeferredSchema>;
 
+/**
+ * book-storyboard-deferred/legacy: a book-record-continue/v1 book saved before STORYBOARD_DEFERRED_OUTPUT existed. Without the restored
+ * board its review disposition is not re-derived here, so this lists every check the SAVED storyboard review did not support, labelled
+ * as such (some may be notes that did not hold the board). Undefined when the saved review supports every check; throws on a review that
+ * does not have the review shape (the reader maps that to unavailable).
+ */
+export const BOOK_STORYBOARD_DEFERRED_LEGACY = 'book-storyboard-deferred/legacy' as const;
+export type StoryboardDeferredLegacy = { version: typeof BOOK_STORYBOARD_DEFERRED_LEGACY; findingCount: number; findings: z.infer<typeof findingSchema>[] };
+const savedCheck = z.object({ category: z.string(), verdict: z.enum(['supported', 'contradiction', 'uncertain']), observation: z.string() }).passthrough();
+const savedReview = z.object({ bookChecks: z.array(savedCheck),
+  frames: z.array(z.object({ pageNumber: z.number().int().min(0).max(8), checks: z.array(savedCheck) }).passthrough()) }).passthrough();
+export function storyboardDeferredLegacy(review: unknown): StoryboardDeferredLegacy | undefined {
+  const r = savedReview.parse(review);
+  const all = [...r.bookChecks.filter(c => c.verdict !== 'supported').map(c => ({ scope: 'book' as const, ...c })),
+    ...r.frames.flatMap(f => f.checks.filter(c => c.verdict !== 'supported').map(c => ({ scope: 'page' as const, pageNumber: f.pageNumber, ...c })))];
+  if (!all.length) return undefined;
+  return { version: BOOK_STORYBOARD_DEFERRED_LEGACY, findingCount: all.length,
+    findings: all.slice(0, MAX_FINDINGS).map(f => ({ scope: f.scope, ...(f.scope === 'page' ? { pageNumber: f.pageNumber } : {}),
+      category: f.category.slice(0, 80), verdict: f.verdict, observation: f.observation.slice(0, MAX_OBSERVATION) })) };
+}
+
 export function storyboardDeferredRecord(acceptance: StoryboardOwnerAcceptance, boundRepairRefused: boolean): StoryboardDeferredRecord {
   const all = acceptance.acceptedFindings;
   return { version: BOOK_STORYBOARD_DEFERRED_V1, storyboardDigest: String(acceptance.storyboardDigest).slice(0, 128),

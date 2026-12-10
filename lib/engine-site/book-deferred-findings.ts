@@ -6,7 +6,8 @@ import type { parseEngineCheckpoint } from './durable-worker';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
 import { BOOK_RECORD_CONTINUE_V1 } from '@/lib/personal-wizard/book-continue-policy';
-import { STORYBOARD_DEFERRED_OUTPUT, storyboardDeferredSchema, type StoryboardDeferredRecord } from './storyboard-deferred-record';
+import { STORYBOARD_DEFERRED_OUTPUT, storyboardDeferredLegacy, storyboardDeferredSchema, type StoryboardDeferredLegacy,
+  type StoryboardDeferredRecord } from './storyboard-deferred-record';
 
 type Checkpoint = ReturnType<typeof parseEngineCheckpoint>;
 
@@ -54,22 +55,28 @@ export async function readBookDeferredFindings(db: PrismaClient, storage: Engine
   } catch { return { version: 'unavailable' }; }
 }
 
-export type BookStoryboardDeferred = StoryboardDeferredRecord | { version: 'none' } | { version: 'unavailable' };
+export type BookStoryboardDeferred = StoryboardDeferredRecord | StoryboardDeferredLegacy | { version: 'none' } | { version: 'unavailable' };
 /**
  * book-storyboard-deferred/v1: the held storyboard a book-record-continue/v1 book was drawn from (STORYBOARD_DEFERRED_OUTPUT), for the
- * finished-book operator view. Absent under the policy means the storyboard passed its review; a record that does not parse, or one bound
- * to another order, is unavailable, never shown as a clean storyboard.
+ * finished-book operator view. A record that does not parse, or one bound to another order, is unavailable, never shown as clean. A book
+ * with no record (saved before it existed) is read from its own saved prepared_source review (book-storyboard-deferred/legacy); 'none'
+ * only when that saved review supports every check.
  */
 export async function readBookStoryboardDeferred(db: PrismaClient, storage: EnginePrivateStorage, orderId: string,
   checkpoint: Checkpoint): Promise<BookStoryboardDeferred> {
   if (checkpoint.authority.bookContinuationPolicy !== BOOK_RECORD_CONTINUE_V1) return { version: 'none' };
-  const id = checkpoint.outputs[STORYBOARD_DEFERRED_OUTPUT];
-  if (!id) return { version: 'none' };
-  try {
+  const read = async (id: string) => {
     const asset = await loadEnginePrivateAsset(db, id);
     if (asset.orderId !== orderId || asset.ownerId !== checkpoint.ownerId || asset.draftId !== checkpoint.draftId ||
-        asset.kind !== 'receipt' || asset.contentType !== 'application/json') return { version: 'unavailable' };
-    return bookStoryboardDeferredFrom(JSON.parse((await readEnginePrivateBytes(storage, asset)).toString('utf8')));
+        asset.kind !== 'receipt' || asset.contentType !== 'application/json') throw Error('engine_storyboard_deferred_binding');
+    return JSON.parse((await readEnginePrivateBytes(storage, asset)).toString('utf8')) as unknown;
+  };
+  try {
+    const id = checkpoint.outputs[STORYBOARD_DEFERRED_OUTPUT];
+    if (id) return bookStoryboardDeferredFrom(await read(id));
+    const prepared = checkpoint.outputs.prepared_source;
+    if (!prepared) return { version: 'none' };
+    return storyboardDeferredLegacy((await read(prepared) as { review?: unknown }).review) ?? { version: 'none' };
   } catch { return { version: 'unavailable' }; }
 }
 export function bookStoryboardDeferredFrom(raw: unknown): BookStoryboardDeferred {

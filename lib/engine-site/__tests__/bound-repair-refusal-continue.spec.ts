@@ -8,7 +8,7 @@ import { StoryboardDeferredSection } from '@/app/personal/review/[orderId]/revie
 import { EngineSiteError, ENGINE_STORYBOARD_PREPARATION_REFUSED, type EngineOrderAuthority } from '../contract';
 import { boundRepairRefusalCodes, boundRepairRefusalContinues } from '../native-recipe';
 import { bookStoryboardDeferredFrom } from '../book-deferred-findings';
-import { BOOK_STORYBOARD_DEFERRED_V1, storyboardDeferredRecord } from '../storyboard-deferred-record';
+import { BOOK_STORYBOARD_DEFERRED_LEGACY, BOOK_STORYBOARD_DEFERRED_V1, storyboardDeferredLegacy, storyboardDeferredRecord } from '../storyboard-deferred-record';
 const { renderToStaticMarkup } = createRequire(import.meta.url)('react-dom/server') as { renderToStaticMarkup(node: React.ReactNode): string };
 
 const withPolicy = { bookContinuationPolicy: BOOK_RECORD_CONTINUE_V1 } as unknown as EngineOrderAuthority;
@@ -78,5 +78,21 @@ describe('book-storyboard-deferred/v1: the finished-book operator view lists the
     expect(renderToStaticMarkup(createElement(StoryboardDeferredSection, { deferred: { version: 'unavailable' } })))
       .toContain('אין לראות בכך אישור שלוח האיורים עבר ביקורת');
     expect(renderToStaticMarkup(createElement(StoryboardDeferredSection, { deferred: { version: 'none' } }))).toBe('');
+  });
+
+  it('a book saved before the record existed shows its saved review checks, labelled as legacy, never none (Codex HOLD 513D3BD7)', () => {
+    const check = (verdict: 'supported' | 'contradiction' | 'uncertain', observation: string) => ({ category: 'continuity', verdict, observation, extra: 1 });
+    const review = { version: 'x', bookChecks: [check('supported', 'ok'), check('uncertain', 'Book-level doubt.')],
+      frames: [{ pageNumber: 0, checks: [check('supported', 'ok')] }, { pageNumber: 4, checks: [check('contradiction', 'Page four contradiction.')] }] };
+    const legacy = storyboardDeferredLegacy(review);
+    expect(legacy).toMatchObject({ version: BOOK_STORYBOARD_DEFERRED_LEGACY, findingCount: 2,
+      findings: [{ scope: 'book', verdict: 'uncertain' }, { scope: 'page', pageNumber: 4, verdict: 'contradiction' }] });
+    const html = renderToStaticMarkup(createElement(StoryboardDeferredSection, { deferred: legacy }));
+    expect(html).toContain('הספר נשמר לפני שנוספה רשומת לוח האיורים');
+    expect(html).toContain('Page four contradiction.');
+    expect(html).not.toContain('התיקון האוטומטי');
+    // A saved review that supports every check is clean (none); one without the review shape throws (read as unavailable).
+    expect(storyboardDeferredLegacy({ bookChecks: [check('supported', 'ok')], frames: [] })).toBeUndefined();
+    expect(() => storyboardDeferredLegacy({ frames: 'no' })).toThrow();
   });
 });

@@ -473,9 +473,11 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     if(authority.storyboardBindingPolicy)assertEngineRestoredBinding(runtime,snapshot,prepared,initial.book,appearance,book);
     else if(prepared.bindingParent!==undefined)engineSiteFail('engine_binding_policy_required');
     if (book.sourceDigest !== prepared.sourceDigest || book.storyboardDigest !== prepared.storyboardDigest) engineSiteFail('engine_prepared_source_changed');
-    if (runtime.checkpoint.phase === 'story' || runtime.checkpoint.phase === 'native') {
+    if (runtime.checkpoint.phase === 'story' || runtime.checkpoint.phase === 'native' || runtime.checkpoint.phase === 'materialize') {
       // book-record-continue/v1: the held storyboard this book is drawn from is saved for the finished-book operator view (derived from
-      // the restored board and its saved review; deterministic, so a resume saves the identical record).
+      // the restored board and its saved review; deterministic, so a resume saves the identical record). Materialize too: an order that
+      // passed native before this record existed gets it on its next run (Codex HOLD 513D3BD7); older finished books read the legacy
+      // view from prepared_source (book-deferred-findings readBookStoryboardDeferred).
       const acceptance = authority.bookContinuationPolicy === BOOK_RECORD_CONTINUE_V1 ? bookContinuationStoryboardAcceptance(book, prepared.review) : undefined;
       if (acceptance) await runtime.save(STORYBOARD_DEFERRED_OUTPUT, storyboardDeferredRecord(acceptance,
         prepared.bindingParent !== undefined && prepared.childBindingParent === undefined &&
