@@ -48,7 +48,7 @@ import { QA_FRAME_SWEEP_COMPLETE } from './qa-frame-sweep-policy';
 import { QA_FRAME_REPAIR_COMPLETE } from './qa-frame-repair-policy';
 import { activateQaFrameRepair, configuredQaFrameRepairGrant, qaFrameRepairParentMatches } from './qa-frame-repair-continuation';
 import { readQaFrameRepairRecord } from './qa-frame-repair-record';
-import { readBookDeferredFindings } from './book-deferred-findings';
+import { readBookDeferredFindings, readBookStoryboardDeferred } from './book-deferred-findings';
 const continuationActions = {
   continue_story: activateEngineStoryContinuation, continue_cover: activateEngineCoverContinuation,
   continue_appearance: activateEngineAppearanceContinuation,
@@ -211,7 +211,8 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
     const readiness = await ports.db.bookReadiness.findUnique({ where: { orderId_scope: { orderId, scope: ENGINE_BOOK_SCOPE } } });
     const deferredFindings = await readBookDeferredFindings(ports.db, ports.storage(), orderId, context.checkpoint,
       new Map(context.book.pages.map(p => [p.pageNumber, p.image.sha256])));
-    return NextResponse.json({ kind:'book',paymentCases,orderId, bookSha256: context.bookSha256, policy, policySha256: policyDigest(policy), deferredFindings,
+    const storyboardDeferred = await readBookStoryboardDeferred(ports.db, ports.storage(), orderId, context.checkpoint);
+    return NextResponse.json({ kind:'book',paymentCases,orderId, bookSha256: context.bookSha256, policy, policySha256: policyDigest(policy), deferredFindings, storyboardDeferred,
       previousDecisionSha256: previous ? operatorDecisionDigest(previous) : null, history,
       readiness: readiness?.status ?? 'pending', holdReason: context.order.deliveryHoldReason,
       previewUrl: `/personal/book/${encodeURIComponent(orderId)}?preview=1`,

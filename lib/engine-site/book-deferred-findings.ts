@@ -5,6 +5,8 @@ import { NATIVE_RESIDUAL_REPORT, PAGE_DELIVERY_LADDER, RESIDUAL_REPORT_PAGE_CAP 
 import type { parseEngineCheckpoint } from './durable-worker';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
+import { BOOK_RECORD_CONTINUE_V1 } from '@/lib/personal-wizard/book-continue-policy';
+import { STORYBOARD_DEFERRED_OUTPUT, storyboardDeferredSchema, type StoryboardDeferredRecord } from './storyboard-deferred-record';
 
 type Checkpoint = ReturnType<typeof parseEngineCheckpoint>;
 
@@ -50,6 +52,29 @@ export async function readBookDeferredFindings(db: PrismaClient, storage: Engine
         asset.kind !== 'receipt' || asset.contentType !== 'application/json') return { version: 'unavailable' };
     return bookDeferredFindingsFrom(JSON.parse((await readEnginePrivateBytes(storage, asset)).toString('utf8')), deliveredImages);
   } catch { return { version: 'unavailable' }; }
+}
+
+export type BookStoryboardDeferred = StoryboardDeferredRecord | { version: 'none' } | { version: 'unavailable' };
+/**
+ * book-storyboard-deferred/v1: the held storyboard a book-record-continue/v1 book was drawn from (STORYBOARD_DEFERRED_OUTPUT), for the
+ * finished-book operator view. Absent under the policy means the storyboard passed its review; a record that does not parse, or one bound
+ * to another order, is unavailable, never shown as a clean storyboard.
+ */
+export async function readBookStoryboardDeferred(db: PrismaClient, storage: EnginePrivateStorage, orderId: string,
+  checkpoint: Checkpoint): Promise<BookStoryboardDeferred> {
+  if (checkpoint.authority.bookContinuationPolicy !== BOOK_RECORD_CONTINUE_V1) return { version: 'none' };
+  const id = checkpoint.outputs[STORYBOARD_DEFERRED_OUTPUT];
+  if (!id) return { version: 'none' };
+  try {
+    const asset = await loadEnginePrivateAsset(db, id);
+    if (asset.orderId !== orderId || asset.ownerId !== checkpoint.ownerId || asset.draftId !== checkpoint.draftId ||
+        asset.kind !== 'receipt' || asset.contentType !== 'application/json') return { version: 'unavailable' };
+    return bookStoryboardDeferredFrom(JSON.parse((await readEnginePrivateBytes(storage, asset)).toString('utf8')));
+  } catch { return { version: 'unavailable' }; }
+}
+export function bookStoryboardDeferredFrom(raw: unknown): BookStoryboardDeferred {
+  const parsed = storyboardDeferredSchema.safeParse(raw);
+  return parsed.success ? parsed.data : { version: 'unavailable' };
 }
 
 /** The pure read of an order's saved residual report against the images its book delivers (null: the ladder carried nothing). */

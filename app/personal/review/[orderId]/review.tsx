@@ -4,7 +4,7 @@ import type { QaStoryboardIssue, QaStoryboardReview } from '@/lib/engine-site/qa
 import type { QaStoryReading } from '@/lib/engine-site/qa-story-readings';
 import type { SavedPageHold } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import type { FrameSweepRow } from '@/lib/personal-wizard/frame-review-sweep';
-import type { BookDeferredFindings } from '@/lib/engine-site/book-deferred-findings';
+import type { BookDeferredFindings, BookStoryboardDeferred } from '@/lib/engine-site/book-deferred-findings';
 const storyReviewTitle = 'ביקורת הטקסט עצרה את הספר';
 const qualityHoldCopy: Partial<Record<string, { title: string; reason: string; reviewsExpected?: true }>> = {
   engine_story_preparation_refused: {
@@ -57,7 +57,22 @@ export function PaymentNoticeList({cases,dismiss,disabled}:{cases:PaymentCase[];
 type BookReview = { kind?: 'book'; paymentCases?:PaymentCase[]; bookSha256: string; previousDecisionSha256: string | null; policySha256: string;
   policy: { mode: 'required' | 'off' }; readiness: string; holdReason: string | null; previewUrl: string; pdfUrl: string;
   history: { actorId: string; decidedAt: string; decision: string; bookSha256: string; reason: string }[];
-  deferredFindings?: BookDeferredFindings };
+  deferredFindings?: BookDeferredFindings; storyboardDeferred?: BookStoryboardDeferred };
+/** book-storyboard-deferred/v1: the held storyboard the finished book was drawn from (operator-only reviewer notes). */
+export function StoryboardDeferredSection({ deferred }: { deferred?: BookStoryboardDeferred }) {
+  if (!deferred || deferred.version === 'none') return null;
+  if (deferred.version === 'unavailable') return <section aria-label="לוח האיורים"><h2>לוח האיורים</h2>
+    <p>רשומת לוח האיורים קיימת אך לא נקראה. אין לראות בכך אישור שלוח האיורים עבר ביקורת.</p></section>;
+  return <section aria-label="לוח האיורים"><h2>לוח האיורים</h2>
+    <p>הספר צויר מלוח איורים שלא עבר את הביקורת שלו, לפי כלל ההמשך. הממצאים נשמרו בצד לטיפול אחרי שהספר קיים.</p>
+    {deferred.boundRepairRefused && <p>התיקון האוטומטי של לוח האיורים נדחה, ולכן נשמר הלוח כפי שנבדק.</p>}
+    <ul>{deferred.findings.map((finding, i) => <li key={i}>
+      {finding.scope === 'book' ? 'כל הספר' : finding.pageNumber === 0 ? 'כריכה' : 'עמוד ' + finding.pageNumber}
+      {' · '}{finding.verdict === 'contradiction' ? 'סתירה' : 'אי־ודאות'}{' · '}<bdi>{finding.observation}</bdi>
+      {' '}<small>({finding.category})</small></li>)}</ul>
+    {deferred.findingCount > deferred.findings.length && <p>מוצגים {deferred.findings.length} מתוך {deferred.findingCount} ממצאים.</p>}
+  </section>;
+}
 const deliveryReasonLabels: Record<string, string> = {
   edit_exhausted: 'נמסר אחרי שניסיונות התיקון נוצלו', protected_finding: 'נמסר עם ממצא שהביקורת סימנה',
   identity: 'נמסר עם ממצא בדמיון לילד', no_confirmed_defect: 'נמסר בלי פגם מאומת', unusable_evidence: 'נמסר כשראיות הביקורת לא היו שמישות',
@@ -368,6 +383,7 @@ export function PersonalBookReview({ orderId }: { orderId: string }) {
       <p>מצב קבלה: {data.readiness}. מצב אישור המפעיל: {data.policy.mode === 'required' ? 'נדרש' : 'כבוי'}. {data.holdReason}</p>
       <p><a href={data.previewUrl} target="_blank" rel="noreferrer">לקריאה ולהאזנה בתצוגת מפעיל</a>{' · '}<a href={data.pdfUrl} target="_blank" rel="noreferrer">לבדיקת ה־PDF</a></p>
       <p>האישור נקשר לבתים של גרסת הספר: <code>{data.bookSha256}</code></p>
+      <StoryboardDeferredSection deferred={data.storyboardDeferred} />
       <DeferredFindingsList findings={data.deferredFindings} />
       <label>סיבת ההחלטה <textarea value={reason} onChange={e => setReason(e.target.value)} maxLength={500} rows={3} /></label>
       <p><button disabled={busy || !reason.trim()} onClick={() => void act('approve')}>אישור למסירה בכפוף לקבלה האוטומטית</button>{' '}

@@ -43,7 +43,8 @@ import { READER_PORTRAIT_FRAMING_VERSION } from '@/lib/storybook-scene-framing';
 import { canonicalHash } from '@/lib/canonical-json';
 import { ENGINE_SITE_LAUNCH_OFFER } from './offer-definition';
 import { ENGINE_SAVED_PAGE_HELD, ENGINE_STORYBOARD_HELD, ENGINE_STORYBOARD_PREPARATION_REFUSED, EngineSiteError, engineSiteFail } from './contract';
-import { engineErrorChain } from './failure-diagnosis';
+import { engineErrorChain, trustedIdentifier } from './failure-diagnosis';
+import { STORYBOARD_DEFERRED_OUTPUT, storyboardDeferredRecord } from './storyboard-deferred-record';
 import { createNativeReviewCaller } from './native-page-review';
 import { FRAME_REVIEW_HOLD_OUTPUT } from './frame-review-materiality';
 import { FRAME_SWEEP_REVIEW_RULES, frameSweepRowsSchema } from '@/lib/personal-wizard/frame-review-sweep';
@@ -89,14 +90,22 @@ function continueOrHold(runtime: EngineRuntime, stage: string, status: string) {
   if (runtime.checkpoint.authority.bookContinuationPolicy !== BOOK_RECORD_CONTINUE_V1) engineSiteFail(ENGINE_STORYBOARD_HELD);
   logDeferredFindings(runtime.checkpoint.authority.orderId, stage, [ENGINE_STORYBOARD_HELD + ':' + status]);
 }
-/** The error codes of a refusal, outermost first (strings only; never messages or payloads). */
+/**
+ * The trusted constant identifiers of a refusal's chain, outermost first (failure-diagnosis trustedIdentifier: engine codes, the
+ * storyboard/story compiler families and fixed library codes). Any other code or message is dropped, never redacted or kept.
+ */
 export function boundRepairRefusalCodes(error: unknown): string[] {
-  return engineErrorChain(error).flatMap(e => e && typeof e === 'object' && 'code' in e && typeof (e as { code: unknown }).code === 'string'
-    ? [(e as { code: string }).code] : e instanceof Error && /^[a-z0-9_]+$/.test(e.message) ? [e.message] : []);
+  return engineErrorChain(error).flatMap(e => { const code = trustedIdentifier(e); return code ? [code] : []; });
 }
 /**
- * book-record-continue/v1: a bound repair whose answer the storyboard engine REFUSED (engine_storyboard_preparation_refused) continues with
- * the held bound board. Not an abort, not an infrastructure or worker failure (those resume or stop as before), and never without the policy.
+ * book-record-continue/v1: the one bound repair of a held bound board is REFUSED by the storyboard compiler, so the book continues with
+ * the held bound board exactly as reviewed. engine_storyboard_preparation_refused (failure-policy engineRefusalOutsideCalls) is raised only
+ * for a storyboard-family compiler refusal outside any call, on a live signal, with no engine code or control flow in its chain. That is
+ * deliberately EITHER side of the planner call: a refused answer (e.g. personal_storyboard_bound_repair_scope, the repair call spent) or a
+ * refused repair input (e.g. personal_storyboard_repair_unbound_finding: the held review cites what the bound repair may not change, such
+ * as the pinned child, so no planner is bought). Both are the same deterministic content refusal of the same held board; continuing with
+ * that board is exactly what the policy does when no bound repair exists. Aborts, budget/ledger/fence refusals, parent/child guards and
+ * infrastructure faults carry other codes and stop or resume as before; without the policy nothing changes.
  */
 export function boundRepairRefusalContinues(authority: EngineOrderAuthority, error: unknown) {
   return authority.bookContinuationPolicy === BOOK_RECORD_CONTINUE_V1 && error instanceof EngineSiteError &&
@@ -427,8 +436,9 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
             bindingDeparture={record:departed.departure,heldReview:departed.heldReview};
             final={diagnostic:departed.diagnostic,draft:departed.draft,bindingParent:departed.bindingParent};
           }else if(boundRepairRefusalContinues(authority,error)){
-            // book-record-continue/v1 (12/09 order cmxgm2hpd): the one bound repair's answer was refused (e.g. it changed what its findings
-            // did not name). The held bound board stays exactly as reviewed; the refusal and that review are the deferred findings.
+            // book-record-continue/v1 (12/09 order cmxgm2hpd): the one bound repair was refused by the storyboard compiler (its answer
+            // changed what its findings did not name, or its input could not be built). The held bound board stays exactly as reviewed;
+            // the refusal and that review are the deferred findings (STORYBOARD_DEFERRED_OUTPUT below).
             logDeferredFindings(authority.orderId,'storyboard_bound_repair',boundRepairRefusalCodes(error));
           }else throw error;
         }
@@ -463,6 +473,17 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
     if(authority.storyboardBindingPolicy)assertEngineRestoredBinding(runtime,snapshot,prepared,initial.book,appearance,book);
     else if(prepared.bindingParent!==undefined)engineSiteFail('engine_binding_policy_required');
     if (book.sourceDigest !== prepared.sourceDigest || book.storyboardDigest !== prepared.storyboardDigest) engineSiteFail('engine_prepared_source_changed');
+    if (runtime.checkpoint.phase === 'story' || runtime.checkpoint.phase === 'native') {
+      // book-record-continue/v1: the held storyboard this book is drawn from is saved for the finished-book operator view (derived from
+      // the restored board and its saved review; deterministic, so a resume saves the identical record).
+      const acceptance = authority.bookContinuationPolicy === BOOK_RECORD_CONTINUE_V1 ? bookContinuationStoryboardAcceptance(book, prepared.review) : undefined;
+      if (acceptance) await runtime.save(STORYBOARD_DEFERRED_OUTPUT, storyboardDeferredRecord(acceptance,
+        prepared.bindingParent !== undefined && prepared.childBindingParent === undefined &&
+        prepared.bindingRepair === undefined && prepared.bindingDeparture === undefined &&
+        !!authority.storyboardBindingPolicy && engineBoundRepairAvailable(authority)));
+      // prepared_source and the phase are two writes: a worker stopped between them resumes here with the verified saved source.
+      if (runtime.checkpoint.phase === 'story') await runtime.advance('native');
+    }
     const texts = prepared.source.manuscript.pages.map((p: { text: string }) => p.text);
     if (runtime.checkpoint.phase === 'native') {
       const designs = auditionSheetDesigns(book, texts), sheets = {} as Record<'entities' | 'locations', SavedSheet>;
