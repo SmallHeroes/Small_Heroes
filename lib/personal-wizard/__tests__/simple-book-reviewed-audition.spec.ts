@@ -4337,6 +4337,43 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         expect(old.drawn).toContain('page_2_1');
       });
 
+      it('rebuilds the saved native prefix with a failed optional recheck before requesting page 3', async () => {
+        const { input } = await proofInput(within, BOOK);
+        const sealed = new Map<string, unknown>();
+        const boundary = new ReviewedAuditionError('audition_cancelled');
+        const paidBeforeStop = new Set<string>();
+        for (const replay of [false, true]) {
+          const checked: string[] = [];
+          await expect(runNativeBookFrames({ ...input, ...evidenceOptions,
+            judge: async (...args) => {
+              const step = args[0];
+              if (step === 'page_2_0_qa2') throw new ReviewedAuditionError(AUDITION_PIXEL_OUTPUT_LIMIT);
+              const review = await input.judge(...args);
+              return step === 'page_2_0_qa' ? findingReply(review, 'uncertain') : review;
+            },
+            save: async (name, value) => {
+              if (!/^page_[0-2]$/.test(name)) return;
+              if (replay) expect(value).toEqual(sealed.get(name));
+              else sealed.set(name, value);
+              checked.push(name);
+            },
+            render: async (...args) => {
+              const step = args[0];
+              if (step === 'page_3_0') {
+                expect(checked).toEqual(['page_0', 'page_1', 'page_2']);
+                throw boundary;
+              }
+              if (replay) expect(paidBeforeStop.has(step)).toBe(true);
+              else paidBeforeStop.add(step);
+              return input.render(...args);
+            },
+          })).rejects.toBe(boundary);
+        }
+        expect([...paidBeforeStop]).toEqual(['page_0_0', 'page_1_0', 'page_2_0']);
+        expect((sealed.get('page_2') as SavedPage).chosen.reviewReask)
+          .toMatchObject({ firstError: 'audition_review_uncertain', recoveryError: AUDITION_PIXEL_OUTPUT_LIMIT });
+      });
+
       it('a confirmed story defect still gets its one edit (only doubt changed)', async () => {
         const y = await run(story, evidenceOptions);
         expect(y.drawn).toEqual(['page_0_0', 'page_1_0', 'page_2_0', 'page_2_1', ...rest]);

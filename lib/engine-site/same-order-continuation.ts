@@ -134,9 +134,10 @@ export async function activateEngineSameOrderContinuation(db: PrismaClient, stor
   assertEnginePolicyCurrent(planned);
   const recheck = grant.settledPageRecheck ? await verifyHeldPageRecheck(db, storage, held, grant.settledPageRecheck) : undefined;
   // The registered parent's ledger stays intact. The planned chain can reconcile only its named, verified settlement.
-  const meter = await inspectEngineOrderMeter(db, held.authority, { departureChain: planned.sameOrderContinuations });
+  const meter = await inspectEngineOrderMeter(db, held.authority, { departureChain: planned.sameOrderContinuations, activationRecheck: recheck });
   const unknown = grant.dispatchUnknown;
-  if (meter.blocked || meter.failedCalls !== (grant.boundDeparture || recheck ? 1 : 0) || meter.pendingCalls || meter.unknownCalls ||
+  if (meter.blocked || meter.failedCalls - meter.settledPageRecheckFailures !== (grant.boundDeparture ? 1 : 0) ||
+      (recheck && meter.settledPageRecheckFailures === 0) || meter.pendingCalls || meter.unknownCalls ||
       meter.logicalCalls !== grant.parentSteps.length + (unknown ? 1 : 0) || meter.accountedMicroUsd >= policy.maximumMicroUsd)
     engineSiteFail('engine_same_order_continuation_budget');
 

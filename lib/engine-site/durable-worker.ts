@@ -26,8 +26,9 @@ import { ENGINE_DISPATCH_UNKNOWN_CHANGED, ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE,
   type DispatchUnknownRecord } from './same-order-continuation-policy';
 import { qaFrameRepairRebasedAuthorityMatches } from './qa-frame-repair-record';
 import { QA_FRAME_SWEEP_REVIEW_FILTERED, qaFrameSweepFilteredResponse, qaFrameSweepFirstReview } from './qa-frame-sweep-policy';
-import { nativePageRecheckStep, settledPageRecheckSchema, type SettledPageRecheck } from './settled-page-recheck-policy';
-import { matchesSettledPageRecheckReceipt, pageRechecksRetainedByFrame, savedPageRecheck } from './settled-page-recheck';
+import { nativePageRecheckStep, settledPageRecheckSchema } from './settled-page-recheck-policy';
+import { matchesRetainedPageReview, matchesSettledPageRecheckReceipt, nativePageReviewBinding, pageRechecksRetainedByFrame,
+  savedPageRecheck } from './settled-page-recheck';
 import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
 
 const logger = createLogger({ subsystem: 'engine-site-worker' });
@@ -141,12 +142,6 @@ export function engineUnusableResult(code: 'engine_worker_provider_result_unusab
   if (narrationTransient) return Object.assign(error, { cause: new EngineSiteError(ENGINE_NARRATION_TRANSIENT) });
   if (sweepReviewFiltered) return Object.assign(error, { cause: new EngineSiteError(QA_FRAME_SWEEP_REVIEW_FILTERED) });
   return result.responsesOutputLimit ? Object.assign(error, { cause: new EngineSiteError(ENGINE_RESPONSES_OUTPUT_LIMIT) }) : error;
-}
-
-/** Reproduce the exact provider error the finalized page kept in its diagnostic. */
-export function engineSavedPageRecheckError(proof: SettledPageRecheck, result: EngineProviderResult) {
-  return engineUnusableResult(proof.recoveryError === 'engine_worker_provider_result_unusable'
-    ? 'engine_worker_provider_result_unusable' : 'engine_worker_saved_result_unusable', result);
 }
 
 /**
@@ -352,12 +347,26 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       }
       const assetId = existing ?? await privateJson(value);
       let addedRecheck = false;
-      for (const { proof } of pageRechecksRetainedByFrame(checkpoint, name, value, assetId)) {
+      for (const { proof, attempt, contextSha } of pageRechecksRetainedByFrame(checkpoint, name, value, assetId)) {
         const prior = checkpoint.settledPageRechecks?.[proof.step];
         if (prior && valueHash(prior) !== valueHash(proof)) engineSiteFail('engine_settled_page_recheck_evidence_changed');
         if (prior) continue;
         const recorded = await readEngineCallResult(db, authority, proof.step);
         if (!recorded || recorded.completed || !matchesSettledPageRecheckReceipt(proof, recorded, await readJson(proof.resultAssetId))) continue;
+        const original = proof.step.slice(0, -1), identity = proof.step.replace(/_qa2$/, '_identity');
+        const readBinding = async (step: string) => {
+          const call = checkpoint.calls[step];
+          if (!call?.settled) return;
+          const request = await readJson(call.requestAssetId);
+          if (request.authoritySha256 !== engineCallAuthorityDigest(authority, step) || request.call?.step !== step ||
+              request.call.wireSha256 !== call.wireSha256 || valueHash(request.wire) !== call.wireSha256) return;
+          return nativePageReviewBinding(request.wire);
+        };
+        const [first, repeat, primary, measured] = await Promise.all([
+          readBinding(original), readBinding(proof.step), runtime.result(original), runtime.result(identity),
+        ]);
+        if (!matchesRetainedPageReview(attempt, contextSha, first, repeat, primary, measured))
+          engineSiteFail('engine_settled_page_recheck_evidence_changed');
         (checkpoint.settledPageRechecks ??= {})[proof.step] = proof;
         addedRecheck = true;
       }
@@ -412,7 +421,7 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
           const recorded = await readEngineCallResult(db, authority, step);
           const saved = await readJson(recheck.resultAssetId);
           if (!recorded || !matchesSettledPageRecheckReceipt(recheck, recorded, saved)) engineSiteFail(changed);
-          throw engineSavedPageRecheckError(recheck, saved.result);
+          throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result);
         }
         // storyboard-terminal-departure/v1: the ONE spent bound repair a chain record names (its exact wire) replays as its own saved output
         // cut, verified from its settlement and receipt; it is never re-bought. Every other carried failure keeps the history stop.
@@ -446,7 +455,7 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
           const recheck = savedPageRecheck(checkpoint, step);
           if (recheck) {
             if (!matchesSettledPageRecheckReceipt(recheck, settlement, saved)) engineSiteFail('engine_settled_page_recheck_evidence_changed');
-            throw engineSavedPageRecheckError(recheck, saved.result);
+            throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result);
           }
           throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result,
             !!replayed.narrationTransientFailure, !!replayed.sweepReviewFiltered);

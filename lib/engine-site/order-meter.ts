@@ -39,7 +39,7 @@ import { qaFrameSweepAllowsStep, qaFrameSweepFirstReview, qaFrameSweepKey } from
 import { readQaFrameSweepRecord } from './qa-frame-sweep-record';
 import { qaFrameRepairAllowsStep, qaFrameRepairKey } from './qa-frame-repair-policy';
 import { readQaFrameRepairRecord } from './qa-frame-repair-record';
-import { nativePageRecheckStep, pageRecheckMatchesCheckpoint, settledPageRecheckSchema } from './settled-page-recheck-policy';
+import { nativePageRecheckStep, pageRecheckMatchesCheckpoint, settledPageRecheckSchema, type SettledPageRecheck } from './settled-page-recheck-policy';
 
 const KINDS = {
   authority: 'engine_site_authority_v1', claim: 'engine_site_call_claim_v1', result: 'engine_site_call_result_v1',
@@ -282,9 +282,16 @@ const add = (left: number, right: number) => {
   return sum;
 };
 
+type PlannedContinuationMeter = {
+  departureChain: EngineOrderAuthority['sameOrderContinuations'];
+  /** Supplied only after the held page and its private receipts have been validated. */
+  activationRecheck?: SettledPageRecheck;
+};
+
 async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey?: string, nextCall?: EngineCall,
-  departureChain: EngineOrderAuthority['sameOrderContinuations'] = authority.sameOrderContinuations) {
+  plannedContinuation?: PlannedContinuationMeter) {
   await requireAuthority(tx, authority);
+  const departureChain = plannedContinuation?.departureChain ?? authority.sameOrderContinuations;
   const rows = await tx.atomicOperationReceipt.findMany({
     where: { orderId: authority.orderId, kind: { in: [KINDS.claim, KINDS.result] } },
     select: { operationKey: true, kind: true, payloadHash: true, result: true },
@@ -347,6 +354,7 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   if (failedRechecks.length) {
     const job = await tx.generationJob.findUnique({ where: { orderId: authority.orderId }, select: { pipelineCache: true } });
     const cache = z.object({ engineSite: z.object({ authority: engineOrderAuthoritySchema,
+      phase: z.string(),
       calls: z.record(z.object({ settled: z.boolean(), wireSha256: digestSchema, resultAssetId: z.string().uuid().optional() })),
       outputs: z.record(z.string().uuid()), settledPageRechecks: z.record(settledPageRecheckSchema).optional() }) }).safeParse(job?.pipelineCache);
     if (cache.success && authorityDigest(cache.data.engineSite.authority) === authorityDigest(authority)) {
@@ -356,12 +364,20 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
         return r?.completed === true && r.estimatedMicroUsd !== null && !!r.privateResultAssetId &&
           call?.settled === true && call.resultAssetId === r.privateResultAssetId && call.wireSha256 === r.wireSha256;
       };
+      const proposedChain = plannedContinuation?.departureChain;
+      const planned = proposedChain?.[proposedChain.length - 1];
+      const bound = planned?.settledPageRecheck, verified = plannedContinuation?.activationRecheck;
+      const prospective = checkpoint.phase === 'operator' && planned?.generation === (newest?.generation ?? 0) + 1 &&
+        planned.parentAuthoritySha256 === authorityDigest(authority) && bound && verified &&
+        bound.step === verified.step && bound.pageAssetId === verified.pageAssetId &&
+        bound.wireSha256 === verified.wireSha256 && bound.resultAssetId === verified.resultAssetId
+        ? verified : undefined;
       for (const r of failedRechecks) {
-        // Only same-order activation supplies a planned chain. Its held private receipts have already been verified.
-        const grant = departureChain?.find(b => b.settledPageRecheck?.step === r.step)?.settledPageRecheck;
-        const proof = checkpoint.settledPageRechecks?.[r.step] ?? (departureChain !== authority.sameOrderContinuations ? grant : undefined);
+        const grant = authority.sameOrderContinuations?.find(b => b.settledPageRecheck?.step === r.step)?.settledPageRecheck;
+        const proof = checkpoint.settledPageRechecks?.[r.step] ?? (prospective?.step === r.step ? prospective : undefined);
         if (proof?.step === r.step && proof.resultAssetId === r.privateResultAssetId && proof.wireSha256 === r.wireSha256 &&
-            (!grant || grant.pageAssetId === proof.pageAssetId) && pageRecheckMatchesCheckpoint(checkpoint, proof) &&
+            (!grant || grant.pageAssetId === proof.pageAssetId && grant.wireSha256 === proof.wireSha256 && grant.resultAssetId === proof.resultAssetId) &&
+            pageRecheckMatchesCheckpoint(checkpoint, proof) &&
             completed(r.step.slice(0, -1)) && completed(r.step.replace(/_qa2$/, '_identity')) &&
             !r.pageReviewOutputLimit && !r.comparisonOutputLimit && !r.sweepReviewFiltered && !r.narrationTransientFailure)
           settledRechecks.add(r.step);
@@ -488,18 +504,20 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   const blocked = pendingCalls > 0 || unknownCalls > 0 || failedCalls > coveredFailures || overReservedCalls > 0 ||
     accountedMicroUsd > authority.budget.maximumMicroUsd || claims.size > authority.budget.maximumCalls;
   return { results, claims, accountedMicroUsd, knownEstimateMicroUsd, pendingCalls, unknownCalls, failedCalls, overReservedCalls,
-    nativeReviewReasks: [...claims.keys()].filter(isNativeReviewReask).length,
+    settledPageRecheckFailures: settledRechecks.size, nativeReviewReasks: [...claims.keys()].filter(isNativeReviewReask).length,
     logicalCalls: claims.size, blocked, kind: 'estimate_not_invoice' as const };
 }
 
 /** All inspection remains order-scoped and under the same lock as reservations. */
-/** `departureChain`: only the same-order activation passes its PLANNED successor's chain, to ask whether exactly its record would cover a
- * spent, output-cut bound repair (the registered parent authority still anchors every other check); absent, the authority's own chain. */
-export async function inspectEngineOrderMeter(db: PrismaClient, input: EngineOrderAuthority,
-  options?: { departureChain: EngineOrderAuthority['sameOrderContinuations'] }) {
+/** Only same-order activation supplies a prospective continuation. The registered parent's ledger stays authoritative. */
+export async function inspectEngineOrderMeter(db: PrismaClient, input: EngineOrderAuthority, options?: PlannedContinuationMeter) {
   const authority = engineOrderAuthoritySchema.parse(input);
-  return db.$transaction(async tx => { await lockOrder(tx, authority.orderId);
-    const { nativeReviewReasks: _count, results: _results, claims: _claims, ...visible } = await snapshot(tx, authority, undefined, undefined, options ? options.departureChain : authority.sameOrderContinuations); return visible; });
+  return db.$transaction(async tx => {
+    await lockOrder(tx, authority.orderId);
+    const { nativeReviewReasks: _count, results: _results, claims: _claims, ...visible } =
+      await snapshot(tx, authority, undefined, undefined, options);
+    return visible;
+  });
 }
 
 /** A sealed-book audit uses one validated ledger snapshot instead of locking the order for every saved result. */

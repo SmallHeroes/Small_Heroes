@@ -12,7 +12,7 @@ export const settledPageRecheckBindingSchema = z.object({
 export type SettledPageRecheckBinding = z.infer<typeof settledPageRecheckBindingSchema>;
 
 export const settledPageRecheckSchema = settledPageRecheckBindingSchema.extend({
-  recoveryError: z.enum(['engine_worker_provider_result_unusable', 'engine_worker_saved_result_unusable', AUDITION_PIXEL_OUTPUT_LIMIT]),
+  recoveryError: z.literal(AUDITION_PIXEL_OUTPUT_LIMIT),
 }).strict();
 export type SettledPageRecheck = z.infer<typeof settledPageRecheckSchema>;
 

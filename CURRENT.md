@@ -3,9 +3,9 @@
 ## 2026-12-11 — Optional page review settlement and protected QA recovery
 
 - Ido’s QA order parked before dispatching page 3. The visible attempts report confirms page 2 retained its original illustration, passed child identity at 1.00 against 0.70, and passed safety and anatomy. The ledger contains 32 settled calls, including the unusable optional review for page 2 at 177,046 µUSD, with an estimated total of 2,220,988 µUSD.
-- The durable worker records the exact failed optional recheck alongside an ordinarily deliverable page. The meter reconciles the failure only with the finalized page, its successful primary review and identity records, and the bound settled recheck. The ledger still counts the call and its charge. Archive admission replays the authentic failure and compares the resulting page against its saved result.
+- The durable worker records a known output cutoff on an optional recheck alongside an ordinarily deliverable page. The meter reconciles the failure only with the finalized page, its successful primary review and identity records, and the bound settled recheck. The ledger still counts the call and its charge. Archive admission replays the authentic failure and compares the resulting page against its saved result.
 - The existing protected QA same-order action verifies the retired worker’s private page and receipts, carries the original order and exact budget, and drops the old preparation record only for the next unclaimed drawing. The successor replays the saved prefix before it can dispatch a new page call.
-- Provider-free regressions cover the normal and held workers, mismatched proof, invariance of the ledger, idempotent activation, and exactly one dispatch of the first new slot. This local change is pending independent review and protected QA execution.
+- Provider-free regressions cover the normal and held workers, byte-for-byte replay in the native page loop, mismatched proof, invariance of the ledger, idempotent activation, exactly one dispatch of the first new slot and a later generation with an already accounted recheck. This local change is pending independent review and protected QA execution.
 
 ## 2026-12-08 — The book records its blockers and continues (`book-record-continue/v1`, QA only)
 

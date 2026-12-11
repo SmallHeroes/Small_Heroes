@@ -6,7 +6,7 @@ import { handleEngineOperator, type EngineOperatorPorts } from '../operator-http
 import { PersonalBookReview } from '@/app/personal/review/[orderId]/review';
 import { engineQualityHoldDomain } from '../contract';
 import { QUALITY_CATEGORIES } from '@/lib/local-preview-quality';
-import { PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
+import { AUDITION_PIXEL_OUTPUT_LIMIT, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 
 const queue = vi.hoisted(() => ({ send: vi.fn(async () => {}) }));
 vi.mock('../qa-queue', () => ({ enqueueEngineQaOrder: queue.send }));
@@ -25,6 +25,7 @@ import { authorityDigest } from '../contract';
 import { prepareEngineStorySource } from '../story-preparation';
 import { engineCallAuthorityDigest as engineCallAuthorityDigestOf, inspectEngineOrderMeter, readEngineCallResult, recordEngineCallPending, reserveEngineCall } from '../order-meter';
 import { canonicalHash } from '@/lib/canonical-json';
+import { persistEnginePrivateAsset } from '../private-assets';
 import { confirmEngineQaFakePayment, matchesEngineQaQueuePayment } from '../qa-fake-payment';
 import { storyContinuationLedgerPin } from '../story-continuation-record';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
@@ -40,6 +41,7 @@ import { STORYBOARD_CONTINUATION, STORYBOARD_PARENT_HOLD } from '../storyboard-c
 import { readStoryboardContinuationRecord } from '../storyboard-continuation-record';
 import { prepareEngineResponse } from '../provider-plans';
 import { engineErrorChain } from '../failure-diagnosis';
+import { ENGINE_RESPONSES_OUTPUT_LIMIT } from '../story-comparison-retry-policy';
 import { activateEngineStoryboardRepairContinuation, storyboardRepairHoldMatches } from '../storyboard-repair-continuation';
 import { STORYBOARD_REPAIR_CONTINUATION, STORYBOARD_REPAIR_PARENT_HOLD } from '../storyboard-repair-continuation-policy';
 import { readStoryboardRepairContinuationRecord } from '../storyboard-repair-continuation-record';
@@ -700,7 +702,7 @@ it('activates only the exact settled recheck, replays the existing pages, and st
   const reviewed = { status: 'held', attempt: 0, candidate: { imageName: 'page_2_0.png', imageSha: reviewWire.candidateSha },
     review: originalReview, identity, assessment: { safetyBlocked: false, invalidCitations: 0, findings: [] },
     reviewReask: { firstError: 'audition_review_uncertain', originalReviewSha: canonicalHash(originalReview),
-      recoveryError: 'engine_worker_provider_result_unusable' } };
+      recoveryError: AUDITION_PIXEL_OUTPUT_LIMIT } };
   const page = { pageNumber: 2, contextSha: reviewWire.contextSha, status: 'held', attempts: [reviewed], chosen: reviewed };
   const outputs = { story_author: {}, page_2_0: {}, page_2_0_qa: originalReview, page_2_0_identity: identity, [retry]: null };
   const dispatches: string[] = [];
@@ -714,13 +716,14 @@ it('activates only the exact settled recheck, replays the existing pages, and st
         await assertDispatch();
         dispatches.push(step);
         return { kind: 'completed', result: { raw: { synthetic: true }, output: step in outputs ? outputs[step as keyof typeof outputs] : {},
-          usable: step !== retry, estimatedMicroUsd: step === retry ? 177_046 : 20 } };
+          usable: step !== retry, estimatedMicroUsd: step === retry ? 177_046 : 20,
+          ...(step === retry ? { responsesOutputLimit: true as const } : {}) } };
       } };
   };
   const replay = async (runtime: EngineRuntime, head: boolean) => {
     for (const step of Object.keys(outputs)) {
       if (step !== retry) await runtime.call(plan(runtime, step));
-      else await expect(runtime.call(plan(runtime, step))).rejects.toMatchObject({ code: 'engine_worker_provider_result_unusable' });
+      else await expect(runtime.call(plan(runtime, step))).rejects.toMatchObject({ cause: { code: ENGINE_RESPONSES_OUTPUT_LIMIT } });
     }
     for (const [name, value] of Object.entries(priorPages)) await runtime.save(name, value);
     await runtime.save('native_page_2', page);
@@ -768,6 +771,14 @@ it('activates only the exact settled recheck, replays the existing pages, and st
   expect(active.calls.page_3_0).toBeUndefined();
   expect(active.outputs).toEqual(held.outputs);
   expect(active.authority.budget).toEqual(held.authority.budget);
+  const updateFixture = (cp: typeof active) => s.pg.query('UPDATE "GenerationJob" SET "pipelineCache"=$1::jsonb WHERE "orderId"=$2',
+    [JSON.stringify({ engineSite: cp }), orderId]);
+  await updateFixture({ ...active, settledPageRechecks: undefined });
+  await expect(inspectEngineOrderMeter(s.db, active.authority, {
+    departureChain: structuredClone(active.authority.sameOrderContinuations),
+    activationRecheck: active.settledPageRechecks?.[retry],
+  })).rejects.toThrow('engine_same_order_continuation_parent_ledger_changed');
+  await updateFixture(active);
   expect(storyContinuationLedgerPin(await ledger())).toBe(grant.parentLedgerSha256);
   expect(await inspectEngineOrderMeter(s.db, active.authority)).toMatchObject({ blocked: false, failedCalls: 1, logicalCalls: 5, accountedMicroUsd: 177_126 });
 
@@ -779,7 +790,44 @@ it('activates only the exact settled recheck, replays the existing pages, and st
   expect(progress).toMatchObject({ kind: 'progress', phase: 'native' });
   expect(dispatches).toEqual([...Object.keys(outputs), 'page_3_0']);
   expect((await checkpoint()).outputs).toEqual(held.outputs);
-  expect(await inspectEngineOrderMeter(s.db, active.authority)).toMatchObject({ blocked: false, failedCalls: 1, logicalCalls: 6, accountedMicroUsd: 177_146 });
+  expect(await inspectEngineOrderMeter(s.db, active.authority)).toMatchObject({ blocked: false, failedCalls: 1,
+    settledPageRecheckFailures: 1, logicalCalls: 6, accountedMicroUsd: 177_146 });
+
+  // A later independently parked review can still carry the first settled failed recheck and its debit.
+  const unknown = 'page_3_0_qa', cp = await checkpoint();
+  const sampleRuntime: EngineRuntime = { checkpoint: cp, check() {}, signal: new AbortController().signal,
+    call: async () => { throw Error('fixture_only'); }, result: async () => { throw Error('fixture_only'); },
+    save: async () => {}, load: async () => null, advance: async () => {} };
+  const unknownPlan = plan(sampleRuntime, unknown);
+  const prepared = await persistEnginePrivateAsset(s.db, s.storage, { ownerId: cp.ownerId, draftId: cp.draftId,
+    orderId, kind: 'receipt', contentType: 'application/json' }, Buffer.from(JSON.stringify({
+    authoritySha256: authorityDigest(cp.authority), call: unknownPlan.call, wire: unknownPlan.wire,
+  })));
+  expect((await reserveEngineCall(s.db, { authority: cp.authority, call: unknownPlan.call })).dispatchGranted).toBe(true);
+  cp.calls[unknown] = { requestAssetId: prepared.assetId, wireSha256: unknownPlan.call.wireSha256, preparedBeforeClaim: true,
+    settled: false, polls: 0, deadlineAt: Date.now() + 60_000 };
+  await updateFixture(cp);
+  expect(await invoke(async runtime => {
+    await replay(runtime, true);
+    await runtime.call(plan(runtime, unknown));
+  })).toMatchObject({ kind: 'held', code: 'engine_worker_dispatch_outcome_unknown', operatorParked: true });
+  const again = await checkpoint(), rows = await ledger();
+  const unknownRow = rows.find(r => r.operationKey.endsWith(`/call/${unknown}/claim`))!;
+  const nextPolicy = { ...originalPolicy, sourceRevision: 'c'.repeat(40) };
+  s.deploy(nextPolicy, 'dpl_syntheticNext');
+  vi.stubEnv('ENGINE_SITE_QA_SAME_ORDER_CONTINUATION', JSON.stringify({ ...grant, sourceRevision: nextPolicy.sourceRevision, generation: 2,
+    parentHold: 'engine_worker_dispatch_outcome_unknown', settledPageRecheck: undefined, parentAuthoritySha256: authorityDigest(again.authority),
+    parentCheckpointSha256: canonicalHash(again), parentLedgerSha256: storyContinuationLedgerPin(rows),
+    parentSteps: Object.keys(again.calls).filter(step => step !== unknown).sort(), ownedSteps: ['page_3_0', unknown].sort(),
+    expectedDeliveryFence: (await s.db.order.findUniqueOrThrow({ where: { id: orderId } })).deliveryFenceVersion,
+    dispatchUnknown: { version: 'dispatch-unknown-spent/v1', step: unknown, wireSha256: unknownPlan.call.wireSha256,
+      claimPayloadHash: unknownRow.payloadHash, reserveMicroUsd: unknownPlan.call.maximumMicroUsd, requestAssetId: prepared.assetId },
+  }));
+  expect(await activate()).toMatchObject({ runnable: true });
+  const successor = await checkpoint();
+  expect(await inspectEngineOrderMeter(s.db, successor.authority)).toMatchObject({ blocked: false, failedCalls: 1,
+    settledPageRecheckFailures: 1, logicalCalls: 7, accountedMicroUsd: 177_146 + unknownPlan.call.maximumMicroUsd });
+  expect(dispatches).toEqual([...Object.keys(outputs), 'page_3_0']);
 }, 20_000);
 
 describe('the classified storyboard view for the generic chain, from the server flag to the activation', () => {

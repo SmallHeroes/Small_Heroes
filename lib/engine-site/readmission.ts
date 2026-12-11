@@ -20,7 +20,7 @@ import { HOSTED_ENTITIES_REPAIR_PARENT } from './hosted-entities-policy';
 import { createEngineNativeRecipe } from './native-recipe';
 import { frameReviewModel, nativeReviewReceiptStep } from './frame-review-materiality';
 import { nativePlanningAuthority } from './landmark-review-continuation-record';
-import { engineDispatchUnknownSpent, engineRecordedBoundCut, engineSavedPageRecheckError, engineUnusableResult,
+import { engineDispatchUnknownSpent, engineRecordedBoundCut, engineUnusableResult,
   recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
 import { matchesSettledPageRecheckReceipt, pageRechecksRetainedByFrame, savedPageRecheck } from './settled-page-recheck';
 import { sameOrderBoundDepartureFailedWire, sameOrderDispatchUnknown } from './same-order-continuation-policy';
@@ -165,8 +165,8 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       const answer = await result(plan.call.step);
       const recheck = savedPageRecheck(checkpoint, plan.call.step);
       if (recheck) {
-        if (answer.usable !== false) engineSiteFail('engine_readmission_receipt_changed');
-        throw engineSavedPageRecheckError(recheck, answer);
+        if (answer.usable !== false || answer.responsesOutputLimit !== true) engineSiteFail('engine_readmission_receipt_changed');
+        throw engineUnusableResult('engine_worker_saved_result_unusable', answer);
       }
       // The recorded spent, output-cut bound repair replays as its own saved failure, exactly as the worker does (engineRecordedBoundCut).
       if (engineRecordedBoundCut(checkpoint.authority, plan.call.step, plan.call.wireSha256, answer.usable !== false, answer))

@@ -1,14 +1,15 @@
 import 'server-only';
 import type { PrismaClient } from '@prisma/client';
 import { canonicalHash } from '@/lib/canonical-json';
-import { auditionPageReviewSchemaForContext, type SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audition';
+import type { SavedPage } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { engineSiteFail } from './contract';
 import type { EngineCheckpoint } from './durable-worker';
 import { engineCallAuthorityDigest, readEngineCallResult } from './order-meter';
 import { readQaSettledResult } from './qa-storyboard-reviews';
 import { loadEnginePrivateAsset, readEnginePrivateBytes } from './private-assets';
 import type { EnginePrivateStorage } from './private-storage';
-import { matchesSettledPageRecheckReceipt, pageRechecksRetainedByFrame, type RecheckReceipt } from './settled-page-recheck';
+import { matchesRetainedPageReview, matchesSettledPageRecheckReceipt, nativePageReviewBinding, pageRechecksRetainedByFrame,
+  type RecheckReceipt } from './settled-page-recheck';
 import { nativePageRecheckStep, pageRecheckMatchesCheckpoint, type SettledPageRecheckBinding } from './settled-page-recheck-policy';
 
 const invalidEvidence = () => engineSiteFail('engine_settled_page_recheck_evidence_changed');
@@ -31,11 +32,10 @@ export async function verifyHeldPageRecheck(db: PrismaClient, storage: () => Eng
     const call = checkpoint.calls[step];
     if (!call?.settled) return invalidEvidence();
     const request = await readReceipt(call.requestAssetId);
-    const part = request.wire?.body?.input?.[0]?.content?.find((p: { type?: string }) => p.type === 'input_text');
     if (request.authoritySha256 !== engineCallAuthorityDigest(checkpoint.authority, step) || request.call?.step !== step ||
-        request.call.wireSha256 !== call.wireSha256 || canonicalHash(request.wire) !== call.wireSha256 || typeof part?.text !== 'string')
+        request.call.wireSha256 !== call.wireSha256 || canonicalHash(request.wire) !== call.wireSha256)
       return invalidEvidence();
-    return JSON.parse(part.text) as { candidateSha: string; contextSha: string; context: unknown };
+    return nativePageReviewBinding(request.wire);
   };
   const page = await readReceipt(binding.pageAssetId) as SavedPage;
   const matching = pageRechecksRetainedByFrame(checkpoint, `native_page_${frame}`, page, binding.pageAssetId)
@@ -47,14 +47,8 @@ export async function verifyHeldPageRecheck(db: PrismaClient, storage: () => Eng
     readQaSettledResult(db, storage, orderId, checkpoint, original), readQaSettledResult(db, storage, orderId, checkpoint, identity),
     wireCandidate(original), wireCandidate(binding.step),
   ]);
-  const candidate = attempt.candidate;
-  const wireMatches = (wire: { candidateSha: string; contextSha: string }) =>
-    wire.candidateSha === candidate?.imageSha && wire.contextSha === page.contextSha;
-  const review = auditionPageReviewSchemaForContext(firstWire.context).safeParse(primary?.output);
   if (!settled || !matchesSettledPageRecheckReceipt(proof, settled, saved) ||
-      !primary?.usable || !review.success || canonicalHash(review.data) !== canonicalHash(attempt.review) ||
-      !measured?.usable || canonicalHash(measured.output) !== canonicalHash(attempt.identity) ||
-      !wireMatches(firstWire) || !wireMatches(repeatWire) ||
+      !matchesRetainedPageReview(attempt, page.contextSha, firstWire, repeatWire, primary, measured) ||
       (call.pendingId && (saved.result.raw as { id?: unknown } | null)?.id !== call.pendingId)) return invalidEvidence();
   return proof;
 }

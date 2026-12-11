@@ -18,10 +18,12 @@ import { decideEngineInfrastructure, readEngineInfrastructureReview } from '../i
 import { readQaStoryboardReviews } from '../qa-storyboard-reviews';
 import { readQaStoryReadings } from '../qa-story-readings';
 import { STORYBOARD_BOOK_CHECKS, STORYBOARD_FRAME_CHECKS } from '@/lib/personal-wizard/storyboard';
+import { QUALITY_CATEGORIES } from '@/lib/local-preview-quality';
 import { readEnginePrivateBytes, loadEnginePrivateAsset } from '../private-assets';
 import { ENGINE_CURRENT_CUSTOMER_V9, ENGINE_HOSTED_RESPONSES_WAIT_POLICY } from '../current-engine-policy';
 import { prepareEngineResponse } from '../provider-plans';
 import { createNativeReviewCaller } from '../native-page-review';
+import { ENGINE_RESPONSES_OUTPUT_LIMIT } from '../story-comparison-retry-policy';
 import { readQaSavedPageHold } from '../qa-saved-page';
 import { ENGINE_SAVED_PAGE_HELD } from '../contract';
 import { AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
@@ -136,33 +138,34 @@ describe('saved illustration recovery in the durable worker', () => {
       engineProfile: { ...recovery.engineProfile!, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY, pageDeliveryPolicy: PAGE_DELIVERY_LADDER } }, true);
     const id = 'synthetic_order', frame = 'native_page_2', retry = 'page_2_0_qa2';
     const dispatches: string[] = [];
-    const primary = { candidateSha: '1'.repeat(64), contextSha: '2'.repeat(64), checks: [] };
+    const binding = { candidateSha: '1'.repeat(64), contextSha: '2'.repeat(64), context: {} };
+    const primary = { candidateSha: binding.candidateSha, contextSha: binding.contextSha,
+      landmarkInventory: { objects: [], landmarks: [] },
+      checks: QUALITY_CATEGORIES.map(category => ({ category, verdict: 'pass', observation: 'Synthetic visible evidence', correction: '', issues: [] })) };
     const identity = { status: 'passed', sameChild: true, subjectVisible: true, reasonCode: 'same_child', threshold: 0.70, resemblanceScore: 0.82 };
-    const plan = (step: string, output: unknown, usable = true): PreparedEngineCall => ({
-      ...s.plan(step),
-      async execute(_pending, _signal, assertDispatch) {
-        await assertDispatch();
-        dispatches.push(step);
-        return { kind: 'completed', result: { output, usable, raw: { synthetic: true }, estimatedMicroUsd: step === retry ? 177_046 : 20 } };
-      },
-    });
+    const plan = (step: string, output: unknown, usable = true): PreparedEngineCall => {
+      const base = s.plan(step);
+      const wire = { ...base.wire as object, body: { input: [{ content: [{ type: 'input_text', text: JSON.stringify(binding) }] }] } };
+      return { ...base, wire, call: { ...base.call, wireSha256: canonicalHash(wire) },
+        async execute(_pending, _signal, assertDispatch) {
+          await assertDispatch();
+          dispatches.push(step);
+          return { kind: 'completed', result: { output, usable, raw: { synthetic: true }, estimatedMicroUsd: step === retry ? 177_046 : 20,
+            ...(!usable ? { responsesOutputLimit: true as const } : {}) } };
+        },
+      };
+    };
     const recipe = async (runtime: EngineRuntime) => {
       if (runtime.checkpoint.phase !== 'native') await runtime.advance('native');
       await runtime.call(plan('page_2_0', {}));
       await runtime.call(plan('page_2_0_qa', primary));
       await runtime.call(plan('page_2_0_identity', identity));
-      let recoveryError: string;
-      try {
-        await runtime.call(plan(retry, null, false));
-        throw new Error('synthetic_review_should_fail');
-      } catch (error) {
-        if (!(error instanceof EngineSiteError) || !['engine_worker_provider_result_unusable', 'engine_worker_saved_result_unusable'].includes(error.code))
-          throw error;
-        recoveryError = error.code;
-      }
+      await expect(runtime.call(plan(retry, null, false))).rejects.toMatchObject({
+        cause: { code: ENGINE_RESPONSES_OUTPUT_LIMIT },
+      });
       const chosen = { status: 'held', attempt: 0, candidate: { imageName: 'page_2_0.png', imageSha: primary.candidateSha },
         review: primary, identity, assessment: { safetyBlocked: false, invalidCitations: 0, findings: [] },
-        reviewReask: { firstError: 'audition_review_uncertain', originalReviewSha: canonicalHash(primary), recoveryError } };
+        reviewReask: { firstError: 'audition_review_uncertain', originalReviewSha: canonicalHash(primary), recoveryError: AUDITION_PIXEL_OUTPUT_LIMIT } };
       await runtime.save(frame, { pageNumber: 2, contextSha: primary.contextSha, status: 'held', attempts: [chosen], chosen });
       await runtime.call(plan('page_3_0', {}));
     };
@@ -171,7 +174,7 @@ describe('saved illustration recovery in the durable worker', () => {
     const prior = await checkpoint();
     const proof = prior.settledPageRechecks?.[retry];
     expect(proof).toMatchObject({ pageAssetId: prior.outputs[frame], resultAssetId: prior.calls[retry].resultAssetId,
-      wireSha256: prior.calls[retry].wireSha256, recoveryError: 'engine_worker_provider_result_unusable' });
+      wireSha256: prior.calls[retry].wireSha256, recoveryError: AUDITION_PIXEL_OUTPUT_LIMIT });
     const meter = () => inspectEngineOrderMeter(s.db, prior.authority);
     expect(await meter()).toMatchObject({ accountedMicroUsd: 177_106, knownEstimateMicroUsd: 177_106, logicalCalls: 4, failedCalls: 1, blocked: false });
     const saveFixture = (value: typeof prior) => s.pg.query('UPDATE "GenerationJob" SET "pipelineCache"=$1::jsonb WHERE "orderId"=$2',
