@@ -1240,7 +1240,8 @@ function pageChecksPrompt(checks: ReturnType<typeof auditionPageChecks>, referen
 export const FATAL_AUDITION_CODES = new Set(['audition_cancelled', 'audition_budget_exhausted', 'audition_call_limit', 'audition_meter_policy',
   'audition_key_missing', 'audition_unknown_cost', 'audition_repeated_failure', 'audition_review_unusable', 'audition_identity_unusable',
   'audition_meter_rule', 'audition_meter_record', 'audition_meter_cost', 'audition_meter_debit', 'audition_rereview_wire', 'audition_transport_unavailable',
-  'audition_transport_policy', 'audition_diagnostic_scope', 'local_scale_replay_wire', 'local_scale_replay_collision', 'local_scale_first_call']);
+  'audition_transport_policy', 'audition_diagnostic_scope', 'local_scale_replay_wire', 'local_scale_replay_collision', 'local_scale_first_call',
+  'engine_settled_page_recheck_prefix_changed']);
 /** A review that arrived but cannot be used is not a visual finding, so it is never a reason to draw another image. */
 export const UNUSABLE_REVIEW_CODES = new Set(['audition_pixel_schema', 'audition_pixel_provider_invalid', AUDITION_PIXEL_OUTPUT_LIMIT,
   AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_FRAME_SWEEP_REVIEW_FILTERED, AUDITION_REVIEW_DISPATCH_UNKNOWN]);

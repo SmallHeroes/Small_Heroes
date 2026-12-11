@@ -26,6 +26,8 @@ import { ENGINE_DISPATCH_UNKNOWN_CHANGED, ENGINE_DISPATCH_UNKNOWN_LATE_EVIDENCE,
   type DispatchUnknownRecord } from './same-order-continuation-policy';
 import { qaFrameRepairRebasedAuthorityMatches } from './qa-frame-repair-record';
 import { QA_FRAME_SWEEP_REVIEW_FILTERED, qaFrameSweepFilteredResponse, qaFrameSweepFirstReview } from './qa-frame-sweep-policy';
+import { nativePageRecheckStep, settledPageRecheckSchema, type SettledPageRecheck } from './settled-page-recheck-policy';
+import { matchesSettledPageRecheckReceipt, pageRechecksRetainedByFrame, savedPageRecheck } from './settled-page-recheck';
 import { auditionUsageCost } from '@/scripts/personal-simple-book-illustrator';
 
 const logger = createLogger({ subsystem: 'engine-site-worker' });
@@ -66,6 +68,7 @@ const checkpointSchema = z.object({
     preparedBeforeClaim: z.literal(true).optional(),
     pendingId: z.string().optional(), deadlineAt: z.number().int().positive(), polls: z.number().int().nonnegative(),
     resultAssetId: z.string().uuid().optional(), settled: z.boolean() }).strict()),
+  settledPageRechecks: z.record(z.string().refine(step => !!nativePageRecheckStep(step)), settledPageRecheckSchema).optional(),
   outputs: z.record(z.string().uuid()), waiting: z.object({ step: z.string(), requiredMs: z.number() }).strict().nullable(),
 }).strict().superRefine(({ authority, storyParentAuthority, coverParentAuthority, appearanceParentAuthority, storyReviewParentAuthority, storyboardParentAuthority, storyboardRepairParentAuthority, sameOrderParentAuthorities, landmarkReviewParentAuthority, frameReviewParentAuthority, qaFrameSweepParentAuthority, qaFrameRepairParentAuthority }, ctx) => {
   // The same-order chain: one parent authority per generation, in order; parent i is the exact held authority of generation i+1, with
@@ -138,6 +141,12 @@ export function engineUnusableResult(code: 'engine_worker_provider_result_unusab
   if (narrationTransient) return Object.assign(error, { cause: new EngineSiteError(ENGINE_NARRATION_TRANSIENT) });
   if (sweepReviewFiltered) return Object.assign(error, { cause: new EngineSiteError(QA_FRAME_SWEEP_REVIEW_FILTERED) });
   return result.responsesOutputLimit ? Object.assign(error, { cause: new EngineSiteError(ENGINE_RESPONSES_OUTPUT_LIMIT) }) : error;
+}
+
+/** Reproduce the exact provider error the finalized page kept in its diagnostic. */
+export function engineSavedPageRecheckError(proof: SettledPageRecheck, result: EngineProviderResult) {
+  return engineUnusableResult(proof.recoveryError === 'engine_worker_provider_result_unusable'
+    ? 'engine_worker_provider_result_unusable' : 'engine_worker_saved_result_unusable', result);
 }
 
 /**
@@ -313,6 +322,12 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       heartbeatFailure = { cause }; controller.abort();
     }).finally(() => { heartbeatInFlight = false; });
   }, 20_000);
+  // A parked native prefix must replay byte-for-byte before this successor can dispatch new work in the page phase.
+  const through = Math.max(-1, ...(authority.sameOrderContinuations ?? []).flatMap(binding => {
+    const frame = binding.settledPageRecheck && nativePageRecheckStep(binding.settledPageRecheck.step)?.[1];
+    return frame === undefined ? [] : [Number(frame)];
+  }));
+  const prefixToReplay = new Set(Array.from({ length: through + 1 }, (_, frame) => `native_page_${frame}`));
   const runtime: EngineRuntime = {
     check, signal, checkpoint,
     async load(name) { await fence(); return checkpoint.outputs[name] ? readJson(checkpoint.outputs[name]) : null; },
@@ -329,10 +344,27 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       return saved.result as EngineProviderResult;
     },
     async save(name, value) {
-      check(); if (checkpoint.outputs[name]) {
-        if (valueHash(await readJson(checkpoint.outputs[name])) !== valueHash(value)) engineSiteFail('engine_worker_output_changed'); return;
+      check();
+      const existing = checkpoint.outputs[name];
+      if (existing) {
+        if (valueHash(await readJson(existing)) !== valueHash(value)) engineSiteFail('engine_worker_output_changed');
+        prefixToReplay.delete(name);
       }
-      checkpoint.outputs[name] = await privateJson(value); progress(); await persist();
+      const assetId = existing ?? await privateJson(value);
+      let addedRecheck = false;
+      for (const { proof } of pageRechecksRetainedByFrame(checkpoint, name, value, assetId)) {
+        const prior = checkpoint.settledPageRechecks?.[proof.step];
+        if (prior && valueHash(prior) !== valueHash(proof)) engineSiteFail('engine_settled_page_recheck_evidence_changed');
+        if (prior) continue;
+        const recorded = await readEngineCallResult(db, authority, proof.step);
+        if (!recorded || recorded.completed || !matchesSettledPageRecheckReceipt(proof, recorded, await readJson(proof.resultAssetId))) continue;
+        (checkpoint.settledPageRechecks ??= {})[proof.step] = proof;
+        addedRecheck = true;
+      }
+      if (existing && !addedRecheck) return;
+      checkpoint.outputs[name] = assetId;
+      progress();
+      await persist();
     },
     async advance(phase) { check(); if(checkpoint.phase!==phase)progress(); checkpoint.phase = phase; checkpoint.waiting = null; await persist(); },
     async call(plan) {
@@ -375,6 +407,13 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
           throw engineDispatchUnknownSpent();
         }
         if (!prior?.settled || !prior.resultAssetId || !plan.admitSaved) engineSiteFail(changed);
+        const recheck = savedPageRecheck(checkpoint, step);
+        if (recheck) {
+          const recorded = await readEngineCallResult(db, authority, step);
+          const saved = await readJson(recheck.resultAssetId);
+          if (!recorded || !matchesSettledPageRecheckReceipt(recheck, recorded, saved)) engineSiteFail(changed);
+          throw engineSavedPageRecheckError(recheck, saved.result);
+        }
         // storyboard-terminal-departure/v1: the ONE spent bound repair a chain record names (its exact wire) replays as its own saved output
         // cut, verified from its settlement and receipt; it is never re-bought. Every other carried failure keeps the history stop.
         if (sameOrderBoundDepartureFailedWire(authority.sameOrderContinuations, step) === wireSha256) {
@@ -403,13 +442,22 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         if (!settlement || valueHash(settlement) !== valueHash(evidence)) engineSiteFail('engine_worker_result_changed');
         if (!prior.settled) { prior.settled = true; progress(); await persist(); }
         if (saved.result.estimatedMicroUsd === null && !replayed.narrationTransientFailure) engineSiteFail('engine_worker_provider_cost_unknown');
-        if (!saved.completed) throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result,
-          !!replayed.narrationTransientFailure, !!replayed.sweepReviewFiltered);
+        if (!saved.completed) {
+          const recheck = savedPageRecheck(checkpoint, step);
+          if (recheck) {
+            if (!matchesSettledPageRecheckReceipt(recheck, settlement, saved)) engineSiteFail('engine_settled_page_recheck_evidence_changed');
+            throw engineSavedPageRecheckError(recheck, saved.result);
+          }
+          throw engineUnusableResult('engine_worker_saved_result_unusable', saved.result,
+            !!replayed.narrationTransientFailure, !!replayed.sweepReviewFiltered);
+        }
         await plan.admitSaved?.(saved.result);
         return saved.result as EngineProviderResult;
       }
       if (settlement) engineSiteFail(settlement.estimatedMicroUsd === null
         ? 'engine_worker_provider_cost_unknown' : 'engine_worker_private_result_persistence_failed');
+      if (checkpoint.phase === 'native' && /^page_[0-8]_/.test(step) && prefixToReplay.size)
+        engineSiteFail('engine_settled_page_recheck_prefix_changed');
       const claimedAlready = !prior?.pendingId && await hasEngineCallClaim(db, orderId, step);
       const recordedPending = prior && (claimedAlready || prior.pendingId)
         ? await readEngineCallPending(db, authority, step, wireSha256, prior.pendingId) : null;

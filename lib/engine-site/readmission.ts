@@ -20,7 +20,9 @@ import { HOSTED_ENTITIES_REPAIR_PARENT } from './hosted-entities-policy';
 import { createEngineNativeRecipe } from './native-recipe';
 import { frameReviewModel, nativeReviewReceiptStep } from './frame-review-materiality';
 import { nativePlanningAuthority } from './landmark-review-continuation-record';
-import { engineDispatchUnknownSpent, engineRecordedBoundCut, engineUnusableResult, recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
+import { engineDispatchUnknownSpent, engineRecordedBoundCut, engineSavedPageRecheckError, engineUnusableResult,
+  recoverableResponseFailure, type EngineRuntime, type EngineProviderResult } from './durable-worker';
+import { matchesSettledPageRecheckReceipt, pageRechecksRetainedByFrame, savedPageRecheck } from './settled-page-recheck';
 import { sameOrderBoundDepartureFailedWire, sameOrderDispatchUnknown } from './same-order-continuation-policy';
 import { assetBytesSha256, loadEnginePrivateAsset, readEnginePrivateBytes, type EnginePrivateAsset } from './private-assets';
 import { engineCallAuthorityDigest, hasEngineCallClaim, readEngineCallPending, readEngineCallResult, type EngineCallResult } from './order-meter';
@@ -65,14 +67,16 @@ export async function admitEngineBookEvidence(db: PrismaClient, storage: EngineP
     // storyboard-terminal-departure/v1: the recorded spent, output-cut bound repair (exact step and wire) is admitted only as the worker replays it.
     const cut = !!r && !r.completed && sameOrderBoundDepartureFailedWire(checkpoint.authority.sameOrderContinuations, step) === r.wireSha256 &&
       !r.comparisonOutputLimit && !r.pageReviewOutputLimit && !r.narrationTransientFailure;
+    const recheck = savedPageRecheck(checkpoint, step);
     // Only an evidenced transient narration failure has unknown usage; every other admitted record has a known estimate.
-    if (!r || (!r.completed && !cut && !r.comparisonOutputLimit && !r.pageReviewOutputLimit && !r.narrationTransientFailure) ||
+    if (!r || (!r.completed && !cut && !recheck && !r.comparisonOutputLimit && !r.pageReviewOutputLimit && !r.narrationTransientFailure) ||
         (r.estimatedMicroUsd === null) !== !!r.narrationTransientFailure ||
         !r.privateResultAssetId || !c?.settled || c.wireSha256 !== r.wireSha256 || c.resultAssetId !== r.privateResultAssetId)
       engineSiteFail('engine_readmission_call_missing');
     const saved = await readJson(r.privateResultAssetId);
     if (canonicalHash(saved) !== r.receiptSha256 || saved.wireSha256 !== r.wireSha256 || saved.completed !== r.completed ||
         saved.result.estimatedMicroUsd !== r.estimatedMicroUsd) engineSiteFail('engine_readmission_receipt_changed');
+    if (recheck && !matchesSettledPageRecheckReceipt(recheck, r, saved)) engineSiteFail('engine_readmission_receipt_changed');
     if (!r.completed) {
       // Re-derived from the saved raw receipt and the settled wire; the durable classification must agree exactly.
       const cutoff = recoverableResponseFailure(checkpoint.authority, step, false, saved.result, r.wireSha256);
@@ -159,6 +163,11 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
         throw engineDispatchUnknownSpent();
       }
       const answer = await result(plan.call.step);
+      const recheck = savedPageRecheck(checkpoint, plan.call.step);
+      if (recheck) {
+        if (answer.usable !== false) engineSiteFail('engine_readmission_receipt_changed');
+        throw engineSavedPageRecheckError(recheck, answer);
+      }
       // The recorded spent, output-cut bound repair replays as its own saved failure, exactly as the worker does (engineRecordedBoundCut).
       if (engineRecordedBoundCut(checkpoint.authority, plan.call.step, plan.call.wireSha256, answer.usable !== false, answer))
         throw engineUnusableResult('engine_worker_saved_result_unusable', answer);
@@ -192,6 +201,13 @@ export async function replayEngineRecordedBook(context: Pick<EngineReaderContext
       const provedNative = /^native_page_([0-8])$/.exec(name);
       if (provedNative && checkpoint.authority.pageDeliveryPolicy) {
         if (prior === null) engineSiteFail('engine_readmission_native_prefix_changed');
+        const frameAssetId = checkpoint.outputs[name];
+        const marks = Object.values(checkpoint.settledPageRechecks ?? {}).filter(proof => proof.pageAssetId === frameAssetId);
+        if (marks.length) {
+          const verified = pageRechecksRetainedByFrame(checkpoint, name, value, frameAssetId);
+          if (marks.some(mark => !verified.some(({ proof }) => canonicalHash(proof) === canonicalHash(mark))))
+            engineSiteFail('engine_readmission_receipt_changed');
+        }
         await progress?.save(`native-frame-${provedNative[1]}`);
       }
       if (name === HOSTED_LOCATIONS_REPAIR_PARENT && prior === null) engineSiteFail('engine_readmission_locations_parent_missing');

@@ -39,6 +39,7 @@ import { qaFrameSweepAllowsStep, qaFrameSweepFirstReview, qaFrameSweepKey } from
 import { readQaFrameSweepRecord } from './qa-frame-sweep-record';
 import { qaFrameRepairAllowsStep, qaFrameRepairKey } from './qa-frame-repair-policy';
 import { readQaFrameRepairRecord } from './qa-frame-repair-record';
+import { nativePageRecheckStep, pageRecheckMatchesCheckpoint, settledPageRecheckSchema } from './settled-page-recheck-policy';
 
 const KINDS = {
   authority: 'engine_site_authority_v1', claim: 'engine_site_call_claim_v1', result: 'engine_site_call_result_v1',
@@ -337,6 +338,36 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
   // A carried step must have completed, except the ONE spent, output-cut bound repair a chain record names by its exact wire (known cost, asset).
   const spentCut = (step: string) => { const r = results.get(step), wire = sameOrderBoundDepartureFailedWire(departureChain, step);
     return !!wire && !!r && r.wireSha256 === wire && !r.completed; };
+  // A finalized native frame can retain a valid primary review after a settled optional recheck failed.
+  // Only that exact result is reconciled. The claim, estimate and failure still count below.
+  const settledRechecks = new Set<string>();
+  const failedRechecks = authority.savedPageRecoveryPolicy && authority.pageDeliveryPolicy
+    ? [...results.values()].filter(r => !r.completed && r.estimatedMicroUsd !== null && !!r.privateResultAssetId && nativePageRecheckStep(r.step))
+    : [];
+  if (failedRechecks.length) {
+    const job = await tx.generationJob.findUnique({ where: { orderId: authority.orderId }, select: { pipelineCache: true } });
+    const cache = z.object({ engineSite: z.object({ authority: engineOrderAuthoritySchema,
+      calls: z.record(z.object({ settled: z.boolean(), wireSha256: digestSchema, resultAssetId: z.string().uuid().optional() })),
+      outputs: z.record(z.string().uuid()), settledPageRechecks: z.record(settledPageRecheckSchema).optional() }) }).safeParse(job?.pipelineCache);
+    if (cache.success && authorityDigest(cache.data.engineSite.authority) === authorityDigest(authority)) {
+      const checkpoint = cache.data.engineSite;
+      const completed = (step: string) => {
+        const r = results.get(step), call = checkpoint.calls[step];
+        return r?.completed === true && r.estimatedMicroUsd !== null && !!r.privateResultAssetId &&
+          call?.settled === true && call.resultAssetId === r.privateResultAssetId && call.wireSha256 === r.wireSha256;
+      };
+      for (const r of failedRechecks) {
+        // Only same-order activation supplies a planned chain. Its held private receipts have already been verified.
+        const grant = departureChain?.find(b => b.settledPageRecheck?.step === r.step)?.settledPageRecheck;
+        const proof = checkpoint.settledPageRechecks?.[r.step] ?? (departureChain !== authority.sameOrderContinuations ? grant : undefined);
+        if (proof?.step === r.step && proof.resultAssetId === r.privateResultAssetId && proof.wireSha256 === r.wireSha256 &&
+            (!grant || grant.pageAssetId === proof.pageAssetId) && pageRecheckMatchesCheckpoint(checkpoint, proof) &&
+            completed(r.step.slice(0, -1)) && completed(r.step.replace(/_qa2$/, '_identity')) &&
+            !r.pageReviewOutputLimit && !r.comparisonOutputLimit && !r.sweepReviewFiltered && !r.narrationTransientFailure)
+          settledRechecks.add(r.step);
+      }
+    }
+  }
   // dispatch-unknown-spent/v1: the ONE claimed page review a chain record names (exact wire and reserve) with NO result: its outcome is
   // unknowable, so it carries its full reserve once and is neither pending nor settled. A result for it (late or forged) is not this route.
   // Codex HOLD on 06f7128c: a provider id (pending row) recorded late for that review is evidence its outcome is NOT unknown; read under this
@@ -353,7 +384,7 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
     return !!u && !!c && c.wireSha256 === u.wireSha256 && c.maximumMicroUsd === u.reserveMicroUsd && !results.has(step) &&
       !latePending.has(callKey(authority.orderId, step, 'pending')); };
   if (carried && (storyContinuationLedgerPin(carriedRows) !== carried.parentLedgerSha256 ||
-      carriedSteps.some(step => !spentUnknown(step) && ((!results.get(step)?.completed && !spentCut(step)) || results.get(step)?.estimatedMicroUsd === null ||
+      carriedSteps.some(step => !spentUnknown(step) && ((!results.get(step)?.completed && !spentCut(step) && !settledRechecks.has(step)) || results.get(step)?.estimatedMicroUsd === null ||
         !results.get(step)?.privateResultAssetId))))
     engineSiteFail(authority.landmarkReviewContinuation ? 'engine_landmark_review_continuation_parent_ledger_changed'
       : authority.coverContinuation ? 'engine_cover_continuation_parent_ledger_changed'
@@ -425,7 +456,7 @@ async function snapshot(tx: Tx, authority: EngineOrderAuthority, excludeClaimKey
     if (!result.completed) failedCalls++;
   }
   // Keep all failures in accounting. A confirmed output cutoff can authorize only its one exact-wire successor.
-  let coveredFailures = (comparisonRecovered || nextComparisonRetry ? 1 : 0) + (narrationRecovered ? 1 : 0);
+  let coveredFailures = (comparisonRecovered || nextComparisonRetry ? 1 : 0) + (narrationRecovered ? 1 : 0) + settledRechecks.size;
   if (authority.savedPageRecoveryPolicy) for (const result of results.values()) {
     if (result.sweepReviewFiltered) {
       if (!sweep || !qaFrameSweepFirstReview(sweep.pageNumber, result.step) || result.pageReviewOutputLimit ||

@@ -17,6 +17,9 @@ import { storyContinuationLedgerPin } from './story-continuation-record';
 import { SAME_ORDER_CONTINUATION, SAME_ORDER_CONTINUATION_KIND, sameOrderContinuationGrantSchema, sameOrderContinuationKey,
   type SameOrderContinuationGrant } from './same-order-continuation-policy';
 import { readSameOrderContinuationRecord, sameOrderContinuationRecordSchema } from './same-order-continuation-record';
+import type { EnginePrivateStorage } from './private-storage';
+import { verifyHeldPageRecheck } from './qa-held-page-recheck';
+import { nativePageRecheckStep, pageRecheckMatchesCheckpoint } from './settled-page-recheck-policy';
 
 /** The reviewed grant for one order and one generation, set on the protected QA Preview only (never production, never real payment). */
 export function configuredSameOrderContinuationGrant(orderId: string) {
@@ -45,6 +48,8 @@ export function buildSameOrderContinuationAuthority(parent: EngineOrderAuthority
       !parent.currentEngine || authorityDigest(parent) !== binding.parentAuthoritySha256 || binding.generation !== chain.length + 1 ||
       parent.sourceRevision === sourceRevision || parent.policySha256 === dispatch.policySha256 ||
       (unknown !== undefined && (parentSteps.includes(unknown) || !slots.has(`${unknown}2`) || parentSteps.includes(`${unknown}2`))) ||
+      (binding.settledPageRecheck && (!parent.savedPageRecoveryPolicy || !parent.pageDeliveryPolicy ||
+        !parentSteps.includes(binding.settledPageRecheck.step))) ||
       binding.ownedSteps.some(step => !slots.has(step) || !bought.includes(step)) ||
       canonicalHash(bought.filter(step => !isCarriedEngineCall(parent, step))) !== canonicalHash(binding.ownedSteps))
     engineSiteFail('engine_same_order_continuation_parent_changed');
@@ -56,7 +61,7 @@ export function buildSameOrderContinuationAuthority(parent: EngineOrderAuthority
     sameOrderContinuations: [...chain, { ...binding, version: SAME_ORDER_CONTINUATION, activatedAt }] });
 }
 
-/** The exact parked parent: operator phase, no outputs, exactly the grant's settled calls, the grant's checkpoint hash. */
+/** The exact parked parent and its immutable set of bought steps. */
 export function sameOrderHoldMatches(checkpoint: EngineCheckpoint, grant: SameOrderContinuationGrant) {
   const unknown = grant.dispatchUnknown;
   if (unknown) {
@@ -72,6 +77,21 @@ export function sameOrderHoldMatches(checkpoint: EngineCheckpoint, grant: SameOr
       call.wireSha256 === unknown.wireSha256 && call.requestAssetId === unknown.requestAssetId &&
       !checkpoint.calls[`${unknown.step}2`] && canonicalHash(checkpoint) === grant.parentCheckpointSha256;
   }
+  const recheck = grant.settledPageRecheck;
+  if (recheck) {
+    const frame = Number(nativePageRecheckStep(recheck.step)?.[1]);
+    const calls = Object.entries(checkpoint.calls);
+    const prepared = calls.filter(([step]) => !grant.parentSteps.includes(step));
+    return checkpoint.phase === 'operator' && checkpoint.waiting === null && checkpoint.recovery?.resumePhase === 'native' &&
+      (checkpoint.authority.sameOrderContinuations?.length ?? 0) === grant.generation - 1 &&
+      pageRecheckMatchesCheckpoint(checkpoint, recheck) && grant.parentSteps.includes(recheck.step) &&
+      Array.from({ length: frame + 1 }, (_, page) => checkpoint.outputs[`native_page_${page}`]).every(Boolean) &&
+      calls.length === grant.parentSteps.length + prepared.length &&
+      grant.parentSteps.every(step => checkpoint.calls[step]?.settled && !!checkpoint.calls[step].resultAssetId) &&
+      prepared.length <= 1 && prepared.every(([step, call]) => step === `page_${frame + 1}_0` && frame < 8 &&
+        call.preparedBeforeClaim && !call.settled && !call.pendingId && !call.resultAssetId && call.polls === 0) &&
+      canonicalHash(checkpoint) === grant.parentCheckpointSha256;
+  }
   return checkpoint.phase === 'operator' && checkpoint.waiting === null && Object.keys(checkpoint.outputs).length === 0 &&
     (checkpoint.authority.sameOrderContinuations?.length ?? 0) === grant.generation - 1 &&
     canonicalHash(Object.keys(checkpoint.calls).sort()) === canonicalHash(grant.parentSteps) &&
@@ -83,7 +103,7 @@ export function sameOrderHoldMatches(checkpoint: EngineCheckpoint, grant: SameOr
 export const checkpointAuthorities = (cp: EngineCheckpoint) => [cp.authority, cp.storyReviewParentAuthority, cp.storyboardParentAuthority,
   cp.storyboardRepairParentAuthority, ...(cp.sameOrderParentAuthorities ?? [])].filter((a): a is EngineOrderAuthority => !!a);
 
-export async function activateEngineSameOrderContinuation(db: PrismaClient, _storage: unknown, orderId: string, actorId: string, origin: string) {
+export async function activateEngineSameOrderContinuation(db: PrismaClient, storage: () => EnginePrivateStorage, orderId: string, actorId: string, origin: string) {
   const qa = engineQaScope(), grant = configuredSameOrderContinuationGrant(orderId);
   if (!grant || qa?.payment !== 'fake' || qa.parentId !== actorId || qa.origin !== origin) engineSiteFail('engine_same_order_continuation_unavailable');
   const policy = configuredEngineSpendPolicy(), dispatch = engineQaQueueBinding(policy), profile = engineProfileAuthority(policy) as Record<string, unknown>;
@@ -112,11 +132,11 @@ export async function activateEngineSameOrderContinuation(db: PrismaClient, _sto
     engineSiteFail('engine_same_order_continuation_hold_changed');
   const planned = buildSameOrderContinuationAuthority(held.authority, grant, dispatch, Date.now(), profile);
   assertEnginePolicyCurrent(planned);
-  // Live budget: exactly the parent's settled calls, nothing pending/failed, and room under the same caps.
-  // The registered parent authority; only the PLANNED successor's chain record may cover the one spent, output-cut bound repair (order-meter).
+  const recheck = grant.settledPageRecheck ? await verifyHeldPageRecheck(db, storage, held, grant.settledPageRecheck) : undefined;
+  // The registered parent's ledger stays intact. The planned chain can reconcile only its named, verified settlement.
   const meter = await inspectEngineOrderMeter(db, held.authority, { departureChain: planned.sameOrderContinuations });
   const unknown = grant.dispatchUnknown;
-  if (meter.blocked || meter.failedCalls !== (grant.boundDeparture ? 1 : 0) || meter.pendingCalls || meter.unknownCalls ||
+  if (meter.blocked || meter.failedCalls !== (grant.boundDeparture || recheck ? 1 : 0) || meter.pendingCalls || meter.unknownCalls ||
       meter.logicalCalls !== grant.parentSteps.length + (unknown ? 1 : 0) || meter.accountedMicroUsd >= policy.maximumMicroUsd)
     engineSiteFail('engine_same_order_continuation_budget');
 
@@ -181,11 +201,13 @@ export async function activateEngineSameOrderContinuation(db: PrismaClient, _sto
       await tx.exceptionCaseAudit.createMany({ data: [{ eventKey: canonicalHash({ operationKey }), caseId: exception.id, fromStatus: 'open',
         toStatus: 'resolved', actor: actorId, reason: 'same_order_continuation_activated', metadata, createdAt: new Date(now) }] });
     }
-    // Every parent authority the parent checkpoint carries stays; this generation's parent is appended to the chain's own list.
-    // A native (page-stage) dispatch-unknown parent resumes in its own recorded phase with its bound outputs; every other route restarts the
-    // story stage from receipts (its parent has no outputs).
+    // Native parents resume with the same outputs. A prepared request with no ledger row will be compiled under the new authority.
     const successor: EngineCheckpoint = { ...current, authority, sameOrderParentAuthorities: [...(current.sameOrderParentAuthorities ?? []), current.authority],
-      phase: unknown ? 'native' : 'story', progressAt: now, recovery: undefined, failure: undefined };
+      phase: unknown || recheck ? 'native' : 'story', progressAt: now, recovery: undefined, failure: undefined,
+      ...(recheck ? {
+        calls: Object.fromEntries(grant.parentSteps.map(step => [step, current.calls[step]])),
+        settledPageRechecks: { ...current.settledPageRechecks, [recheck.step]: recheck },
+      } : {}) };
     await tx.generationJob.update({ where: { orderId }, data: { status: 'pending', currentStage: `engine_site_${successor.phase}`,
       lockedBy: null, leaseExpiresAt: null, retryable: true, lastError: null, failedAt: null,
       pipelineCache: { engineSite: successor } as unknown as Prisma.InputJsonValue } });

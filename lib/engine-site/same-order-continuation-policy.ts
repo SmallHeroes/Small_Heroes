@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { settledPageRecheckBindingSchema } from './settled-page-recheck-policy';
 import { STORYBOARD_POPULATION_SUPPLEMENT } from '@/lib/personal-wizard/storyboard-population-supplement-policy';
 
 /**
@@ -17,7 +18,9 @@ export const SAME_ORDER_PARENT_HOLDS = ['engine_storyboard_packet_limit', 'engin
   /** Only with a typed bound departure correction (storyboard-terminal-departure/v1) bound to the spent, output-cut bound repair. */
   'engine_worker_saved_result_unusable',
   /** Only with a typed dispatch-unknown record (dispatch-unknown-spent/v1) bound to the one claimed page review whose outcome is unknowable. */
-  'engine_worker_dispatch_outcome_unknown'] as const;
+  'engine_worker_dispatch_outcome_unknown',
+  /** Only with the exact failed recheck and a finalized frame backed by the primary review. */
+  'engine_previous_call_unresolved_or_failed'] as const;
 export type SameOrderParentHold = (typeof SAME_ORDER_PARENT_HOLDS)[number];
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -47,12 +50,13 @@ export const dispatchUnknownSchema = z.object({ version: z.literal(DISPATCH_UNKN
   reserveMicroUsd: z.number().int().positive().max(12_000_000), requestAssetId: z.string().regex(/^[A-Za-z0-9_-]{8,80}$/) }).strict();
 export type DispatchUnknownRecord = z.infer<typeof dispatchUnknownSchema>;
 const supplementMatchesHold = (b: { parentHold: string; populationSupplement?: unknown; boundDeparture?: unknown; dispatchUnknown?: unknown;
-  ownedSteps?: readonly string[] }) =>
+  settledPageRecheck?: unknown; ownedSteps?: readonly string[] }) =>
   (b.parentHold === 'engine_storyboard_held') === (b.populationSupplement !== undefined) &&
   (b.parentHold === 'engine_worker_saved_result_unusable') === (b.boundDeparture !== undefined) &&
   (b.parentHold === 'engine_worker_dispatch_outcome_unknown') === (b.dispatchUnknown !== undefined) &&
-  // A storyboard parent owns at most 40 steps; only a native (page-stage) dispatch-unknown parent carries more, up to the budget's slots.
-  (b.dispatchUnknown !== undefined || (b.ownedSteps?.length ?? 0) <= 40);
+  (b.parentHold === 'engine_previous_call_unresolved_or_failed') === (b.settledPageRecheck !== undefined) &&
+  // Native parents can carry up to the full budget of slots. Storyboard parents carry at most 40.
+  (b.dispatchUnknown !== undefined || b.settledPageRecheck !== undefined || (b.ownedSteps?.length ?? 0) <= 40);
 const sameOrderContinuationBindingObject = z.object({
   version: z.literal(SAME_ORDER_CONTINUATION), generation: z.number().int().min(1).max(20),
   parentAuthoritySha256: digest, parentCheckpointSha256: digest, parentLedgerSha256: digest, originalPaymentSha256: digest,
@@ -64,6 +68,7 @@ const sameOrderContinuationBindingObject = z.object({
   populationSupplement: populationSupplementSchema.optional(),
   boundDeparture: boundDepartureSchema.optional(),
   dispatchUnknown: dispatchUnknownSchema.optional(),
+  settledPageRecheck: settledPageRecheckBindingSchema.optional(),
 }).strict();
 export const sameOrderContinuationBindingSchema = sameOrderContinuationBindingObject.refine(supplementMatchesHold, 'population_supplement_hold');
 export type SameOrderContinuationBinding = z.infer<typeof sameOrderContinuationBindingSchema>;

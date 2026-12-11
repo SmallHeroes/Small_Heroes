@@ -131,6 +131,69 @@ describe('saved illustration recovery in the durable worker', () => {
     });
   });
 
+  it('keeps a settled optional recheck charged and replays the admitted frame before the first new drawing', async () => {
+    const s = await setup({ ...recovery, maximumCalls: 157, qaWorkerDispatch: 'vercel-qa-queue/v1',
+      engineProfile: { ...recovery.engineProfile!, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY, pageDeliveryPolicy: PAGE_DELIVERY_LADDER } }, true);
+    const id = 'synthetic_order', frame = 'native_page_2', retry = 'page_2_0_qa2';
+    const dispatches: string[] = [];
+    const primary = { candidateSha: '1'.repeat(64), contextSha: '2'.repeat(64), checks: [] };
+    const identity = { status: 'passed', sameChild: true, subjectVisible: true, reasonCode: 'same_child', threshold: 0.70, resemblanceScore: 0.82 };
+    const plan = (step: string, output: unknown, usable = true): PreparedEngineCall => ({
+      ...s.plan(step),
+      async execute(_pending, _signal, assertDispatch) {
+        await assertDispatch();
+        dispatches.push(step);
+        return { kind: 'completed', result: { output, usable, raw: { synthetic: true }, estimatedMicroUsd: step === retry ? 177_046 : 20 } };
+      },
+    });
+    const recipe = async (runtime: EngineRuntime) => {
+      if (runtime.checkpoint.phase !== 'native') await runtime.advance('native');
+      await runtime.call(plan('page_2_0', {}));
+      await runtime.call(plan('page_2_0_qa', primary));
+      await runtime.call(plan('page_2_0_identity', identity));
+      let recoveryError: string;
+      try {
+        await runtime.call(plan(retry, null, false));
+        throw new Error('synthetic_review_should_fail');
+      } catch (error) {
+        if (!(error instanceof EngineSiteError) || !['engine_worker_provider_result_unusable', 'engine_worker_saved_result_unusable'].includes(error.code))
+          throw error;
+        recoveryError = error.code;
+      }
+      const chosen = { status: 'held', attempt: 0, candidate: { imageName: 'page_2_0.png', imageSha: primary.candidateSha },
+        review: primary, identity, assessment: { safetyBlocked: false, invalidCitations: 0, findings: [] },
+        reviewReask: { firstError: 'audition_review_uncertain', originalReviewSha: canonicalHash(primary), recoveryError } };
+      await runtime.save(frame, { pageNumber: 2, contextSha: primary.contextSha, status: 'held', attempts: [chosen], chosen });
+      await runtime.call(plan('page_3_0', {}));
+    };
+    for (let invocation = 0; invocation < 4; invocation++) await s.invoke(recipe);
+    const checkpoint = async () => parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: id } }))!.pipelineCache);
+    const prior = await checkpoint();
+    const proof = prior.settledPageRechecks?.[retry];
+    expect(proof).toMatchObject({ pageAssetId: prior.outputs[frame], resultAssetId: prior.calls[retry].resultAssetId,
+      wireSha256: prior.calls[retry].wireSha256, recoveryError: 'engine_worker_provider_result_unusable' });
+    const meter = () => inspectEngineOrderMeter(s.db, prior.authority);
+    expect(await meter()).toMatchObject({ accountedMicroUsd: 177_106, knownEstimateMicroUsd: 177_106, logicalCalls: 4, failedCalls: 1, blocked: false });
+    const saveFixture = (value: typeof prior) => s.pg.query('UPDATE "GenerationJob" SET "pipelineCache"=$1::jsonb WHERE "orderId"=$2',
+      [JSON.stringify({ engineSite: value }), id]);
+    for (const invalid of [
+      { ...prior, settledPageRechecks: undefined },
+      { ...prior, outputs: { ...prior.outputs, [frame]: '00000000-0000-4000-8000-000000000001' } },
+      { ...prior, settledPageRechecks: { [retry]: { ...proof!, wireSha256: 'f'.repeat(64) } } },
+    ]) {
+      await saveFixture(invalid);
+      expect(await meter()).toMatchObject({ accountedMicroUsd: 177_106, failedCalls: 1, blocked: true });
+      await expect(reserveEngineCall(s.db, { authority: prior.authority, call: s.plan('page_3_0').call }))
+        .rejects.toThrow('engine_previous_call_unresolved_or_failed');
+    }
+    await saveFixture(prior);
+    await s.invoke(recipe);
+    await s.invoke(recipe);
+    expect(dispatches).toEqual(['page_2_0', 'page_2_0_qa', 'page_2_0_identity', retry, 'page_3_0']);
+    expect((await checkpoint()).outputs[frame]).toBe(prior.outputs[frame]);
+    expect(await meter()).toMatchObject({ accountedMicroUsd: 177_126, logicalCalls: 5, failedCalls: 1, blocked: false });
+  });
+
   it('reports a budget refusal of a saved review recheck before any second provider dispatch', async () => {
     const step = 'page_0_0_qa', slots = engineOrderSteps(recovery);
     const largest = slots.reduce((a, b) => a.maximumMicroUsd > b.maximumMicroUsd ? a : b);

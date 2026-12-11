@@ -5,6 +5,8 @@ import { NextRequest } from 'next/server';
 import { handleEngineOperator, type EngineOperatorPorts } from '../operator-http';
 import { PersonalBookReview } from '@/app/personal/review/[orderId]/review';
 import { engineQualityHoldDomain } from '../contract';
+import { QUALITY_CATEGORIES } from '@/lib/local-preview-quality';
+import { PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 
 const queue = vi.hoisted(() => ({ send: vi.fn(async () => {}) }));
 vi.mock('../qa-queue', () => ({ enqueueEngineQaOrder: queue.send }));
@@ -15,7 +17,7 @@ vi.mock('react', async importOriginal => {
 import { engineTestDb } from './engine-test-db';
 import { loadEngineOrderSnapshot, startEnginePersonalJob } from '../personal-jobs';
 import { enginePolicyDigest, type EngineSpendPolicy } from '../platform-policy';
-import { parseEngineCheckpoint, runEngineDurableInvocation, type EngineRuntime } from '../durable-worker';
+import { parseEngineCheckpoint, runEngineDurableInvocation, type EngineRuntime, type PreparedEngineCall } from '../durable-worker';
 import type { EnginePrivateStorage } from '../private-storage';
 import { prepareEngineOrder, resolveEngineWizardOptions } from '../personal-orders';
 import { syntheticEngineActivationEnv, syntheticEngineQaEnv, syntheticQaOrigin } from './synthetic-order';
@@ -86,7 +88,7 @@ const story = (stage: 'author' | 'editor') => ({ title: 'תמר ודיני מש�
   resilienceMoments: [{ page: 4, childChoice: 'תמר בוחרת לשחק', whatHelps: 'הציור משותף' }],
   ...(stage === 'editor' ? { editorChanges: ['Corrected the page map fact id.'] } : {}) });
 
-async function heldRepairParent() {
+async function startPaidQaOrder(initialPolicy = policy) {
   const s = await engineTestDb(); stores.push(s);
   const objects = new Map<string, Buffer>();
   const storage: EnginePrivateStorage = { put: async (key, bytes) => { objects.set(key, bytes); }, read: async key => objects.get(key)!,
@@ -97,16 +99,22 @@ async function heldRepairParent() {
     vi.stubEnv('ENGINE_SITE_SOURCE_REVISION', p.sourceRevision); vi.stubEnv('VERCEL_GIT_COMMIT_SHA', p.sourceRevision);
     vi.stubEnv('VERCEL_DEPLOYMENT_ID', deployment); vi.stubEnv('ENGINE_SITE_SPEND_POLICY', JSON.stringify(p));
   };
-  deploy(policy, 'dpl_syntheticOld');
+  deploy(initialPolicy, 'dpl_syntheticOld');
   const qa = prepareEngineOrder({ ...orderInput(), fictionalQa: true }, s.parent, resolveEngineWizardOptions());
   await s.pg.query('UPDATE "WizardSession" SET "sessionId"=$1,data=$2 WHERE id=$3',
     [qa.sessionId, JSON.stringify({ ...qa.snapshot, inputSha256: qa.inputSha256 }), 'synthetic_session']);
   await s.pg.exec('ALTER TABLE "Order" ADD COLUMN "paymentId" text, ADD COLUMN "userId" text, ADD COLUMN "selectedVoice" text, ADD COLUMN "checkoutAttemptToken" text, ADD COLUMN "checkoutAttemptAt" timestamptz');
   await s.pg.query('UPDATE "Order" SET status=$1,"paymentProvider"=NULL,"paymeTransactionId"=NULL,"userId"=$2,"selectedVoice"=$3,data=data || $4::jsonb WHERE id=$5',
     ['pending_payment', s.parent.id, 'dad_v2', JSON.stringify({ storySourceHash: qa.inputSha256, selectedVoice: 'dad_v2' }), orderId]);
-  const payment = { version: 'vercel-qa-queue/v1' as const, deploymentId: 'dpl_syntheticOld', policySha256: enginePolicyDigest(policy) };
+  const payment = { version: 'vercel-qa-queue/v1' as const, deploymentId: 'dpl_syntheticOld', policySha256: enginePolicyDigest(initialPolicy) };
   await confirmEngineQaFakePayment(s.db, orderId, s.parent.id, payment);
-  await startEnginePersonalJob(s.db, orderId, policy);
+  await startEnginePersonalJob(s.db, orderId, initialPolicy);
+  return { ...s, storage, objects, deploy, payment };
+}
+
+async function heldRepairParent() {
+  const s = await startPaidQaOrder();
+  const { storage, deploy, payment } = s;
   const loaded = await loadEngineOrderSnapshot(s.db, orderId);
 
   const posts = { author: 0, editor: 0, readings: 0 };
@@ -677,6 +685,102 @@ describe('generic same-order chain, generation 5 (seven immutable calls, the obs
     expect((await s.activateChain()).epoch).toBe(fulfilled[0].value.epoch);
   });
 });
+
+it('activates only the exact settled recheck, replays the existing pages, and starts page 3 once', async () => {
+  const originalPolicy = { ...policy, engineProfile: { ...policy.engineProfile!, savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY,
+    pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY, pageDeliveryPolicy: PAGE_DELIVERY_LADDER } };
+  const s = await startPaidQaOrder(originalPolicy);
+  const retry = 'page_2_0_qa2', hold = 'engine_previous_call_unresolved_or_failed';
+  const priorPages = { native_page_0: { synthetic: 'cover' }, native_page_1: { synthetic: 'one' } };
+  const reviewWire = { candidateSha: '1'.repeat(64), contextSha: '2'.repeat(64) };
+  const originalReview = { ...reviewWire, landmarkInventory: { objects: [], landmarks: [] },
+    checks: QUALITY_CATEGORIES.map(category => ({ category, verdict: 'pass', observation: 'Synthetic visible evidence', correction: '', issues: [] })) };
+  const identity = { status: 'passed', sameChild: true, subjectVisible: true, reasonCode: 'same_child', threshold: 0.70, resemblanceScore: 0.82 };
+  const input = [{ content: [{ type: 'input_text', text: JSON.stringify({ ...reviewWire, context: {} }) }] }];
+  const reviewed = { status: 'held', attempt: 0, candidate: { imageName: 'page_2_0.png', imageSha: reviewWire.candidateSha },
+    review: originalReview, identity, assessment: { safetyBlocked: false, invalidCitations: 0, findings: [] },
+    reviewReask: { firstError: 'audition_review_uncertain', originalReviewSha: canonicalHash(originalReview),
+      recoveryError: 'engine_worker_provider_result_unusable' } };
+  const page = { pageNumber: 2, contextSha: reviewWire.contextSha, status: 'held', attempts: [reviewed], chosen: reviewed };
+  const outputs = { story_author: {}, page_2_0: {}, page_2_0_qa: originalReview, page_2_0_identity: identity, [retry]: null };
+  const dispatches: string[] = [];
+  const plan = (runtime: EngineRuntime, step: string): PreparedEngineCall => {
+    const a = runtime.checkpoint.sameOrderParentAuthorities?.[0] && step in outputs
+      ? runtime.checkpoint.sameOrderParentAuthorities[0] : runtime.checkpoint.authority;
+    const wire = { step, authority: authorityDigest(a), body: { input } };
+    return { call: { step, wireSha256: canonicalHash(wire), maximumMicroUsd: a.budget.steps.find(slot => slot.id === step)!.maximumMicroUsd },
+      wire, requiredMs: 100, admitSaved: () => {},
+      async execute(_pending, _signal, assertDispatch) {
+        await assertDispatch();
+        dispatches.push(step);
+        return { kind: 'completed', result: { raw: { synthetic: true }, output: step in outputs ? outputs[step as keyof typeof outputs] : {},
+          usable: step !== retry, estimatedMicroUsd: step === retry ? 177_046 : 20 } };
+      } };
+  };
+  const replay = async (runtime: EngineRuntime, head: boolean) => {
+    for (const step of Object.keys(outputs)) {
+      if (step !== retry) await runtime.call(plan(runtime, step));
+      else await expect(runtime.call(plan(runtime, step))).rejects.toMatchObject({ code: 'engine_worker_provider_result_unusable' });
+    }
+    for (const [name, value] of Object.entries(priorPages)) await runtime.save(name, value);
+    await runtime.save('native_page_2', page);
+    if (!head) delete runtime.checkpoint.settledPageRechecks; // Reproduce the old checkpoint, which never carried the proof.
+  };
+  const invoke = (recipe: (runtime: EngineRuntime) => Promise<void>, now = Date.now()) =>
+    runEngineDurableInvocation(s.db, orderId, { storage: s.storage, executor: 'chunk', assertAdmission: async () => {}, recipe, now: () => now });
+  const checkpoint = async () => parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId } }))!.pipelineCache);
+  const ledger = () => s.db.atomicOperationReceipt.findMany({ where: { orderId, kind: { in: ['engine_site_call_claim_v1', 'engine_site_call_result_v1'] } } });
+  for (let hop = 0; hop < Object.keys(outputs).length; hop++) {
+    const result = await invoke(async runtime => {
+      if (runtime.checkpoint.phase !== 'native') await runtime.advance('native');
+      await replay(runtime, false);
+      // Persist the pre-fix shape in this fixture before yielding.
+      await runtime.advance('native');
+    });
+    expect(result.kind).toBe('progress');
+  }
+  const started = Date.now();
+  for (let hop = 0; hop < 3; hop++) {
+    const result = await invoke(async runtime => { await runtime.call(plan(runtime, 'page_3_0')); }, started + hop * 130_000);
+    expect(result).toMatchObject({ kind: 'held', code: hold, operatorParked: hop === 2 });
+  }
+  const held = await checkpoint(), before = await ledger(), parentSteps = Object.keys(outputs).sort();
+  expect(held.calls.page_3_0).toMatchObject({ settled: false, preparedBeforeClaim: true, polls: 0 });
+  expect(dispatches).toEqual(Object.keys(outputs));
+  expect(await inspectEngineOrderMeter(s.db, held.authority)).toMatchObject({ blocked: true, failedCalls: 1, logicalCalls: 5, accountedMicroUsd: 177_126 });
+  const successorPolicy = { ...originalPolicy, sourceRevision: 'b'.repeat(40) };
+  s.deploy(successorPolicy, 'dpl_syntheticRetry');
+  const grant = { version: SAME_ORDER_CONTINUATION, orderId, sourceRevision: successorPolicy.sourceRevision, generation: 1, parentHold: hold,
+    parentAuthoritySha256: authorityDigest(held.authority), parentCheckpointSha256: canonicalHash(held), parentLedgerSha256: storyContinuationLedgerPin(before),
+    originalPaymentSha256: canonicalHash(s.payment), parentSteps, ownedSteps: parentSteps, expiresAt: Date.now() + 600_000,
+    expectedDeliveryFence: (await s.db.order.findUniqueOrThrow({ where: { id: orderId } })).deliveryFenceVersion,
+    settledPageRecheck: { step: retry, wireSha256: held.calls[retry].wireSha256, resultAssetId: held.calls[retry].resultAssetId!,
+      pageAssetId: held.outputs.native_page_2 } };
+  const configure = (value: typeof grant) => vi.stubEnv('ENGINE_SITE_QA_SAME_ORDER_CONTINUATION', JSON.stringify(value));
+  const activate = () => activateEngineSameOrderContinuation(s.db, () => s.storage, orderId, s.parent.id, syntheticQaOrigin);
+  configure({ ...grant, settledPageRecheck: { ...grant.settledPageRecheck, wireSha256: 'f'.repeat(64) } });
+  await expect(activate()).rejects.toThrow('engine_same_order_continuation_hold_changed');
+  configure(grant);
+  const data = await activate();
+  expect(data.runnable).toBe(true);
+  expect(await activate()).toEqual(data);
+  const active = await checkpoint();
+  expect(active.calls.page_3_0).toBeUndefined();
+  expect(active.outputs).toEqual(held.outputs);
+  expect(active.authority.budget).toEqual(held.authority.budget);
+  expect(storyContinuationLedgerPin(await ledger())).toBe(grant.parentLedgerSha256);
+  expect(await inspectEngineOrderMeter(s.db, active.authority)).toMatchObject({ blocked: false, failedCalls: 1, logicalCalls: 5, accountedMicroUsd: 177_126 });
+
+  const progress = await invoke(async runtime => {
+    await expect(runtime.call(plan(runtime, 'page_3_0'))).rejects.toMatchObject({ code: 'engine_settled_page_recheck_prefix_changed' });
+    await replay(runtime, true);
+    await runtime.call(plan(runtime, 'page_3_0'));
+  });
+  expect(progress).toMatchObject({ kind: 'progress', phase: 'native' });
+  expect(dispatches).toEqual([...Object.keys(outputs), 'page_3_0']);
+  expect((await checkpoint()).outputs).toEqual(held.outputs);
+  expect(await inspectEngineOrderMeter(s.db, active.authority)).toMatchObject({ blocked: false, failedCalls: 1, logicalCalls: 6, accountedMicroUsd: 177_146 });
+}, 20_000);
 
 describe('the classified storyboard view for the generic chain, from the server flag to the activation', () => {
   type Button = { children: ReactNode; onClick?: () => void; disabled?: boolean };
