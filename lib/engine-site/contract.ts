@@ -38,7 +38,7 @@ import { LANDMARK_REVIEW_RETIRED_STEP, landmarkReviewContinuationAuthoritySchema
 import { FRAME_REVIEW_MATERIALITY, FRAME_REVIEW_RETIRED_STEP, frameReviewContinuationAuthoritySchema,
   frameReviewSuccessorStep, isFrameReviewSuccessorStep } from './frame-review-materiality';
 import { QA_FRAME_SWEEP_COMPLETE, qaFrameSweepAllowsStep, qaFrameSweepAuthoritySchema } from './qa-frame-sweep-policy';
-import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-draw-policy';
+import { FRAME_CONTINUITY_DRAW_POLICIES } from '@/lib/personal-wizard/frame-continuity-draw-policy';
 import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-policy';
 import { PAGE_EVIDENCE_RECOVERY } from '@/lib/personal-wizard/page-evidence-recovery-policy';
 import { REVIEW_ERROR_RECOVERY } from '@/lib/personal-wizard/review-error-recovery-policy';
@@ -150,7 +150,7 @@ export const engineOrderAuthoritySchema = z.object({
   landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
   frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: the historical page draw. */
-  frameContinuityDrawPolicy: z.literal(FRAME_CONTINUITY_DRAW).optional(),
+  frameContinuityDrawPolicy: z.enum(FRAME_CONTINUITY_DRAW_POLICIES).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: the historical review. */
   reviewCalibrationPolicy: z.literal(REVIEW_CALIBRATION).optional(),
   /** Explicitly selected by the hosted QA spend policy at order creation, on saved-page recovery only. Absent: the historical re-ask. */

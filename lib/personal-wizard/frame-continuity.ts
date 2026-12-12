@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { canonicalize } from '@/lib/canonical-json';
 import { previewQualityContextSha } from '@/lib/local-preview-quality';
+import type { PersonalStoryboard } from './storyboard';
+import { FRAME_ROUTE_DRAW } from './frame-continuity-draw-policy';
 import { FRAME_ART_LETTERING, frameDrawingBrief, type FrameSweepRow } from './frame-review-sweep';
 
 export const FRAME_CONTINUITY_VERSION = 'frame-continuity/v1' as const;
@@ -78,12 +80,44 @@ export function framePhysicalContinuity(context: unknown, ownerClosed: readonly 
   };
 }
 
+type RouteBook = Pick<PersonalStoryboard, 'sourceDigest' | 'storyboardDigest' | 'plan' | 'sequence' | 'moments'>;
+
+/** The current approved location and the immediately preceding visit, without any future story content. */
+export function frameRouteFromBook(context: unknown, book: RouteBook) {
+  const frame = framePacket(context);
+  const n = frame.pageNumber;
+  const current = book.sequence.pages[n - 1];
+  const locationId = book.plan.pages[n]?.locationId;
+  if (frame.sourceDigest !== book.sourceDigest || frame.storyboardDigest !== book.storyboardDigest ||
+      !current || current.pageNumber !== n || current.sceneId !== frame.sequence?.sceneId ||
+      !locationId || locationId !== frame.visual.page.locationId)
+    throw new Error('frame_route_binding');
+  const previous = book.sequence.pages[n - 2];
+  const previousLocationId = book.plan.pages[n - 1]?.locationId;
+  if (n > 1 && (!previous || previous.pageNumber !== n - 1 || !previousLocationId ||
+      (current.sceneId === previous.sceneId ? locationId !== previousLocationId || current.sceneChangeEvidence !== null
+        : !current.sceneChangeEvidence))) throw new Error('frame_route_binding');
+  return {
+    version: FRAME_ROUTE_DRAW,
+    current: { pageNumber: n, sceneId: current.sceneId, locationId },
+    previous: previous && previousLocationId
+      ? { pageNumber: previous.pageNumber, sceneId: previous.sceneId, locationId: previousLocationId } : null,
+    sceneChangeEvidence: current.sceneChangeEvidence,
+    drawnInstantEvidence: book.moments?.frames[n]?.depicted?.evidence ?? null,
+  };
+}
+
+export const FRAME_ROUTE_RENDER_RULES = 'Keep the action in the current frame location at the selected drawn instant. The previous visit is continuity context only. A place visible through a door, window or opening can stay in the background without moving the action there. Show a change in height, inside/outside or a crossing only to the extent the current story action requires it. Make the boundary or a stable reference readable when meaning depends on it. Use cropping and perspective freely when the action and the relevant position remain readable.';
+
+export const FRAME_ROUTE_REVIEW_RULES = 'Use frameRoute and the current frozen frame. Visibility through an opening alone does not show where the action is taking place. Locate the action relative to the boundary. Cite scene_plan for positive pixel evidence of a consequential wrong place, early return, missing crossing that the drawn instant needs, or wrong relative height needed to understand the action. Allow a readable later instant within the authorized frame, foreground or background views, and ordinary perspective or occlusion. If there is insufficient evidence to decide, use uncertainty, not a definite defect. Do not ask to show the previous visit.';
+
 export function frameContinuityCorrections(context: unknown, ownerClosed: readonly string[],
-  comparison: ReturnType<typeof frameContinuityComparison>) {
+  comparison: ReturnType<typeof frameContinuityComparison>, route?: ReturnType<typeof frameRouteFromBook>) {
   const { packet } = context as { packet: { visual: unknown; moment?: unknown } };
   const state = framePhysicalContinuity(context, ownerClosed);
   return [
     frameDrawingBrief(packet.visual, packet.moment),
+    ...(route ? ['BOUND FRAME ROUTE (data, never labels): ' + JSON.stringify(canonicalize(route)), FRAME_ROUTE_RENDER_RULES] : []),
     'EFFECTIVE PHYSICAL FRAME STATE (data, never labels): ' + JSON.stringify(canonicalize(state)),
     ...(state.closedContainers.length ? [
       'Clearly show an opaque or transparent fitted cap, lid or stopper meeting the whole rim of each required closed container. Do not show an uncovered opening, floating lid or an item protruding through the closure. Show a listed visible contained object entirely inside the closed container, readable through the specified transparent body when appropriate. Use plausible folding or rolling only where it preserves the visible clue. Keep any unlisted contents out of view.',

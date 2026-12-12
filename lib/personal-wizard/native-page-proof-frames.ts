@@ -11,7 +11,7 @@ import { ENTITY_MATERIAL_FUNCTION_VERSION } from './storyboard-material-function
 import { trialPageRenderEvidence } from './native-page-render-evidence';
 import { PICTURE_BOOK_REVIEW, PICTURE_BOOK_SCALE_REVIEW, PICTURE_BOOK_SPARSE_LANDMARK_REVIEW, type PictureBookReview } from './picture-book-direction';
 import { nativePageProofSteps, NATIVE_BOOK_FRAMES, NATIVE_BOOK_PAGE_ATTEMPTS, NATIVE_BOOK_REVIEW_REASKS } from './native-page-proof';
-import { FRAME_CONTINUITY_DRAW } from './frame-continuity-draw-policy';
+import { isFrameContinuityDrawPolicy, type FrameContinuityDrawPolicy } from './frame-continuity-draw-policy';
 import { REVIEW_CALIBRATION } from './review-calibration-policy';
 import { REVIEW_ERROR_RECOVERY } from './review-error-recovery-policy';
 import { SINGLE_INSTANCE_REVIEW } from './single-instance-policy';
@@ -36,7 +36,7 @@ function fencedFrames(args:Input,attempts:number,options:{sample?:readonly numbe
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE; landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
-  frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
+  frameContinuityDraw?: FrameContinuityDrawPolicy; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
   singleInstance?: typeof SINGLE_INSTANCE_REVIEW;
   pageDelivery?: typeof PAGE_DELIVERY_LADDER; pageEvidence?: typeof PAGE_EVIDENCE_RECOVERY; companionScaleUnconfigured?: true;
   coverCameraRecovery?: typeof COVER_CAMERA_RECOVERY; coverContinuation?: SavedPageHold; ownerAcceptance?: unknown},
@@ -104,7 +104,7 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE; landmarkReviewContinuation?: SavedFrameReviewTarget;
   frameReviewContinuation?: SavedFrameReviewTarget;
   frameSweep?: FrameSweepControl;
-  frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
+  frameContinuityDraw?: FrameContinuityDrawPolicy; reviewCalibration?: typeof REVIEW_CALIBRATION; reviewErrorRecovery?: typeof REVIEW_ERROR_RECOVERY;
   pageDelivery?: typeof PAGE_DELIVERY_LADDER;
   /** book-record-continue/v1: on the ladder only (the floor ships the best safety-clean attempt, recorded). */
   bookContinuation?: typeof BOOK_RECORD_CONTINUE_V1;
@@ -128,7 +128,7 @@ export async function runNativeBookFrames(args:Input&{resumePages?:Partial<Recor
     fail('page_proof_scope');
   if (verifiedReadmissionPrefix && (!pageDelivery || resumePages || replayAttempts || exhaustedFrameEdit || coverContinuation ||
       landmarkReviewContinuation || frameReviewContinuation || frameSweep)) fail('page_proof_scope');
-  if (frameContinuityDraw !== undefined && (frameContinuityDraw !== FRAME_CONTINUITY_DRAW || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
+  if (frameContinuityDraw !== undefined && (!isFrameContinuityDrawPolicy(frameContinuityDraw) || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
     fail('page_proof_scope');
   if (reviewCalibration !== undefined && (reviewCalibration !== REVIEW_CALIBRATION || savedPageRecovery !== SAVED_PAGE_RECOVERY || frameSweep))
     fail('page_proof_scope');

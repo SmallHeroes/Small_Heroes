@@ -30,8 +30,8 @@ import { PICTURE_BOOK_REVIEW, PICTURE_BOOK_SCALE_REVIEW, PICTURE_BOOK_SPARSE_LAN
 import type { AuditionImage } from './simple-book-illustrations';
 import { AUDITION_FRAME_SWEEP_REVIEW_FILTERED, FRAME_ART_LETTERING, frameDrawingBrief, frameSweepDrawKey, frameSweepImageSchema, frameSweepRowKey, frameSweepRowSchema,
   frameSweepRowsSchema, type FrameSweepRow } from './frame-review-sweep';
-import { FRAME_CONTINUITY_DRAW, frameContinuityDraw, type ContinuityCandidate } from './frame-continuity-draw';
-import { frameContinuityCorrections } from './frame-continuity';
+import { frameContinuityDraw, type ContinuityCandidate } from './frame-continuity-draw';
+import { FRAME_ROUTE_DRAW, isFrameContinuityDrawPolicy, type FrameContinuityDrawPolicy } from './frame-continuity-draw-policy';
 import { CALIBRATED_SCALE_REVIEW_RULES, COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION, withReviewCalibration } from './review-calibration-policy';
 import { candidateVisualIdentityGap, identityCorrectionLine, PAGE_EVIDENCE_RECOVERY, PAGE_EVIDENCE_SAFE_REDRAW_RULE, referenceNotAssessable } from './page-evidence-recovery-policy';
 import { LANDMARK_CONSISTENCY_ERRORS, REVIEW_ERROR_RECOVERY, reviewErrorRecoveryFromContext, unverifiedLandmarkNote } from './review-error-recovery-policy';
@@ -1445,7 +1445,7 @@ export type AnatomyClarityRequest = z.infer<typeof anatomyClarityRequestSchema>;
 /** Render-only current-frame projection. Judge-only unrevealed designs must not condition a scene correction. */
 function currentSceneRenderSource(context: unknown) {
   const c = context as { packet?: Record<string, unknown>; referenceStatus?: unknown;
-    checks?: Pick<ReturnType<typeof auditionPageChecks>, 'castIdentity' | 'instances' | 'notYetRevealed'> };
+    frameRoute?: unknown; checks?: Pick<ReturnType<typeof auditionPageChecks>, 'castIdentity' | 'instances' | 'notYetRevealed'> };
   const packet = c.packet ?? {}, marked = auditionInstanceDistinction(context);
   const instances = marked ? c.checks?.instances : undefined;
   if (marked && !instances) fail('audition_instance_contract');
@@ -1453,6 +1453,7 @@ function currentSceneRenderSource(context: unknown) {
     text: packet.text, visual: packet.visual, sequence: packet.sequence, moment: packet.moment,
     ...(packet.sourceConcurrency!==undefined?{sourceConcurrency:sourceConcurrencyFromContext(context)}:{}),
     ...(packet.sceneRelations !== undefined ? { sceneRelations: sceneRelationsFromContext(context) } : {}),
+    ...(c.frameRoute ? { frameRoute: c.frameRoute } : {}),
     castIdentity: c.checks?.castIdentity, referenceStatus: c.referenceStatus,
     ...(instances ? { instances: { version: instances.version, populations: instances.populations,
       entities: instances.entities.filter(e => e.state === 'visible') },
@@ -1860,7 +1861,7 @@ export async function illustrateReviewedAudition(args: {
   savedPageRecovery?: SavedPageRecovery;
   landmarkReviewCatalogue?: typeof LANDMARK_REVIEW_CATALOGUE;
   /** Opt-in (hosted QA spend policy): each page draw carries its frame brief, physical state and same-scene earlier page. */
-  frameContinuityDraw?: typeof FRAME_CONTINUITY_DRAW;
+  frameContinuityDraw?: FrameContinuityDrawPolicy;
   /** Opt-in (hosted QA spend policy): page reviews tolerate measurement noise in companion scale and keep reader prose separate. */
   reviewCalibration?: typeof REVIEW_CALIBRATION;
   /** Opt-in (hosted QA spend policy): the re-ask names the validation error; an unusable landmark inventory reads as unverified. */
@@ -1930,7 +1931,7 @@ export async function illustrateReviewedAudition(args: {
       args.sample || !args.frameReviewContinuation || args.coverContinuation || sweep.held.reason !== 'edit_exhausted' ||
       sweep.held.pageNumber <= args.frameReviewContinuation.pageNumber || sweep.held.attempts !== 2 || !sweep.held.candidateSha))
     fail('audition_frame_sweep_scope');
-  if (args.frameContinuityDraw !== undefined && (args.frameContinuityDraw !== FRAME_CONTINUITY_DRAW || !args.pageRetryPolicy ||
+  if (args.frameContinuityDraw !== undefined && (!isFrameContinuityDrawPolicy(args.frameContinuityDraw) || !args.pageRetryPolicy ||
       !args.savedPageRecovery || sp || sweep || diagnostic || freshCohort || calibration || args.anatomyRecovery || args.recovery))
     fail('audition_frame_continuity_draw_scope');
   if (args.reviewCalibration !== undefined && (args.reviewCalibration !== REVIEW_CALIBRATION || !args.pageRetryPolicy ||
@@ -2410,7 +2411,7 @@ export async function illustrateReviewedAudition(args: {
       const judged = judgedContexts.get(page.pageNumber);
       return judged && page.pageNumber < pageNumber && page.chosen.candidate ? [{ pageNumber: page.pageNumber, status: page.status,
         image: page.chosen.candidate, context: judged, contextSha: page.contextSha } satisfies ContinuityCandidate] : [];
-    })) : null;
+    }), args.frameContinuityDraw === FRAME_ROUTE_DRAW ? args.book : undefined) : null;
     const { checks, renderChecks = checks } = framed;
     const context = continuity?.context ?? framed.context, contextSha = continuity?.contextSha ?? framed.contextSha;
     const predecessor = continuity ? continuity.reference : adjacentPredecessor;
@@ -2663,7 +2664,7 @@ export async function illustrateReviewedAudition(args: {
           const drawn = [...attempts.flatMap(a => a.candidate ? [a.candidate.imageSha] : []), ...canonical.map(ref => ref.imageSha)];
           // Canonical references only: the frame's own brief and physical state stay; no instruction names an earlier view it is not given.
           const canonicalBase = continuity?.reference ? `${packet.render.prompt}${suffix}\n${pageChecksPrompt(renderChecks, refs)}` +
-            `${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}${oneInstant}\n${frameContinuityCorrections(framed.context, [], null)}` : base;
+            `${args.structuralAnatomy ? ANATOMY_RENDER_RULES : ''}${oneInstant}\n${continuity.canonicalPrompt}` : base;
           const safe = await attemptOnce('page', String(pageNumber), index,
             canonicalBase + auditionCorrections(parent, 'page', TYPED_PAGE_CORRECTION_VERSION, evidence) + PAGE_LADDER_SAFE_REDRAW_RULES +
               (evidence ? PAGE_EVIDENCE_SAFE_REDRAW_RULE : ''), canonical, 'book_identity',

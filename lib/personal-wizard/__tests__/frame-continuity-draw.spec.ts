@@ -1,3 +1,6 @@
+import { frameRouteFromBook, FRAME_ROUTE_REVIEW_RULES } from '../frame-continuity';
+import { FRAME_CONTINUITY_DRAW, FRAME_ROUTE_DRAW } from '../frame-continuity-draw-policy';
+import { pageReviewRules } from '../page-review-rules';
 import { describe, expect, it } from 'vitest';
 import { previewQualityContextSha } from '@/lib/local-preview-quality';
 import { planGPTImageRequest } from '@/lib/generate-image';
@@ -81,5 +84,73 @@ describe('book_identity_continuity image mode', () => {
       'location_scoped_authority', 'scene_continuity_reference'])).toThrow('Invalid explicit book design reference roles');
     // The ordinary mode still truncates at its historical cap.
     expect(plan('book_identity', 5).referenceCountPassed).toBe(4);
+  });
+});
+
+describe('frame-continuity-draw/v2 route authority', () => {
+  const referenceBook = {
+    sourceDigest, storyboardDigest,
+    plan: { pages: [
+      { locationId: 'home' }, { locationId: 'home' }, { locationId: 'bridge' },
+      { locationId: 'bridge' }, { locationId: 'home' },
+    ] },
+    sequence: { pages: [
+      { pageNumber: 1, sceneId: 'first_home', sceneChangeEvidence: null },
+      { pageNumber: 2, sceneId: 'bridge_visit', sceneChangeEvidence: 'They crossed the threshold.' },
+      { pageNumber: 3, sceneId: 'bridge_visit', sceneChangeEvidence: null },
+      { pageNumber: 4, sceneId: 'return_home', sceneChangeEvidence: 'The lantern broke on the way back.' },
+    ] },
+    moments: { frames: [null, null, null, { depicted: { evidence: 'They looked down through the opening.' } }] },
+  } as Parameters<typeof frameRouteFromBook>[1];
+
+  const onBridge = (n: number) => {
+    const ctx = context(n, 'bridge_visit');
+    ctx.packet.visual.page.locationId = 'bridge';
+    return ctx;
+  };
+
+  it('binds an authorized crossing to the exact active and prior places without importing a previous image', () => {
+    const past = supported(1, 'first_home');
+    const drawn = frameContinuityDraw(onBridge(2), [past], referenceBook);
+    expect(drawn.reference).toBeNull();
+    expect(drawn.context).toMatchObject({ frameRoute: {
+      version: FRAME_ROUTE_DRAW,
+      current: { pageNumber: 2, sceneId: 'bridge_visit', locationId: 'bridge' },
+      previous: { pageNumber: 1, sceneId: 'first_home', locationId: 'home' },
+      sceneChangeEvidence: 'They crossed the threshold.',
+    } });
+    expect(drawn.prompt).toContain('Keep the action in the current frame location');
+    expect(drawn.prompt).not.toContain('The lantern broke');
+    expect(drawn.contextSha).toBe(previewQualityContextSha(drawn.context));
+  });
+
+  it('preserves a before/after evidence anchor, and retains the route after removing an image reference for a canonical redraw', () => {
+    const prior = frameContinuityDraw(onBridge(2), [], referenceBook);
+    const drawn = frameContinuityDraw(onBridge(3), [{ pageNumber: 2, image: image(2),
+      status: 'qa_supported', context: prior.context, contextSha: prior.contextSha }], referenceBook);
+    expect(drawn.reference).toEqual(image(2));
+    expect(drawn.prompt).toContain('SAME-SCENE COMPARISON');
+    expect(drawn.canonicalPrompt).not.toContain('SAME-SCENE COMPARISON');
+    expect(drawn.canonicalPrompt).toContain('They looked down through the opening.');
+    expect(drawn.context).toMatchObject({ frameRoute: { sceneChangeEvidence: null } });
+  });
+
+  it('refuses to project another storyboard or to accept a premature location change in the bound packet', () => {
+    expect(() => frameContinuityDraw(onBridge(3), [], { ...referenceBook, storyboardDigest: 'c'.repeat(64) }))
+      .toThrow('frame_route_binding');
+    const early = onBridge(3);
+    early.packet.visual.page.locationId = 'home';
+    expect(() => frameContinuityDraw(early, [], referenceBook)).toThrow('frame_route_binding');
+  });
+
+  it('adds route instructions only to the new policy', () => {
+    const original = frameContinuityDraw(onBridge(2), []);
+    const revised = frameContinuityDraw(onBridge(2), [], referenceBook);
+    expect(original.context).not.toHaveProperty('frameRoute');
+    expect(original.prompt).not.toContain('BOUND FRAME ROUTE');
+    expect(original.contextSha).not.toBe(revised.contextSha);
+    expect(pageReviewRules({ frameContinuityDrawPolicy: FRAME_CONTINUITY_DRAW })).not.toContain(FRAME_ROUTE_REVIEW_RULES);
+    expect(pageReviewRules({ frameContinuityDrawPolicy: FRAME_ROUTE_DRAW })).not.toContain(FRAME_ROUTE_REVIEW_RULES);
+    expect(pageReviewRules({ frameContinuityDrawPolicy: FRAME_ROUTE_DRAW }, true)).toContain(FRAME_ROUTE_REVIEW_RULES);
   });
 });

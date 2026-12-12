@@ -1,5 +1,5 @@
 import { previewQualityContextSha } from '@/lib/local-preview-quality';
-import { frameContinuityComparison, frameContinuityCorrections, framePhysicalContinuity } from './frame-continuity';
+import { frameContinuityComparison, frameContinuityCorrections, framePhysicalContinuity, frameRouteFromBook } from './frame-continuity';
 import type { AuditionImage } from './simple-book-illustrations';
 
 /**
@@ -18,7 +18,8 @@ export type ContinuityCandidate = { pageNumber: number; status: string; image: A
  * landmark instance (`frameContinuityComparison`); a page with none still gets its brief and physical state. Owner-chosen closures are
  * never added here: only the storyboard's own `closure` states count.
  */
-export function frameContinuityDraw(context: unknown, earlier: readonly ContinuityCandidate[]) {
+export function frameContinuityDraw(context: unknown, earlier: readonly ContinuityCandidate[],
+  routeBook?: Parameters<typeof frameRouteFromBook>[1]) {
   const physical = framePhysicalContinuity(context);
   let comparison: ReturnType<typeof frameContinuityComparison> = null;
   for (const page of [...earlier].sort((a, b) => b.pageNumber - a.pageNumber)) {
@@ -33,6 +34,10 @@ export function frameContinuityDraw(context: unknown, earlier: readonly Continui
   const predecessor = comparison
     ? { pageNumber: comparison.pageNumber, ...comparison.image, authority: 'comparison_only_not_canonical' as const }
     : null;
-  const bound = { ...(context as Record<string, unknown>), predecessor, frameContinuity: { ...physical, comparison } };
-  return { context: bound, contextSha: previewQualityContextSha(bound), prompt: frameContinuityCorrections(context, [], comparison), reference };
+  const route = routeBook ? frameRouteFromBook(context, routeBook) : undefined;
+  const bound = { ...(context as Record<string, unknown>), predecessor, frameContinuity: { ...physical, comparison },
+    ...(route ? { frameRoute: route } : {}) };
+  const prompt = frameContinuityCorrections(context, [], comparison, route);
+  const canonicalPrompt = comparison ? frameContinuityCorrections(context, [], null, route) : prompt;
+  return { context: bound, contextSha: previewQualityContextSha(bound), prompt, canonicalPrompt, reference };
 }

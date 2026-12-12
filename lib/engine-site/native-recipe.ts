@@ -290,7 +290,7 @@ export function createEngineNativeRecipe(args: { db: PrismaClient; storage: Engi
         return callNativeReview(step, { ...body, instructions: body.instructions + '\n' + FRAME_SWEEP_REVIEW_RULES }, kind);
       // frame-continuity-draw/v1: the page reviewer judges the same bound physical state the drawing received, with reader prose separate.
       // review-calibration/v1 alone adds only the reader-prose rule.
-      const pageRules = kind !== 'page' ? [] : [...pageReviewRules(authority), ...(reviewError ? [reviewErrorInstruction(reviewError)] : [])];
+      const pageRules = kind !== 'page' ? [] : [...pageReviewRules(authority, Boolean((context as { frameRoute?: unknown })?.frameRoute)), ...(reviewError ? [reviewErrorInstruction(reviewError)] : [])];
       return callNativeReview(step, pageRules.length ? { ...body, instructions: [body.instructions, ...pageRules].join('\n') } : body, kind);
     };
     if(args.locationsRepairPreparation&&args.locationsV2RepairPreparation)engineSiteFail('local_locations_v2_preparation_changed');

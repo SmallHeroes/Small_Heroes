@@ -29,7 +29,7 @@ import { STORY_COMPARISON_OUTPUT_RETRY_POLICY, STORY_COMPARISON_RETRY_SLOT } fro
 import { STORYBOARD_REFUSAL_REPAIR_VERSION } from '@/lib/personal-wizard/storyboard-repair';
 import { SOURCE_CONCURRENCY_VERSION as ENGINE_SOURCE_CONCURRENCY_POLICY } from '@/lib/personal-wizard/storyboard-source-concurrency';
 import { FRAME_REVIEW_MATERIALITY } from './frame-review-materiality';
-import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-draw-policy';
+import { FRAME_CONTINUITY_DRAW_POLICIES } from '@/lib/personal-wizard/frame-continuity-draw-policy';
 import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-policy';
 import { PAGE_EVIDENCE_RECOVERY } from '@/lib/personal-wizard/page-evidence-recovery-policy';
 import { STORYBOARD_REPAIR_CAPACITY, STORYBOARD_SPAN_CAPACITY } from './local-trial-recovery-policy';
@@ -70,7 +70,7 @@ export const engineSpendPolicySchema = z.object({
     storyboardAppearanceSource: z.literal(STORYBOARD_APPEARANCE_SOURCE).optional(),
     landmarkReviewCatalogue: z.literal(LANDMARK_REVIEW_CATALOGUE).optional(),
     frameReviewMateriality: z.literal(FRAME_REVIEW_MATERIALITY).optional(),
-    frameContinuityDrawPolicy: z.literal(FRAME_CONTINUITY_DRAW).optional(),
+    frameContinuityDrawPolicy: z.enum(FRAME_CONTINUITY_DRAW_POLICIES).optional(),
     reviewCalibrationPolicy: z.literal(REVIEW_CALIBRATION).optional(),
     reviewErrorRecoveryPolicy: z.literal(REVIEW_ERROR_RECOVERY).optional(),
     singleInstanceReviewPolicy: z.literal(SINGLE_INSTANCE_REVIEW).optional(),

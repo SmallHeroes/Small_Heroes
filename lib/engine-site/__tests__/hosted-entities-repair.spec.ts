@@ -23,7 +23,7 @@ import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, PAGE_DELIVERY_LADDER, PAGE_R
 import { ReviewedAuditionError } from '@/lib/personal-wizard/simple-book-reviewed-audition';
 import { EngineSiteError } from '../contract';
 import { NARRATION_RETRY_POLICY } from '../narration-retry-policy';
-import { FRAME_CONTINUITY_DRAW } from '@/lib/personal-wizard/frame-continuity-draw-policy';
+import { FRAME_CONTINUITY_DRAW, FRAME_ROUTE_DRAW, type FrameContinuityDrawPolicy } from '@/lib/personal-wizard/frame-continuity-draw-policy';
 import { REVIEW_CALIBRATION } from '@/lib/personal-wizard/review-calibration-policy';
 import { PAGE_EVIDENCE_RECOVERY } from '@/lib/personal-wizard/page-evidence-recovery-policy';
 import { REVIEW_ERROR_RECOVERY } from '@/lib/personal-wizard/review-error-recovery-policy';
@@ -312,8 +312,8 @@ describe('page redraw opt-in reaches the native page runner', () => {
 });
 
 describe('frame continuity draw opt-in reaches the native page runner', () => {
-  const withContinuity = () => engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
-    savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, frameContinuityDrawPolicy: FRAME_CONTINUITY_DRAW } });
+  const withContinuity = (version: FrameContinuityDrawPolicy = FRAME_CONTINUITY_DRAW) => engineSpendPolicySchema.parse({ ...newPolicy, engineProfile: { ...newPolicy.engineProfile,
+    savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, frameContinuityDrawPolicy: version } });
   it('carries frame-continuity-draw/v1 only with saved-page recovery, under the QA queue scope, with no new slots', async () => {
     const policy = withContinuity();
     const a = engineCustomerAuthority('synthetic_order', opts, hash('d'), policy);
@@ -326,7 +326,7 @@ describe('frame continuity draw opt-in reaches the native page runner', () => {
     expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...policy,
       engineProfile: { ...policy.engineProfile, savedPageRecoveryPolicy: undefined } }) })).toThrow('engine_frame_continuity_draw_scope_required');
     expect(() => configuredEngineSpendPolicy({ ...env, ENGINE_SITE_SPEND_POLICY: JSON.stringify({ ...policy, qaWorkerDispatch: undefined }) })).toThrow();
-    for (const [chosen, expected] of [[policy, FRAME_CONTINUITY_DRAW], [newPolicy, undefined]] as const) {
+    for (const [chosen, expected] of [[policy, FRAME_CONTINUITY_DRAW], [withContinuity(FRAME_ROUTE_DRAW), FRAME_ROUTE_DRAW], [newPolicy, undefined]] as const) {
       const f = await fixture('pass', 'pass', { policy: chosen });
       await expect(f.run()).rejects.toBe(handoffBoundary);
       expect(stages.pages.mock.calls.slice(-1)[0][0].frameContinuityDraw).toBe(expected);

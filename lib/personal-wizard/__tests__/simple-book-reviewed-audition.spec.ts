@@ -1,5 +1,5 @@
 import { AUDITION_PAGE_CORRECTION_BUDGET_EXHAUSTED, AUDITION_PAGE_RECHECK_BUDGET_EXHAUSTED, AUDITION_PIXEL_OUTPUT_LIMIT, COVER_CAMERA_RECOVERY, COVER_CONTINUATION_HOLD_OUTPUT, LANDMARK_REVIEW_CATALOGUE, PAGE_REDRAW_RECOVERY, SAVED_PAGE_HOLD_OUTPUT, SAVED_PAGE_RECOVERY } from '../saved-page-recovery-policy';
-import { FRAME_CONTINUITY_DRAW } from '../frame-continuity-draw-policy';
+import { FRAME_CONTINUITY_DRAW, FRAME_ROUTE_DRAW } from '../frame-continuity-draw-policy';
 import { COMPANION_VISUAL_SCALE_REQUIREMENT, REVIEW_CALIBRATION } from '../review-calibration-policy';
 import { REVIEW_ERROR_RECOVERY } from '../review-error-recovery-policy';
 import { ENTITY_MATERIAL_FUNCTION_V2 } from '../engine-continuity-contracts';
@@ -3405,11 +3405,23 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
         sequence: n === 0 ? null : { sceneId: scene, relations: n === 2 ? [{ entityId: 'letter', value: { relation: 'inside', targetId: 'bottle' } }] : [] },
         moment: { requirements: [] } };
     };
-    const continuityRun = async (policy: boolean) => {
+    const continuityRun = async (policy: boolean | typeof FRAME_ROUTE_DRAW) => {
       const run = await proofInput(within, BOOK);
       scenePackets.frame = (...a: unknown[]) => ({ context: continuityPacket(a[2] as number), render: { prompt: `PAGE ${a[2]}` } });
       try {
-        await runNativeBookFrames({ ...run.input, ...recoveryOptions, ...(policy ? { frameContinuityDraw: FRAME_CONTINUITY_DRAW } : {}) });
+        const book = policy === FRAME_ROUTE_DRAW ? {
+          ...run.input.book, sourceDigest: continuityPacket(1).sourceDigest, storyboardDigest: continuityPacket(1).storyboardDigest,
+          plan: { ...run.input.book.plan, pages: Array.from({ length: 9 }, (_, pageNumber) => ({
+            ...run.input.book.plan.pages?.[pageNumber], pageNumber,
+            locationId: continuityPacket(pageNumber).visual.page.locationId,
+          })) },
+          sequence: { ...run.input.book.sequence, pages: run.input.book.sequence.pages.map(p => ({
+            ...p, sceneId: continuityPacket(p.pageNumber).sequence!.sceneId,
+            sceneChangeEvidence: p.pageNumber <= 2 ? null : 'They began another visit.',
+          })) },
+        } : run.input.book;
+        await runNativeBookFrames({ ...run.input, book: book as typeof run.input.book, ...recoveryOptions,
+          ...(policy ? { frameContinuityDraw: policy === true ? FRAME_CONTINUITY_DRAW : policy } : {}) });
       } finally { scenePackets.frame = null; }
       const draws = new Map(run.h.args.render.mock.calls.map(([step, prompt, refs, mode]) =>
         [step, { prompt: prompt as string, refs: (refs as any[]).map(r => r.imageName), mode }]));
@@ -3461,6 +3473,17 @@ describe('companion-scale/v1 actual render/review/resume boundaries (synthetic a
       expect(safe.prompt).toContain(PAGE_LADDER_SAFE_REDRAW_RULES);
       // The review of the safe redraw still judges against its own bound comparison context.
       expect((run.h.contexts.get('page_2_2_qa') as any).frameContinuity.comparison).toMatchObject({ pageNumber: 1 });
+    });
+
+    it('routes the new frame location into both drawing and review in the native page loop', async () => {
+      const { run, draws } = await continuityRun(FRAME_ROUTE_DRAW);
+      expect(draws.get('page_0_0')!.prompt).not.toContain('BOUND FRAME ROUTE');
+      expect(draws.get('page_3_0')!.prompt).toContain('They began another visit.');
+      expect(draws.get('page_3_0')!.refs).toHaveLength(4);
+      const judged = run.h.contexts.get('page_3_0_qa');
+      expect(judged).toMatchObject({ frameRoute: { current: { sceneId: 'beach_night', locationId: 'beach' },
+        previous: { sceneId: 'beach_day', locationId: 'beach' }, sceneChangeEvidence: 'They began another visit.' } });
+      expect((run.h.saved.get('page_3') as SavedPage).contextSha).toBe(previewQualityContextSha(judged));
     });
 
     it('frame-continuity-draw: absent, every draw, prompt and judged context is the historical one', async () => {
