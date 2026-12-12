@@ -688,18 +688,9 @@
   opacity: 0.7;
 }
 
-/* Mobile: controls fixed at bottom so they stay visible above the full-bleed image */
-@media (max-width: 1023px) {
-  .controls {
-    position: fixed;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    z-index: 15;
-    padding: 12px 14px max(12px, env(safe-area-inset-bottom, 0px));
-    background: linear-gradient(to top, rgba(253, 249, 244, 0.95) 30%, rgba(253, 249, 244, 0) 100%);
-    backdrop-filter: blur(4px);
-  }
+.narrationControls {
+  display: flex;
+  gap: 6px;
 }
 
 .controlBtn {
@@ -1755,6 +1746,7 @@
   width: var(--open-left-page-w);
   height: var(--open-left-page-h);
   overflow: hidden;
+  pointer-events: none; /* decorative surface must not cover the illustration retry */
 }
 
 /* ── Masked left-page illustration (BookImageBottomMask.png) ─────────────────────────────────────────
@@ -2639,10 +2631,27 @@
   color: rgba(255, 248, 235, 0.62);
 }
 
-/* Hide bottom controls bar on mobile — swipe + edge arrows replace it. */
+/* Swipe and edge arrows replace page navigation. Keep narration in reach. */
 @media (max-width: 1023px) {
-  .controls {
-    display: none !important;
+  .controls,
+  .controls .pageNavControl,
+  .controls .controlsPageMeta {
+    display: none;
+  }
+
+  .controlsWithMobileNarration {
+    position: fixed;
+    top: max(14px, env(safe-area-inset-top, 0px));
+    right: max(14px, env(safe-area-inset-right, 0px));
+    z-index: 20;
+    display: flex;
+    padding: 0;
+  }
+
+  .narrationControls .controlBtn {
+    min-height: 44px;
+    min-width: 52px;
+    padding: 8px 12px;
   }
 }
 

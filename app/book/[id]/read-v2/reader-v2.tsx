@@ -14,6 +14,8 @@ import {
   storySceneToMobilePage,
   type StoryScene,
 } from '@/lib/book-layout';
+import { nextReaderImageRequest } from '@/lib/reader-image-retry';
+import { SceneIllustration, ReaderIllustrationRetryContext } from './components/SceneIllustration';
 import { useAdjacentImagePreload } from './useAdjacentImagePreload';
 import type { PowerCardRenderInput } from '@/lib/power-cards/types';
 import { DesktopBookSpread } from './components/DesktopBookSpread';
@@ -126,6 +128,7 @@ export default function ReaderV2({
   const userPausedSceneIdRef = useRef<string | null>(null);
   const advancePageAutoRef = useRef<() => void>(() => undefined);
   const touchStartXRef = useRef<number | null>(null);
+  const imageRetryCount = useRef(0);
   const readyHref = readerSourceExitHref(source, resolvedAccessKey);
   // GUY-28: never ship the generation secret to the public client. The in-reader regen control is a
   // dev/creator tool; read the secret ONLY outside production so Next dead-code-eliminates the
@@ -139,6 +142,17 @@ export default function ReaderV2({
     [storyScenes]
   );
   useAdjacentImagePreload(imageUrls, currentSceneIndex, status === 'ready');
+  const retryIllustration = useCallback((url: string) => {
+    if (source.kind !== 'engine_order') return false;
+    const nonce = Date.now().toString(36) + '-' + ++imageRetryCount.current;
+    const freshUrl = nextReaderImageRequest(url, bookId, nonce);
+    if (!freshUrl) return false;
+    // The static page, preloads and physical-turn textures must use the same request.
+    setStoryScenes(scenes => scenes.map(scene => scene.illustration.imageUrl === url
+      ? { ...scene, illustration: { ...scene.illustration, imageUrl: freshUrl } }
+      : scene));
+    return true;
+  }, [bookId, source.kind]);
 
   const hasPerPageAudio = useMemo(() => storyScenes.some((s) => Boolean(s.audioUrl)), [storyScenes]);
   const audioSrcForCurrentScene = useMemo(
@@ -563,7 +577,7 @@ export default function ReaderV2({
     status,
   ]);
 
-  const toggleAudio = useCallback(async () => {
+  const playOrPauseAudio = useCallback(async (restart = false) => {
     if (!handsFreeUnlockedRef.current) {
       await unlockHandsFreeSession();
     }
@@ -590,7 +604,8 @@ export default function ReaderV2({
       audio.load();
     }
 
-    if (audio.paused) {
+    if (restart) audio.currentTime = 0;
+    if (audio.paused || restart) {
       userPausedSceneIdRef.current = null;
       try {
         applyNarrationPlayback(audio);
@@ -623,7 +638,7 @@ export default function ReaderV2({
 
   const onTouchStart = useCallback((event: React.TouchEvent) => {
     // A scroll inside accessible prose must not become an accidental page-turn gesture.
-    if (event.target instanceof Element && event.target.closest('[data-reader-prose]')) {
+    if (event.target instanceof Element && event.target.closest('button, a, [data-reader-prose]')) {
       touchStartXRef.current = null;
       return;
     }
@@ -835,6 +850,7 @@ export default function ReaderV2({
       data-dev-wide-spread={devLayoutFlags.forceWideSpreadScene ?? ''}
       data-dev-wide-portrait={devLayoutFlags.forceWideSpreadPortrait ?? ''}
     >
+      <ReaderIllustrationRetryContext.Provider value={retryIllustration}>
       <a href={readyHref} className={styles.closeBtn} aria-label="יציאה מהספר" onClick={() => stopNarration()}>
         <span className={styles.closeBtnDesktop} aria-hidden>
           ×
@@ -897,10 +913,11 @@ export default function ReaderV2({
                   <article className={`${styles.pageCanvas} ${styles.tplCover}`}>
                     <div className={styles.coverBleed}>
                       {currentScene.illustration.imageUrl ? (
-                        <img
-                          src={currentScene.illustration.imageUrl}
+                        <SceneIllustration
+                          url={currentScene.illustration.imageUrl}
                           alt="כריכת הספר"
-                          className={styles.coverBleedImg}
+                          isCurrent
+                          imageClassName={styles.coverBleedImg}
                         />
                       ) : (
                         <div className={styles.imagePlaceholder}>
@@ -934,7 +951,9 @@ export default function ReaderV2({
             </div>
           </section>
 
-          <div className={styles.controls}>
+          <div className={showAudioButton && handsFreeUnlocked
+            ? styles.controls + ' ' + styles.controlsWithMobileNarration
+            : styles.controls}>
             <p className={styles.controlsPageMeta} aria-live="polite">
               עמוד {currentSceneIndex + 1} מתוך {storyScenes.length}
               {bookTitle ? (
@@ -946,7 +965,7 @@ export default function ReaderV2({
             </p>
             <button
               type="button"
-              className={styles.controlBtn}
+              className={styles.controlBtn + ' ' + styles.pageNavControl}
               onClick={prevManual}
               disabled={
                 (isFirstPage && !showEndScreen && !showPowerCardScreen) ||
@@ -956,20 +975,24 @@ export default function ReaderV2({
               הקודם
             </button>
             {showAudioButton ? (
-              <button type="button" className={styles.controlBtn} onClick={toggleAudio}>
-                {isAudioPlaying ? (
-                  <span className={styles.audioIndicator}>
-                    <span className={styles.audioIndicatorDot} aria-hidden />
-                    השהה
-                  </span>
-                ) : (
-                  'נגן'
-                )}
-              </button>
+              <div className={styles.narrationControls} role="group" aria-label="קריינות לעמוד" dir="rtl">
+                <button type="button" className={styles.controlBtn} onClick={() => void playOrPauseAudio()}>
+                  {isAudioPlaying ? (
+                    <span className={styles.audioIndicator}>
+                      <span className={styles.audioIndicatorDot} aria-hidden />
+                      השהה
+                    </span>
+                  ) : 'נגן'}
+                </button>
+                <button type="button" className={styles.controlBtn} onClick={() => void playOrPauseAudio(true)}
+                  aria-label="השמעת הקריינות מתחילת העמוד">
+                  מהתחלה
+                </button>
+              </div>
             ) : null}
             <button
               type="button"
-              className={styles.controlBtn}
+              className={styles.controlBtn + ' ' + styles.pageNavControl}
               onClick={nextManual}
               disabled={Boolean(physicalPageTurn)}
             >
@@ -1058,6 +1081,7 @@ export default function ReaderV2({
       )}
 
       <audio ref={audioRef} preload="metadata" hidden />
+      </ReaderIllustrationRetryContext.Provider>
     </main>
   );
 }

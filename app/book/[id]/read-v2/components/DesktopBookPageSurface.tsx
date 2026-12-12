@@ -24,7 +24,7 @@ function LoadedIllustrationTexture({ url }: { url: string | null }) {
       <div
         className={`${styles.illustrationPlaceholder} ${styles.leftPageMaskedIllustration}`}
       >
-        <p className={styles.illustrationPlaceholderMsg}>האיור עדיין נטען...</p>
+        <p className={styles.illustrationPlaceholderMsg}>אין איור להצגה בעמוד הזה.</p>
       </div>
     );
   }

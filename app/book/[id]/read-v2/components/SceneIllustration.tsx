@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState } from 'react';
 import { illustrationLoadingAttr } from '@/lib/book-layout';
 import {
   decodeReaderImage,
@@ -15,6 +15,7 @@ type Props = {
   alt: string;
   isCurrent: boolean;
   className?: string;
+  imageClassName?: string;
   wide?: boolean;
 };
 
@@ -31,7 +32,10 @@ function initialIllustrationStatus(url: string | null): IllustrationStatus {
   return getReaderImageCacheState(url) === 'decoded' ? 'loaded' : 'loading';
 }
 
-export function SceneIllustration({ url, alt, isCurrent, className, wide }: Props) {
+export const ReaderIllustrationRetryContext = createContext<((url: string) => boolean) | null>(null);
+
+export function SceneIllustration({ url, alt, isCurrent, className, imageClassName, wide }: Props) {
+  const refreshUrl = useContext(ReaderIllustrationRetryContext);
   const imgRef = useRef<HTMLImageElement>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const [illustrationState, setIllustrationState] = useState<IllustrationState>(() => ({
@@ -62,15 +66,17 @@ export function SceneIllustration({ url, alt, isCurrent, className, wide }: Prop
   }, [url, retryNonce]);
 
   const retry = useCallback(() => {
-    if (!url) return;
+    if (!url || refreshUrl?.(url)) return;
     resetReaderImageCacheUrl(url);
     setRetryNonce((n) => n + 1);
-  }, [url]);
+  }, [url, refreshUrl]);
 
   if (!url || status === 'error') {
     return (
-      <div className={`${styles.illustrationPlaceholder} ${className ?? ''}`} role="img" aria-label={alt}>
-        <p className={styles.illustrationPlaceholderMsg}>האיור עדיין נטען...</p>
+      <div className={`${styles.illustrationPlaceholder} ${className ?? ''}`}>
+        <p className={styles.illustrationPlaceholderMsg} role="status">
+          {url ? 'לא הצלחנו לטעון את האיור.' : 'אין איור להצגה בעמוד הזה.'}
+        </p>
         {url ? (
           <button type="button" className={styles.illustrationRetryBtn} onClick={retry}>
             נסו שוב
@@ -90,7 +96,7 @@ export function SceneIllustration({ url, alt, isCurrent, className, wide }: Prop
         key={`${url}-${retryNonce}`}
         src={url}
         alt={alt}
-        className={`${styles.illustrationImg} ${status === 'loaded' ? styles.illustrationImgLoaded : ''}`}
+        className={`${styles.illustrationImg} ${status === 'loaded' ? styles.illustrationImgLoaded : ''} ${imageClassName ?? ''}`}
         loading={illustrationLoadingAttr(isCurrent)}
         decoding="async"
         onLoad={(event) => {
