@@ -18,7 +18,7 @@ import { assetBytesSha256, loadEnginePrivateAsset } from '../private-assets';
 import { ensureEngineLaunchPolicy, readEngineLaunchPolicy, changeEngineLaunchPolicy } from '../launch-policy';
 import { policyDigest } from '../delivery-gate';
 import { readEngineOperatorHistory } from '../operator-review-store';
-import { ENGINE_BOOK_SCOPE, reconcileEngineBook, recoverEnginePaidJob, decideEngineBook, readEngineFamilyReady, casEngineClaimSendSlot, failEngineOrder } from '../fulfillment';
+import { ENGINE_BOOK_SCOPE, reconcileEngineBook, sendEngineQaBookEmail, recoverEnginePaidJob, decideEngineBook, readEngineFamilyReady, casEngineClaimSendSlot, failEngineOrder } from '../fulfillment';
 import { handleEngineOperator } from '../operator-http';
 import { admitEngineBookEvidence } from '../readmission';
 import { parseEngineCheckpoint, runEngineDurableInvocation } from '../durable-worker';
@@ -503,5 +503,94 @@ describe('personal automatic path + audited launch gate + existing readiness/out
     expect(await reconcileEngineBook(s.db, 'synthetic_order', { storage, origin: 'https://app.example.invalid' })).toMatchObject({ status: 'failed' });
     expect((await s.db.exceptionCase.findFirst())!.status).toBe('refund_pending');
     expect(parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache).authority.imageQuality).toBe('low');
+  }, 120_000);
+});
+describe('qa-book-email-self-send/v1: the protected fake-payment Preview sends its own ready email (no outbox cron on Preview)', () => {
+  const qaPolicy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sourceRevision: 'a'.repeat(40), maximumMicroUsd: 12_000_000,
+    maximumCalls: 200, approvalReference: 'SYNTHETIC_TEST_ONLY', approvedBy: 'synthetic_test', approvedAt: '2026-11-04T00:00:00.000Z',
+    paidProviderActivation: 'owner_approved_live_personal_orders',
+    engineProfile: { version: ENGINE_CURRENT_CUSTOMER_V9, imageModelPolicy: { version: 'image26-local-book/v1', model: 'gpt-image-2.6-sunburst', complexity: 'medium' },
+      savedPageRecoveryPolicy: SAVED_PAGE_RECOVERY, pageRedrawRecoveryPolicy: PAGE_REDRAW_RECOVERY, pageDeliveryPolicy: PAGE_DELIVERY_LADDER } };
+  /** A fictional QA order on the fake-payment Preview env (synthetic-book stubs it for a current-engine policy), launch review off. */
+  const ready = async (key: string | null) => {
+    const s = await syntheticMaterializedEngineBook(image, audio, { policy: { ...qaPolicy, maximumCalls: engineOrderSteps(qaPolicy).length } });
+    stores.push(s); const c = await s.finish();
+    const ports = { storage: s.storage, origin: 'https://app.example.invalid', admit: async () => s.pages as unknown as SavedPage[] };
+    await ensureEngineLaunchPolicy(s.db); const p = await readEngineLaunchPolicy(s.db);
+    if (key) await changeEngineLaunchPolicy(s.db, { expectedPolicySha256: policyDigest(p), idempotencyKey: key, mode: 'off', reason: 'Synthetic' }, 'synthetic_guy');
+    const deliver = async () => { const r = (await claimDueDeliveries(s.db, new Date(), 1))[0]; return r ? processDelivery(s.db, r, {
+      send: async () => ({ providerMessageId: 'synthetic_cron' }), cas: (x, t, e, n) => casEngineClaimSendSlot(s.db, x, t, e, n, ports) }) : null; };
+    return { ...s, c, ports, deliver };
+  };
+  const row = (db: any) => db.deliveryOutbox.findFirst({ where: { orderId: 'synthetic_order', scope: ENGINE_BOOK_SCOPE } });
+  it('a ready book is sent once through the outbox CAS with its dedupe key; a repeat reconcile never sends again', async () => {
+    const s = await ready('self_send_on');
+    expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.paymentProvider).toBe('qa_fake');
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'synthetic_self_send' }));
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toMatchObject({ status: 'ready' });
+    expect(sendBookEmail).toHaveBeenCalledTimes(1);
+    const sent = await row(s.db);
+    expect(sent).toMatchObject({ status: 'sent', providerMessageId: 'synthetic_self_send', sendAttempted: true, sendAttempts: 1 });
+    expect((sendBookEmail.mock.calls[0] as any[])[0]).toMatchObject({ idempotencyKey: sent!.dedupeKey });
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toMatchObject({ status: 'ready' });
+    expect(sendBookEmail).toHaveBeenCalledTimes(1);
+    expect(await claimDueDeliveries(s.db, new Date(), 1)).toEqual([]);
+  }, 120_000);
+  it('without the port, outside Preview, off the fake QA payment, or for a non-QA order the ready row waits for the cron untouched', async () => {
+    const s = await ready('self_send_refusals');
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'never' }));
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', s.ports)).toMatchObject({ status: 'ready' });
+    const untouched = async () => expect(await row(s.db)).toMatchObject({ status: 'scheduled', attempts: 0, sendAttempted: false });
+    await untouched();
+    const refused = async (env: Record<string, string>) => {
+      for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+      expect(await sendEngineQaBookEmail(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toBeNull();
+      vi.stubEnv('VERCEL_ENV', 'preview'); vi.stubEnv('ENGINE_SITE_QA_PAYMENT', 'fake'); vi.stubEnv('ENGINE_SITE_FULFILLMENT_ENABLED', 'true');
+      await untouched();
+    };
+    await refused({ VERCEL_ENV: 'production' });
+    await refused({ VERCEL_ENV: '' }); // the QA scope alone admits an unset env (local); the self-send needs the Preview
+    await refused({ ENGINE_SITE_QA_PAYMENT: 'payme_sandbox' });
+    await refused({ ENGINE_SITE_FULFILLMENT_ENABLED: 'false' });
+    expect(await sendEngineQaBookEmail(s.db, 'synthetic_order', s.ports)).toBeNull(); await untouched();
+    await s.pg.query('UPDATE "Order" SET "paymentProvider"=$1 WHERE id=$2', ['payme', 'synthetic_order']);
+    expect(await sendEngineQaBookEmail(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toBeNull(); await untouched();
+    await s.pg.query('UPDATE "Order" SET "paymentProvider"=$1 WHERE id=$2', ['qa_fake', 'synthetic_order']);
+    expect(sendBookEmail).not.toHaveBeenCalled();
+    expect(await sendEngineQaBookEmail(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toMatchObject({ claimed: 1, sent: 1 });
+    expect(sendBookEmail).toHaveBeenCalledTimes(1);
+  }, 120_000);
+  it('claims only this order\'s engine-book row: an older due row of another scope or order stays for the cron', async () => {
+    const s = await ready('self_send_scope');
+    await s.db.deliveryOutbox.create({ data: { dedupeKey: 'book-ready/synthetic_order/base-book/0', orderId: 'synthetic_order', scope: 'base_book', status: 'scheduled',
+      payload: {}, payloadHash: 'synthetic', manifestId: 'synthetic_manifest', inputVersion: 0, createdAt: new Date(Date.now() - 86_400_000) } });
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'synthetic_scoped' }));
+    await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail });
+    expect(await row(s.db)).toMatchObject({ status: 'sent' });
+    expect(await s.db.deliveryOutbox.findUnique({ where: { dedupeKey: 'book-ready/synthetic_order/base-book/0' } }))
+      .toMatchObject({ status: 'scheduled', attempts: 0, sendAttempted: false });
+    expect(await claimDueDeliveries(s.db, new Date(), 1, { orderId: 'another_order', scope: 'base_book' })).toEqual([]);
+    expect((await claimDueDeliveries(s.db, new Date(), 1))[0]).toMatchObject({ scope: 'base_book' });
+  }, 120_000);
+  it('an operator-approved QA book (launch review on) sends once through the same path; the review hold itself sends nothing', async () => {
+    const s = await ready(null);
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'synthetic_approved' }));
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toMatchObject({ status: 'operator_review' });
+    expect(sendBookEmail).not.toHaveBeenCalled();
+    expect(await decideEngineBook(s.db, 'synthetic_order', { expectedBookSha256: s.c.bookSha256,
+      expectedPolicySha256: policyDigest(await readEngineLaunchPolicy(s.db)), expectedPreviousDecisionSha256: null,
+      idempotencyKey: 'self_send_approve', decision: 'approve', reason: 'Synthetic operator eye only' }, 'synthetic_guy',
+      { ...s.ports, sendBookEmail })).toMatchObject({ status: 'ready' });
+    expect(sendBookEmail).toHaveBeenCalledTimes(1);
+    expect(await row(s.db)).toMatchObject({ status: 'sent', providerMessageId: 'synthetic_approved' });
+  }, 120_000);
+  it('a provider failure stays on the outbox row (normal retry) and never changes the ready book', async () => {
+    const s = await ready('self_send_fail');
+    const sendBookEmail = vi.fn(async () => { throw Error('synthetic_provider_down'); });
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toMatchObject({ status: 'ready' });
+    expect(sendBookEmail).toHaveBeenCalledTimes(1);
+    expect(await row(s.db)).toMatchObject({ sendAttempted: true, sentAt: null });
+    expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.status).toBe('ready');
+    expect(await s.db.exceptionCase.findMany()).toHaveLength(0);
   }, 120_000);
 });

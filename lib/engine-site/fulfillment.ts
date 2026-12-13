@@ -5,8 +5,9 @@ import { z } from 'zod';
 import sharp from 'sharp';
 import { PDFDocument } from 'pdf-lib';
 import { canonicalHash } from '@/lib/canonical-json';
-import { enqueueDelivery, hashPayload, deliveryDedupeKey, type BookReadyPayload, type CasResult } from '@/lib/generation-chunked/delivery-outbox';
-import { lockOrderForExceptionCase, openExceptionCase } from '@/lib/generation-chunked/exception-case';
+import { enqueueDelivery, hashPayload, deliveryDedupeKey, drainOutbox, type BookReadyPayload, type CasResult } from '@/lib/generation-chunked/delivery-outbox';
+import { lockOrderForExceptionCase, openExceptionCase, fencedOutboxTerminalWithException } from '@/lib/generation-chunked/exception-case';
+import type { sendBookReadyEmail } from '@/backend/lib/email';
 import { bookDigest, authorityDigest, engineSiteFail, digestSchema } from './contract';
 import { evaluateAutomaticAcceptance, evaluateLaunchDeliveryGate, launchDeliveryFenceDigest, policyDigest } from './delivery-gate';
 import { readEngineOperatorHistoryInTx, recordEngineOperatorDecision } from './operator-review-store';
@@ -24,7 +25,7 @@ import { runAtomicOperation, hashOperationPayload } from '@/lib/generation-pipel
 import { readEngineOperatorHistory } from './operator-review-store';
 
 import { ENGINE_BOOK_SCOPE, engineFulfillmentEnabled } from './lifecycle-config';
-import { engineOrderPaymentAccepted } from './qa-order-policy';
+import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope } from './qa-order-policy';
 export { ENGINE_BOOK_SCOPE, engineFulfillmentEnabled } from './lifecycle-config';
 export function engineSiteOrigin(value = process.env.NEXT_PUBLIC_APP_URL) {
   if (!value) engineSiteFail('engine_site_origin_required'); const url = new URL(value);
@@ -87,6 +88,8 @@ export async function readEngineFamilyReady(db: PrismaClient, context: EngineRea
   try { return !!await db.$transaction(tx => familyReadyInTx(tx, context)); } catch { return false; }
 }
 export type EngineFulfillmentPorts = { storage: EnginePrivateStorage; origin: string;
+  /** qa-book-email-self-send/v1: only the QA Preview workers pass the real sender; without it a ready book waits for the outbox cron. */
+  sendBookEmail?: typeof sendBookReadyEmail;
   /** Synthetic test seams; production always uses the real compiler/raw-evidence admission and media decoder. */
   admit?: typeof admitEngineBookEvidence; decodeAudio?: typeof decodeEngineAudio;
   /** Time slice for resumable admission. The queue and cron leave headroom below their hard function limits. */
@@ -368,10 +371,39 @@ export async function failEngineOrder(db: PrismaClient, orderId: string, reason:
   } }).catch(error => { if (error?.code === 'engine_terminal_external_hold') return { status: 'external_hold' as const }; throw error; });
 }
 export async function reconcileEngineBook(db: PrismaClient, orderId: string, ports: EngineFulfillmentPorts) {
-  try { return await reconcileEngineBookAttempt(db, orderId, ports); }
+  let result: Awaited<ReturnType<typeof reconcileEngineBookAttempt>> | Awaited<ReturnType<typeof failEngineOrder>> |
+    Awaited<ReturnType<typeof recordEngineInfrastructureFault>>;
+  try { result = await reconcileEngineBookAttempt(db, orderId, ports); }
   catch (error) {
     return engineDeterministicFailure(error) ? failEngineOrder(db, orderId, 'engine_acceptance_evidence_failed')
       : recordEngineInfrastructureFault(db, orderId, 'fulfillment', error);
+  }
+  if (result.status === 'ready') await sendEngineQaBookEmail(db, orderId, ports);
+  return result;
+}
+
+/**
+ * qa-book-email-self-send/v1. Vercel crons do not run on Preview, so on the protected fake-payment QA Preview a ready engine
+ * book sends its own queued email right away. It goes through the same outbox claim, send-time CAS, idempotency key and
+ * terminal handling as the cron, limited to this order's engine-book row. Production keeps the cron only. An email failure
+ * stays on the outbox row (retry/exception as usual) and never changes the book's result.
+ */
+export async function sendEngineQaBookEmail(db: PrismaClient, orderId: string, ports: EngineFulfillmentPorts) {
+  const sendBookEmail = ports.sendBookEmail;
+  if (!sendBookEmail || process.env.VERCEL_ENV !== 'preview' || engineQaScope()?.payment !== 'fake' || !engineFulfillmentEnabled()) return null;
+  const sendPorts = { storage: ports.storage, origin: ports.origin };
+  try {
+    const order = await db.order.findUnique({ where: { id: orderId }, select: { paymentProvider: true } });
+    if (order?.paymentProvider !== ENGINE_QA_FAKE_PROVIDER) return null;
+    return await drainOutbox(db, { limit: 1, only: { orderId, scope: ENGINE_BOOK_SCOPE } }, {
+      cas: (row, token, leaseExpiresAt, now) => casEngineClaimSendSlot(db, row, token, leaseExpiresAt, now, sendPorts),
+      send: (payload, idempotencyKey) => sendBookEmail({ ...payload, idempotencyKey }),
+      terminal: (row, token, outboxData, kind, reason, now) =>
+        fencedOutboxTerminalWithException(db, { row, token, outboxData, kind, reason, now }),
+    });
+  } catch (error) {
+    console.error('[engine-qa-book-email]', orderId, error instanceof Error ? error.message.slice(0, 200) : 'unknown');
+    return null;
   }
 }
 async function reconcileEngineBookAttempt(db: PrismaClient, orderId: string, ports: EngineFulfillmentPorts) {

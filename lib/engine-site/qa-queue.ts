@@ -18,6 +18,7 @@ import { configuredEngineSpendPolicy, ENGINE_QA_QUEUE_DISPATCH, engineQaQueueBin
 import { runQueuedQaPersonalWorker } from './production-worker';
 import { matchesEngineQaQueuePayment } from './qa-fake-payment';
 import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope } from './qa-order-policy';
+import { sendBookReadyEmail } from '@/backend/lib/email';
 
 export const ENGINE_QA_QUEUE_TOPIC = 'engine-qa-book-v1';
 const POLL_SECONDS = 15;
@@ -60,6 +61,7 @@ async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy
     if (!engineFulfillmentEnabled() || !await mayAcceptSealedQaBook(db, wake.orderId)) return null;
     const result = await reconcileEngineBook(db, wake.orderId, {
       storage: productionEnginePrivateStorage(), origin: engineSiteOrigin(), acceptanceBudgetMs: 160_000,
+      sendBookEmail: sendBookReadyEmail, // qa-book-email-self-send/v1 (reconcile gates it to the fake-payment Preview)
     });
     if (result.status === 'acceptance_pending') return 2;
     return ['retry_scheduled', 'busy'].includes(result.status) ? BACKOFF_SECONDS : null;

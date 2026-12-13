@@ -161,8 +161,11 @@ export async function enqueueDelivery(
  * Atomically claim due rows (scheduled, or crashed-processing past lease, or failed past backoff) — one
  * worker per row via FOR UPDATE SKIP LOCKED. Increments attempts + sets a processing lease.
  */
-export async function claimDueDeliveries(prisma: PrismaClient, now: Date, limit: number): Promise<DeliveryOutbox[]> {
+export async function claimDueDeliveries(prisma: PrismaClient, now: Date, limit: number,
+  only?: { orderId: string; scope: string }): Promise<DeliveryOutbox[]> {
   const leaseExpiry = new Date(now.getTime() + LEASE_MS);
+  // Optional single-order claim (QA Preview self-send): the same eligibility, lease and lock, limited to one order's scope.
+  const onlyOrder = only?.orderId ?? null, onlyScope = only?.scope ?? null;
   const rows = await prisma.$queryRaw<DeliveryOutbox[]>`
     UPDATE "DeliveryOutbox" SET
       "status" = 'processing',
@@ -176,6 +179,7 @@ export async function claimDueDeliveries(prisma: PrismaClient, now: Date, limit:
         OR ("status" = 'failed' AND "nextAttemptAt" IS NOT NULL AND "nextAttemptAt" <= ${now})
       )
       AND ("nextAttemptAt" IS NULL OR "nextAttemptAt" <= ${now})
+      AND (${onlyOrder}::text IS NULL OR ("orderId" = ${onlyOrder}::text AND "scope" = ${onlyScope}::text))
       ORDER BY "createdAt" ASC
       LIMIT ${limit}
       FOR UPDATE SKIP LOCKED
@@ -355,9 +359,10 @@ export type DrainSummary = { claimed: number; sent: number; superseded_by_manife
  * lease/fencing race surface to one row (a failure is one row, not a batch). A larger limit is still supported
  * (the SKIP-LOCKED proof seeds many), but production runs single-claim.
  */
-export async function drainOutbox(prisma: PrismaClient, opts: { limit?: number }, deps: OutboxDeps): Promise<DrainSummary> {
+export async function drainOutbox(prisma: PrismaClient, opts: { limit?: number; only?: { orderId: string; scope: string } },
+  deps: OutboxDeps): Promise<DrainSummary> {
   const now = deps.now?.() ?? new Date();
-  const rows = await claimDueDeliveries(prisma, now, opts.limit ?? 1);
+  const rows = await claimDueDeliveries(prisma, now, opts.limit ?? 1, opts.only);
   const summary: DrainSummary = { claimed: rows.length, sent: 0, superseded_by_manifest: 0, delivery_blocked: 0, invalid_payload: 0, failed: 0, retry: 0, lost_lease: 0 };
   for (const row of rows) {
     const outcome = await processDelivery(prisma, row, deps);
