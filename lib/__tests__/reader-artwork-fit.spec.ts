@@ -34,8 +34,17 @@ describe('complete artwork reader policy, not a pixel verdict', () => {
     expect(surface).toContain('key={spread.sceneId}');
     expect(surface).toContain('tabIndex={isCurrent && !textureOnly ? 0 : -1}');
     expect(surface).toContain('aria-label="טקסט הסיפור"');
+  });
+  it('ignores swipe starts on prose, buttons and links', () => {
     const reader = fs.readFileSync(path.join(root, 'reader-v2.tsx'), 'utf8');
-    expect(reader).toContain("event.target.closest('[data-reader-prose]')");
+    const touchStart = reader.split(/\bconst\s+onTouchStart\s*=/)[1]?.split(/\bconst\s+onTouchEnd\s*=/)[0];
+    const guard = touchStart?.match(
+      /\bif\s*\(\s*event\.target\s+instanceof\s+Element\s*&&\s*event\.target\.closest\s*\(\s*(['"`])([^'"`]+)\1\s*,?\s*\)\s*\)\s*\{\s*touchStartXRef\.current\s*=\s*null\s*;?\s*return\s*;?\s*\}/,
+    );
+    expect(guard?.[2].split(',').map((selector) => selector.trim())).toEqual(
+      expect.arrayContaining(['[data-reader-prose]', 'button', 'a']),
+    );
+    expect(reader).toMatch(/\bonTouchStart\s*=\s*\{\s*onTouchStart\s*\}/);
   });
   it('keeps physical turn slices using the same desktop surface', () => {
     const texture = fs.readFileSync(path.join(root, 'components/DesktopBookPageSurface.tsx'), 'utf8');

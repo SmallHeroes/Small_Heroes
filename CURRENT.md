@@ -1,5 +1,10 @@
 # SmallHeroes — Current Technical State
 
+## 2026-12-13 — Reader swipe test correction for Claude Code re-gate
+
+- Claude Code returned technical HOLD on `4b0b4a58..d3a3bc1b` for a stale Reader source assertion. The test on `codex/ido-book-quality-20261212` now checks that the wired touch-start handler clears the swipe origin and returns for prose, buttons and links.
+- TypeScript passed. The seven Reader suites passed 56 tests, and the three frame-route suites passed 573 tests with one skip. The earlier repository check's ordinary phase failed to launch and was not rerun for this correction. The v2 prompt wording, historical QA repair route and binding error classification are deferred. Claude Code re-gate is pending.
+
 ## 2026-12-12 — Personal Reader recovery and opt-in frame route
 
 - Ido's nine delivered QA pages complete the book. The product review found a consequential return to bedroom scale in story spreads 6–7 before the actual landing in spread 8. QA continuation explicitly permits selected safe and reviewed pages with recorded material residuals. The existing continuity image reference is same visit and same landmark only. The exact saved authored route still needs review before attributing Ido's images to a storyboard or selection defect.
