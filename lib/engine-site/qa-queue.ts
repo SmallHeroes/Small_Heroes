@@ -75,15 +75,16 @@ export async function enqueueEngineQaEmailRetry(db: PrismaClient, orderId: strin
  * retry is due. Only a qa_fake order; the wake runs the provider-free reconcile branch below, bounded by ENGINE_INFRA_MAX_FAILURES
  * (the third fault parks the order on an infrastructure hold, which that branch does not run).
  */
-export async function enqueueEngineQaReconcileRetry(db: PrismaClient, orderId: string) {
+export async function enqueueEngineQaReconcileRetry(db: PrismaClient, orderId: string, stableEpoch?: number) {
   const binding = engineQaQueueBinding(configuredEngineSpendPolicy());
   if (!binding) return false;
   const order = await db.order.findUnique({ where: { id: orderId }, select: { paymentProvider: true } });
   if (order?.paymentProvider !== ENGINE_QA_FAKE_PROVIDER) return false;
   const fault = await db.wizardSession.findUnique({ where: { sessionId: engineRecoveryKey(orderId, 'fulfillment') } });
   const nextAt = (fault?.data as { nextAt?: number } | null)?.nextAt, now = Date.now();
-  const due = typeof nextAt === 'number' && nextAt > now ? nextAt : now + BACKOFF_SECONDS * 1000;
-  await publish(wakeSchema.parse({ ...binding, orderId, hop: 0, epoch: due }), Math.ceil((due - now) / 1000) + 1);
+  // A pending fault's nextAt, else the caller's stable epoch (the status kick: its approval time, one key for every poll), else now.
+  const due = typeof nextAt === 'number' && nextAt > now ? nextAt : stableEpoch ?? now + BACKOFF_SECONDS * 1000;
+  await publish(wakeSchema.parse({ ...binding, orderId, hop: 0, epoch: due }), Math.max(1, Math.ceil((due - now) / 1000) + 1));
   return true;
 }
 

@@ -394,10 +394,11 @@ function failUndeliveredEngineOrder(db: PrismaClient, orderId: string, reason: s
 export async function reconcileEngineBook(db: PrismaClient, orderId: string, ports: EngineFulfillmentPorts) {
   let result: Awaited<ReturnType<typeof reconcileEngineBookAttempt>> | Awaited<ReturnType<typeof failEngineOrder>> |
     Awaited<ReturnType<typeof recordEngineInfrastructureFault>>;
+  // A fault anywhere in the attempt (its first reads included) still reaches the QA follow-up below.
   try { result = await reconcileEngineBookAttempt(db, orderId, ports); }
   catch (error) {
-    return engineDeterministicFailure(error) ? failUndeliveredEngineOrder(db, orderId, 'engine_acceptance_evidence_failed')
-      : recordEngineInfrastructureFault(db, orderId, 'fulfillment', error);
+    result = engineDeterministicFailure(error) ? await failUndeliveredEngineOrder(db, orderId, 'engine_acceptance_evidence_failed')
+      : await recordEngineInfrastructureFault(db, orderId, 'fulfillment', error);
   }
   // qa-book-email-self-send/v3: on the fake-payment QA Preview a ready (or stalled-in-delivery) book sends its own email. Outside a
   // queue wake (operator approve), whatever is still pending afterwards gets a wake: the email's retry, or, for an approval whose
@@ -520,7 +521,9 @@ async function scheduleEngineQaFollowUp(db: PrismaClient, orderId: string, statu
     console.error('[engine-qa-book-email-retry]', orderId, error instanceof Error ? error.message.slice(0, 200) : 'unknown');
     return null;
   }
-}async function reconcileEngineBookAttempt(db: PrismaClient, orderId: string, ports: EngineFulfillmentPorts) {
+}
+
+async function reconcileEngineBookAttempt(db: PrismaClient, orderId: string, ports: EngineFulfillmentPorts) {
   await ensureEngineLaunchPolicy(db);
   const job = await db.generationJob.findUnique({ where: { orderId } });
   if (!job) return { status: 'preparing' as const };

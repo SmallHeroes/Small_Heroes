@@ -53,6 +53,19 @@ export async function kickEngineQaOrder(db: PrismaClient, orderId: string, userI
   return 'woken' as const;
 }
 
+/** The time of the order's latest operator decision when it is an approval, else null. Reconcile re-validates the full history. */
+async function latestQaApprovalAt(db: PrismaClient, orderId: string) {
+  const rows = await db.atomicOperationReceipt.findMany({ where: { orderId, kind: 'engine_site_operator_review_v1' },
+    select: { result: true, createdAt: true } });
+  let latest: { sequence: number; decision: unknown; at: number } | null = null;
+  for (const row of rows) {
+    const decision = (row.result as { value?: { decision?: { sequence?: unknown; decision?: unknown } } } | null)?.value?.decision;
+    if (typeof decision?.sequence !== 'number') continue;
+    if (!latest || decision.sequence > latest.sequence) latest = { sequence: decision.sequence, decision: decision.decision, at: row.createdAt.getTime() };
+  }
+  return latest?.decision === 'approve' ? latest.at : null;
+}
+
 /**
  * Queue mode has no Preview cron. A runnable order whose chain stopped (a lost first wake, a dropped successor) gets one new wake per
  * stalled state: its epoch is the stalled row's last update, so repeated polls of the same stall share one idempotency key. The wake
@@ -74,6 +87,15 @@ async function restartStalledQaQueue(db: PrismaClient, orderId: string, qa: NonN
     if (order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER || !engineOrderPaymentAccepted(order, sessionId)) return 'idle' as const;
     const { enqueueEngineQaEmailRetry } = await import('./qa-queue');
     return await enqueueEngineQaEmailRetry(db, orderId) ? 'enqueued' as const : 'idle' as const;
+  }
+  // An approved book still on its operator-review hold (its approval's reconcile faulted or the request died after the commit): one
+  // provider-free reconcile wake, keyed by the approval, so every poll of the same state shares one idempotency key.
+  if (order.status === 'needs_human_qa' && order.deliveryHoldReason === 'engine_site_hold:operator_review') {
+    if (order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER || !engineOrderPaymentAccepted(order, sessionId)) return 'idle' as const;
+    const approvedAt = await latestQaApprovalAt(db, orderId);
+    if (approvedAt === null) return 'idle' as const;
+    const { enqueueEngineQaReconcileRetry } = await import('./qa-queue');
+    return await enqueueEngineQaReconcileRetry(db, orderId, approvedAt) ? 'enqueued' as const : 'idle' as const;
   }
   if (!['paid', 'generating'].includes(order.status) || order.deliveryHoldReason !== null || order.manualReviewRequired ||
       order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER || !engineOrderPaymentAccepted(order, sessionId)) return 'idle' as const;

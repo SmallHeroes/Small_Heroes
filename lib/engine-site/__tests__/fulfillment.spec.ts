@@ -636,6 +636,25 @@ describe('qa-book-email-self-send/v3: the protected fake-payment Preview sends i
     expect(sendBookEmail).toHaveBeenCalledTimes(1);
     expect(await row(s.db)).toMatchObject({ status: 'sent', providerMessageId: 'synthetic_after_retry' });
   }, 120_000);
+  it('an approval whose reconcile faults on its first job read still leaves one reconcile-retry wake', async () => {
+    const s = await ready(null);
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', s.ports)).toMatchObject({ status: 'operator_review' });
+    const findUnique = s.db.generationJob.findUnique.bind(s.db.generationJob);
+    let fail = true;
+    vi.spyOn(s.db.generationJob, 'findUnique').mockImplementation((async (args: any) => {
+      if (fail && (await s.db.atomicOperationReceipt.findMany({ where: { orderId: 'synthetic_order', kind: 'engine_site_operator_review_v1' } })).length) {
+        fail = false; throw Error('synthetic_db_blip');
+      }
+      return findUnique(args);
+    }) as any);
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'never' }));
+    expect(await approve(s, sendBookEmail, 'self_send_approve_job_blip')).toMatchObject({ status: 'retry_scheduled' });
+    expect(fail).toBe(false);
+    expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))).toMatchObject({ status: 'needs_human_qa',
+      deliveryHoldReason: 'engine_site_hold:operator_review' });
+    expect(reconcileRetry).toHaveBeenCalledTimes(1);
+    expect(sendBookEmail).not.toHaveBeenCalled();
+  }, 120_000);
   it('a provider failure stays on the outbox row (normal retry) and never changes the ready book', async () => {
     const s = await ready('self_send_fail');
     const sendBookEmail = vi.fn(async () => { throw Error('synthetic_provider_down'); });

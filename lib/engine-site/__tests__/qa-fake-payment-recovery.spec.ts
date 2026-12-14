@@ -293,6 +293,27 @@ describe('deployment-bound hosted QA queue', () => {
     await handleEngineQaQueueWake(db, retry);
     expect(route.reconcile).not.toHaveBeenCalled(); expect(route.send).not.toHaveBeenCalled();
     await pg.query(`UPDATE "Order" SET status='ready', "deliveryHoldReason"=NULL WHERE id=$1`, [orderId]);
+    // The status kick of an approved book still on its review hold (its approval's reconcile faulted, or the request died after the
+    // commit) publishes one reconcile wake keyed by the approval; an unapproved or rejected book gets none.
+    await pg.query(`UPDATE "Order" SET status='needs_human_qa', "deliveryHoldReason"='engine_site_hold:operator_review' WHERE id=$1`, [orderId]);
+    route.send.mockClear();
+    expect(await kick()).toBe('idle');
+    const review = (sequence: number, decision: string) => db.atomicOperationReceipt.create({ data: { orderId,
+      operationKey: `synthetic-review-${sequence}`, kind: 'engine_site_operator_review_v1', payloadHash: 'synthetic',
+      result: { value: { decision: { sequence, decision } } }, createdAt: new Date(Date.now() - 600_000 + sequence) } });
+    await review(1, 'approve');
+    expect(await kick()).toBe('enqueued');
+    expect(await kick()).toBe('enqueued');
+    expect(route.send).toHaveBeenCalledTimes(2);
+    expect(route.send.mock.calls[1][2].idempotencyKey).toBe(route.send.mock.calls[0][2].idempotencyKey);
+    expect(route.send.mock.calls[0][1]).toMatchObject({ wake: { orderId, hop: 0 } });
+    expect(route.send.mock.calls[0][2]).toMatchObject({ delaySeconds: 1 });
+    await review(2, 'reject');
+    route.send.mockClear();
+    expect(await kick()).toBe('idle');
+    expect(route.send).not.toHaveBeenCalled();
+    await pg.query(`DELETE FROM "AtomicOperationReceipt" WHERE "orderId"=$1 AND kind='engine_site_operator_review_v1'`, [orderId]);
+    await pg.query(`UPDATE "Order" SET status='ready', "deliveryHoldReason"=NULL WHERE id=$1`, [orderId]);
     // A replacement Preview (a new deployment binding) still delivers a ready book's email; generation stays pinned to the payment's.
     vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_replacementQA');
     route.emailDelay.mockResolvedValueOnce(state(3, due + 120_000));
