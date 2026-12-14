@@ -296,6 +296,18 @@ export async function processDelivery(prisma: PrismaClient, row: DeliveryOutbox,
     return 'failed';
   }
 
+  // An expired claim of a row that already used every provider attempt never reaches the provider again (the in-catch cap only
+  // covers an attempt that threw). Same terminal as an exhausted throw: the outcome is ambiguous.
+  if (row.sendAttempts >= OUTBOX_MAX_SEND_ATTEMPTS) {
+    const ok = await terminal(
+      { status: 'failed', failureClass: FAILURE_SEND_AMBIGUOUS, nextAttemptAt: null, leaseExpiresAt: null, lastError: 'send_attempts_exhausted' },
+      'send_ambiguous',
+      'send_attempts_exhausted',
+      now,
+    );
+    return ok ? 'failed' : 'lost_lease';
+  }
+
   // (P1-f) The single atomic send-time CAS. Renews the lease + records the provider attempt IFF the
   // row is still ours AND the live truth matches its binding. No live re-evaluation, no asset download.
   const cas = await deps.cas(row, token, new Date(now.getTime() + LEASE_MS), now);

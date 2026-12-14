@@ -48,8 +48,9 @@ async function runWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 
   const reconcile = async () => {
     const result = await reconcileEngineBook(db, orderId, {
       storage, origin: engineSiteOrigin(), acceptanceBudgetMs: queued ? 480_000 : 180_000,
-      // qa-book-email-self-send/v1: the QA queue has no outbox cron on Preview; reconcile gates this to the fake-payment Preview.
-      ...(queued ? { sendBookEmail: sendBookReadyEmail } : {}),
+      // qa-book-email-self-send: the QA queue has no outbox cron on Preview; reconcile gates this to the fake-payment Preview, and the
+      // queue wake that ran this worker publishes the email's retry before it acks.
+      ...(queued ? { sendBookEmail: sendBookReadyEmail, emailRetry: 'caller' as const } : {}),
     });
     return ['acceptance_pending', 'retry_scheduled', 'busy'].includes(result.status);
   };

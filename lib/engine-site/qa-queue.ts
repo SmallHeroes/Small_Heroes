@@ -8,8 +8,8 @@ import { ENGINE_SITE_PROTOCOL } from './contract';
 import { parseEngineCheckpoint } from './durable-worker';
 import { ENGINE_ORDER_ABSOLUTE_DEADLINE_MS, engineAbsoluteDeadlineExpired } from './execution-deadlines';
 import { recordEngineInfrastructureFault } from './failure-policy';
-import { engineFulfillmentEnabled, engineQaBookEmailRetryDelay, engineSiteOrigin, failEngineOrder, reconcileEngineBook, recoverEnginePaidJob,
-  sendEngineQaBookEmail } from './fulfillment';
+import { engineFulfillmentEnabled, engineQaBookEmailRetryDelay, engineSiteOrigin, failEngineOrder, reconcileEngineBook, recoverEnginePaidJob } from './fulfillment';
+
 import { productionEnginePrivateStorage } from './private-storage';
 import { mayAcceptSealedQaBook } from './qa-sealed-acceptance';
 import { reconcileEngineGeneration } from './generation-backstop';
@@ -57,43 +57,61 @@ export function enqueueSealedQaAcceptance(orderId: string, binding: EngineQaQueu
   return publish(wakeSchema.parse({ ...binding, orderId, hop: 0, epoch, acceptanceOnly: true }), 0);
 }
 
-/** qa-book-email-self-send/v2: a ready QA book's pending email retries through this queue (Preview has no outbox cron). The epoch
- * is the outbox row's claim version, so repeated schedules after one attempt share an idempotency key. */
-export async function enqueueEngineQaEmailRetry(orderId: string, epoch: number, delaySeconds: number) {
+/**
+ * qa-book-email-self-send/v3: Preview has no outbox cron, so a ready QA book's pending email retries through this queue. Every
+ * publisher (reconcile outside a wake, a wake that handled the book, the parent's status kick) publishes the same wake for one pending
+ * state: hop 0, epoch = the moment the row is next due. One state, one queue idempotency key; nothing forks.
+ */
+export async function enqueueEngineQaEmailRetry(db: PrismaClient, orderId: string) {
   const binding = engineQaQueueBinding(configuredEngineSpendPolicy());
-  if (!binding) return;
-  await publish(wakeSchema.parse({ ...binding, orderId, hop: 0, epoch }), delaySeconds);
+  const pending = binding ? await engineQaBookEmailRetryDelay(db, orderId) : null;
+  if (!binding || !pending) return false;
+  await publish(wakeSchema.parse({ ...binding, orderId, hop: 0, epoch: pending.dueMs }), pending.seconds);
+  return true;
 }
+
+/** Inside a wake: publish the pending email's retry before this wake acks (a publish failure redelivers the wake). A wake that
+ * arrived before its row was due (same pending state) continues its own chain on the next hop instead of reusing a spent key. */
+async function continueQaBookEmail(db: PrismaClient, wake: Wake, binding: EngineQaQueueBinding): Promise<null> {
+  const pending = await engineQaBookEmailRetryDelay(db, wake.orderId);
+  if (!pending) return null;
+  const sameState = wake.epoch === pending.dueMs && !wake.acceptanceOnly;
+  await publish(wakeSchema.parse({ ...binding, orderId: wake.orderId, hop: sameState ? wake.hop + 1 : 0, epoch: pending.dueMs }), pending.seconds);
+  return null;
+}
+
+const qaEmailPorts = () => ({ storage: productionEnginePrivateStorage(), origin: engineSiteOrigin(), acceptanceBudgetMs: 160_000,
+  sendBookEmail: sendBookReadyEmail, emailRetry: 'caller' as const });
 
 async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy, binding: EngineQaQueueBinding): Promise<number | null> {
   if (wake.acceptanceOnly) {
     if (!engineFulfillmentEnabled() || !await mayAcceptSealedQaBook(db, wake.orderId)) return null;
-    const result = await reconcileEngineBook(db, wake.orderId, {
-      storage: productionEnginePrivateStorage(), origin: engineSiteOrigin(), acceptanceBudgetMs: 160_000,
-      sendBookEmail: sendBookReadyEmail, // qa-book-email-self-send/v1 (reconcile gates it to the fake-payment Preview)
-    });
+    // qa-book-email-self-send (reconcile gates the sender to the fake-payment Preview); this wake owns the email's retry.
+    const result = await reconcileEngineBook(db, wake.orderId, qaEmailPorts());
     if (result.status === 'acceptance_pending') return 2;
+    if (result.status === 'ready' || result.status === 'delivery_in_progress') return continueQaBookEmail(db, wake, binding);
     return ['retry_scheduled', 'busy'].includes(result.status) ? BACKOFF_SECONDS : null;
   }
   const order = await db.order.findUnique({ where: { id: wake.orderId }, include: {
     wizardSession: { select: { sessionId: true } }, generationJob: true,
   } });
   if (!order || order.frozenProductVersion !== ENGINE_SITE_PROTOCOL || order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER ||
-      !engineOrderPaymentAccepted(order, order.wizardSession?.sessionId) ||
-      !await matchesEngineQaQueuePayment(db, order.id, binding))
-    return null;
+      !engineOrderPaymentAccepted(order, order.wizardSession?.sessionId)) return null;
+  // qa-book-email-self-send/v3: a ready book's email. Free (no generation provider), so it is not pinned to the deployment that took
+  // the payment: a replacement Preview that accepted a sealed book also delivers it. Reconcile is the cron's rebind path (a row a
+  // transient send-time fault blocked is rescheduled), then one scoped drain; the retry wake is published before this wake acks.
+  if (order.status === 'ready') {
+    if (!engineFulfillmentEnabled()) return null;
+    const result = await reconcileEngineBook(db, order.id, qaEmailPorts());
+    return result.status === 'acceptance_pending' ? 2 : continueQaBookEmail(db, wake, binding);
+  }
+  if (!await matchesEngineQaQueuePayment(db, order.id, binding)) return null;
 
   const id = order.id, job = order.generationJob;
   const checkpoint = job ? parseEngineCheckpoint(job.pipelineCache) : null;
   if (checkpoint && (checkpoint.authority.orderId !== id || checkpoint.authority.policySha256 !== binding.policySha256 ||
       checkpoint.authority.sourceRevision !== policy.sourceRevision)) return null;
-  // qa-book-email-self-send/v2: a ready book whose email is still pending (retry backoff or an expired send lease) sends again,
-  // then waits until its row is next due. Sent, terminal or no longer ready ends the chain. No provider other than the email.
-  if (order.status === 'ready') {
-    if (!engineFulfillmentEnabled()) return null;
-    await sendEngineQaBookEmail(db, id, { storage: productionEnginePrivateStorage(), origin: engineSiteOrigin(), sendBookEmail: sendBookReadyEmail });
-    return (await engineQaBookEmailRetryDelay(db, id))?.seconds ?? null;
-  }
+
   const runnable = ['paid', 'generating'].includes(order.status) && order.deliveryHoldReason === null && !order.manualReviewRequired;
   // A delivery lost after the terminal checkpoint should still finalize this order once.
   const terminalUnfinalized = checkpoint?.phase === 'held' && order.deliveryHoldReason === 'engine_site_hold:worker_failed';
@@ -132,7 +150,8 @@ async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy
   }
 
   const result = await runQueuedQaPersonalWorker(db, id);
-  if (result.kind === 'progress') return result.phase === 'accept' || result.phase === 'done' ? null : 2;
+  // A book that just became ready may have a pending email (the worker's reconcile leaves its retry to this wake).
+  if (result.kind === 'progress') return result.phase === 'accept' || result.phase === 'done' ? continueQaBookEmail(db, wake, binding) : 2;
   if (result.kind === 'pending' || result.kind === 'busy') return POLL_SECONDS;
   // A committed terminal failure or operator park ends this chain; only an uncommitted hold (failed write, lost fence) retries.
   if (result.kind === 'held') return result.terminalWritten || result.operatorParked ? null : BACKOFF_SECONDS;

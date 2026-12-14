@@ -68,6 +68,13 @@ async function restartStalledQaQueue(db: PrismaClient, orderId: string, qa: NonN
     deliveryHoldReason: true, manualReviewRequired: true, wizardSession: { select: { sessionId: true } }, generationJob: true } });
   const sessionId = order?.wizardSession?.sessionId;
   if (order?.frozenProductVersion !== ENGINE_SITE_PROTOCOL || !isEngineQaOrder(qa, order, sessionId)) return 'not_qa' as const;
+  // qa-book-email-self-send/v3: a ready book whose email is still pending re-publishes its one retry wake (same key as any earlier
+  // publisher of that pending state, so a live chain is not duplicated; a lost publish is recreated).
+  if (order.status === 'ready') {
+    if (order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER || !engineOrderPaymentAccepted(order, sessionId)) return 'idle' as const;
+    const { enqueueEngineQaEmailRetry } = await import('./qa-queue');
+    return await enqueueEngineQaEmailRetry(db, orderId) ? 'enqueued' as const : 'idle' as const;
+  }
   if (!['paid', 'generating'].includes(order.status) || order.deliveryHoldReason !== null || order.manualReviewRequired ||
       order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER || !engineOrderPaymentAccepted(order, sessionId)) return 'idle' as const;
   const job = order.generationJob;

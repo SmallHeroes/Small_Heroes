@@ -214,41 +214,69 @@ const providerId = 'msgbatch_synthetic';
 const queuedProviderAnswer = { kind: 'pending' as const, id: providerId, raw: { id: providerId } };
 
 describe('deployment-bound hosted QA queue', () => {
-  it('qa-book-email-self-send/v2: a ready order\'s pending email retries through the signed queue until nothing is pending', async () => {
-    const { db, pg, parent } = await setup();
+  it('qa-book-email-self-send/v3: one pending email state is one wake for every publisher; a ready wake reconciles and re-publishes before it acks', async () => {
+    const { db, pg, parent, kick } = await setup();
     const pending = queueEnv();
     const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
     const { enqueueEngineQaEmailRetry } = await import('../qa-queue');
     await confirmEngineQaFakePayment(db, orderId, parent.id, engineQaQueueBinding(configuredEngineSpendPolicy())!);
     route.send.mockClear(); pending.clear();
-    await enqueueEngineQaEmailRetry(orderId, 3, 61);
-    expect(route.send).toHaveBeenCalledTimes(1);
+    const due = 1_900_000_000_000, state = (seconds: number, dueMs: number) => ({ seconds, dueMs, claimVersion: 3 });
+    route.emailDelay.mockResolvedValueOnce(state(61, due));
+    expect(await enqueueEngineQaEmailRetry(db, orderId)).toBe(true);
     expect(route.send.mock.calls[0][2]).toMatchObject({ delaySeconds: 61 });
     const retry = [...pending.values()][0] as { wake: Record<string, unknown> };
-    expect(retry.wake).toMatchObject({ orderId, hop: 0, epoch: 3 });
-    // The same claim version schedules the same wake (one idempotency key, no forked chain).
-    await enqueueEngineQaEmailRetry(orderId, 3, 61);
-    expect(route.send.mock.calls[1][2].idempotencyKey).toBe(route.send.mock.calls[0][2].idempotencyKey);
+    expect(retry.wake).toMatchObject({ orderId, hop: 0, epoch: due });
+    // The parent's status kick of a ready order republishes the same wake: one idempotency key (no fork); a lost publish is recreated.
     await pg.query(`UPDATE "Order" SET status='ready' WHERE id=$1`, [orderId]);
-    route.emailSend.mockResolvedValueOnce({ claimed: 1, sent: 0, retry: 1 });
-    route.emailDelay.mockResolvedValueOnce({ seconds: 45, claimVersion: 4 });
+    route.emailDelay.mockResolvedValueOnce(state(61, due));
+    expect(await kick()).toBe('enqueued');
+    expect(route.send.mock.calls[1][2].idempotencyKey).toBe(route.send.mock.calls[0][2].idempotencyKey);
+    // A ready wake runs reconcile (the cron's rebind path) with the real sender in caller mode, then publishes the next pending state.
+    route.reconcile.mockResolvedValueOnce({ status: 'ready' });
+    route.emailDelay.mockResolvedValueOnce(state(45, due + 60_000));
     route.send.mockClear();
     await handleEngineQaQueueWake(db, retry);
-    expect(route.emailSend).toHaveBeenCalledTimes(1);
-    expect(route.emailSend.mock.calls[0][1]).toBe(orderId);
-    expect(route.emailSend.mock.calls[0][2]).toMatchObject({ sendBookEmail: expect.any(Function) });
+    expect(route.reconcile).toHaveBeenCalledTimes(1);
+    expect(route.reconcile.mock.calls[0][1]).toBe(orderId);
+    expect(route.reconcile.mock.calls[0][2]).toMatchObject({ sendBookEmail: expect.any(Function), emailRetry: 'caller' });
     expect(route.send).toHaveBeenCalledTimes(1);
-    expect(route.send.mock.calls[0][1]).toMatchObject({ wake: { orderId, hop: 1, epoch: 3 } });
+    expect(route.send.mock.calls[0][1]).toMatchObject({ wake: { orderId, hop: 0, epoch: due + 60_000 } });
     expect(route.send.mock.calls[0][2]).toMatchObject({ delaySeconds: 45 });
-    expect(route.reconcile).not.toHaveBeenCalled();
-    // Sent or terminal: nothing pending ends the chain.
-    route.emailSend.mockResolvedValueOnce({ claimed: 1, sent: 1 });
+    // A wake that arrived before its row was due (same pending state) continues on the next hop, never on its spent key.
+    route.reconcile.mockResolvedValueOnce({ status: 'ready' });
+    route.emailDelay.mockResolvedValueOnce(state(5, due));
+    route.send.mockClear();
+    await handleEngineQaQueueWake(db, retry);
+    expect(route.send.mock.calls[0][1]).toMatchObject({ wake: { orderId, hop: 1, epoch: due } });
+    // A failed publish fails the wake (the queue redelivers it) instead of acking a lost retry.
+    route.reconcile.mockResolvedValueOnce({ status: 'ready' });
+    route.emailDelay.mockResolvedValueOnce(state(45, due + 60_000));
+    route.send.mockRejectedValueOnce(Error('synthetic_queue_unavailable'));
+    await expect(handleEngineQaQueueWake(db, retry)).rejects.toThrow('synthetic_queue_unavailable');
+    // Sent or terminal: nothing pending ends the chain, and the kick publishes nothing.
+    route.reconcile.mockResolvedValueOnce({ status: 'ready' });
     route.emailDelay.mockResolvedValueOnce(null);
     route.send.mockClear();
     await handleEngineQaQueueWake(db, retry);
+    route.emailDelay.mockResolvedValueOnce(null);
+    expect(await kick()).toBe('idle');
     expect(route.send).not.toHaveBeenCalled();
-  });
-  it('redelivers one prepared request after an expired lease before dispatch and keeps the same job and meter', async () => {
+    // A replacement Preview (a new deployment binding) still delivers a ready book's email; generation stays pinned to the payment's.
+    vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_replacementQA');
+    route.emailDelay.mockResolvedValueOnce(state(3, due + 120_000));
+    pending.clear();
+    expect(await enqueueEngineQaEmailRetry(db, orderId)).toBe(true);
+    const replacement = [...pending.values()][0];
+    route.reconcile.mockClear(); route.reconcile.mockResolvedValueOnce({ status: 'ready' });
+    route.emailDelay.mockResolvedValueOnce(null);
+    await handleEngineQaQueueWake(db, replacement);
+    expect(route.reconcile).toHaveBeenCalledTimes(1);
+    await pg.query(`UPDATE "Order" SET status='generating' WHERE id=$1`, [orderId]);
+    route.reconcile.mockClear(); route.send.mockClear();
+    await handleEngineQaQueueWake(db, replacement);
+    expect(route.reconcile).not.toHaveBeenCalled(); expect(route.send).not.toHaveBeenCalled();
+  });  it('redelivers one prepared request after an expired lease before dispatch and keeps the same job and meter', async () => {
     const { db, parent } = await setup();
     const pending = queueEnv();
     const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');

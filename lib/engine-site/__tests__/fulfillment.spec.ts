@@ -30,7 +30,7 @@ import { ENGINE_CURRENT_CUSTOMER_V9 } from '../current-engine-policy';
 import { NATIVE_RESIDUAL_REPORT, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { readBookDeferredFindings } from '../book-deferred-findings';
 const entry = vi.hoisted(() => ({ db: null as any, storage: null as any }));
-const queueRetry = vi.hoisted(() => vi.fn(async (_orderId: string, _epoch: number, _delay: number) => {}));
+const queueRetry = vi.hoisted(() => vi.fn(async (_db: unknown, _orderId: string) => true));
 vi.mock('../qa-queue', async original => ({ ...await original<any>(), enqueueEngineQaEmailRetry: queueRetry }));
 vi.mock('@/lib/prisma', () => ({ prisma: new Proxy({}, { get(_t,k) { if (entry.db) return entry.db[k]; throw Error('production_db_forbidden'); } }) }));
 vi.mock('@/lib/engine-site/private-storage', async original => ({ ...await original<any>(), productionEnginePrivateStorage: () => entry.storage }));
@@ -507,7 +507,7 @@ describe('personal automatic path + audited launch gate + existing readiness/out
     expect(parseEngineCheckpoint((await s.db.generationJob.findUnique({ where: { orderId: 'synthetic_order' } }))!.pipelineCache).authority.imageQuality).toBe('low');
   }, 120_000);
 });
-describe('qa-book-email-self-send/v1: the protected fake-payment Preview sends its own ready email (no outbox cron on Preview)', () => {
+describe('qa-book-email-self-send/v3: the protected fake-payment Preview sends its own ready email (no outbox cron on Preview)', () => {
   const qaPolicy: EngineSpendPolicy = { version: 'engine-site-spend-policy/v1', sourceRevision: 'a'.repeat(40), maximumMicroUsd: 12_000_000,
     maximumCalls: 200, approvalReference: 'SYNTHETIC_TEST_ONLY', approvedBy: 'synthetic_test', approvedAt: '2026-11-04T00:00:00.000Z',
     paidProviderActivation: 'owner_approved_live_personal_orders',
@@ -595,12 +595,12 @@ describe('qa-book-email-self-send/v1: the protected fake-payment Preview sends i
     expect(failed).toMatchObject({ status: 'scheduled', sendAttempted: true, sentAt: null });
     expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.status).toBe('ready');
     expect(await s.db.exceptionCase.findMany()).toHaveLength(0);
-    // Preview has no outbox cron: the failure schedules one QA-queue retry, keyed by the row's claim version, for when it is due.
+    // Preview has no outbox cron: the failure publishes one QA-queue retry wake for this pending state (due = the row's retry time).
     expect(queueRetry).toHaveBeenCalledTimes(1);
-    const [retryOrder, epoch, delay] = queueRetry.mock.calls[0];
-    expect([retryOrder, epoch]).toEqual(['synthetic_order', failed!.attempts + 1]);
-    expect(delay).toBeGreaterThanOrEqual(2); expect(delay).toBeLessThanOrEqual(600);
-    expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).toMatchObject({ claimVersion: failed!.attempts });
+    expect(queueRetry.mock.calls[0][1]).toBe('synthetic_order');
+    const state = await engineQaBookEmailRetryDelay(s.db, 'synthetic_order');
+    expect(state).toMatchObject({ dueMs: failed!.nextAttemptAt!.getTime(), claimVersion: failed!.attempts });
+    expect(state!.seconds).toBeGreaterThanOrEqual(2); expect(state!.seconds).toBeLessThanOrEqual(1800);
     // The queued retry, once due, sends through the same scoped path; nothing stays pending afterwards.
     await s.db.deliveryOutbox.update({ where: { id: failed!.id }, data: { nextAttemptAt: new Date(Date.now() - 1000) } });
     const recovered = vi.fn(async () => ({ providerMessageId: 'synthetic_retry_sent' }));
@@ -615,6 +615,10 @@ describe('qa-book-email-self-send/v1: the protected fake-payment Preview sends i
     expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail: stub })).toMatchObject({ status: 'ready' });
     expect(stub).toHaveBeenCalledTimes(1);
     expect(await row(s.db)).toMatchObject({ status: 'scheduled', sentAt: null, providerMessageId: null });
+    expect(queueRetry).toHaveBeenCalledTimes(1);
+    // Inside a queue wake (caller mode) the same pending email is the wake's to publish: reconcile publishes nothing itself.
+    expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).not.toBeNull();
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail: stub, emailRetry: 'caller' })).toMatchObject({ status: 'ready' });
     expect(queueRetry).toHaveBeenCalledTimes(1);
   }, 120_000);
   it('a send stranded in processing past its lease is reclaimed by the next QA reconcile (no delivery_in_progress dead end)', async () => {
@@ -643,5 +647,84 @@ describe('qa-book-email-self-send/v1: the protected fake-payment Preview sends i
     expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.status).toBe('failed');
     expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).toBeNull();
     expect(queueRetry).not.toHaveBeenCalled();
+  }, 120_000);
+  it('a transient storage error at the send-time CAS leaves a retry pending; the next reconcile rebinds the row and sends', async () => {
+    const s = await ready('self_send_transient');
+    const read = s.storage.read, page = await loadEnginePrivateAsset(s.db, s.c.book.pages[2].image.assetId);
+    let fail = true;
+    s.storage.read = async key => {
+      if (fail && key === page.key && (await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))?.status === 'ready') {
+        fail = false; throw Error('synthetic_storage_timeout');
+      }
+      return read(key);
+    };
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'synthetic_after_fault' }));
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toMatchObject({ status: 'ready' });
+    expect(sendBookEmail).not.toHaveBeenCalled();
+    expect(await row(s.db)).toMatchObject({ status: 'delivery_blocked', sendAttempted: false });
+    const pending = await engineQaBookEmailRetryDelay(s.db, 'synthetic_order');
+    expect(pending).not.toBeNull(); expect(pending!.seconds).toBeGreaterThan(2);
+    expect(queueRetry).toHaveBeenCalledTimes(1);
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail, emailRetry: 'caller' })).toMatchObject({ status: 'ready' });
+    expect(sendBookEmail).toHaveBeenCalledTimes(1);
+    expect(await row(s.db)).toMatchObject({ status: 'sent', providerMessageId: 'synthetic_after_fault' });
+    expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).toBeNull();
+    expect(queueRetry).toHaveBeenCalledTimes(1);   // caller mode: the queue wake owns the retry
+  }, 120_000);
+  it('a worker that no longer holds the claim (reclaimed and sent, or lease expired) never fails the book on changed bytes', async () => {
+    const s = await ready('self_send_guard');
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', s.ports)).toMatchObject({ status: 'ready' });
+    const read = s.storage.read, page = await loadEnginePrivateAsset(s.db, s.c.book.pages[3].image.assetId);
+    s.storage.read = async key => key === page.key ? Buffer.from('changed') : read(key);
+    const [a] = await claimDueDeliveries(s.db, new Date(), 1);
+    const cas = (claimed: typeof a) => casEngineClaimSendSlot(s.db, claimed, claimed.attempts, new Date(Date.now() + 240_000), new Date(), s.ports);
+    // B reclaimed the row after A's lease and sent it; A's late verification fails.
+    await s.db.deliveryOutbox.update({ where: { id: a.id }, data: { attempts: a.attempts + 1, status: 'sent', sendAttempted: true,
+      sendAttempts: 1, sentAt: new Date(), providerMessageId: 'synthetic_b' } });
+    expect(await cas(a)).toBe('lost_lease');
+    expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.status).toBe('ready');
+    // A still has the token but its lease expired: it is not the owner either.
+    await s.db.deliveryOutbox.update({ where: { id: a.id }, data: { attempts: a.attempts, status: 'processing', sendAttempted: false,
+      sendAttempts: 0, sentAt: null, providerMessageId: null, leaseExpiresAt: new Date(Date.now() - 1000) } });
+    expect(await cas(a)).toBe('lost_lease');
+    expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.status).toBe('ready');
+    expect(await s.db.exceptionCase.findMany()).toHaveLength(0);
+    // The live owner does fail it (the existing changed-bytes path).
+    await s.db.deliveryOutbox.update({ where: { id: a.id }, data: { leaseExpiresAt: new Date(Date.now() + 240_000) } });
+    expect(await cas(a)).toBe('delivery_blocked');
+    expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.status).toBe('failed');
+  }, 120_000);
+  it('a claim whose lease expired while it verified the book does not take the send slot (the CAS reads a fresh clock)', async () => {
+    const s = await ready('self_send_fresh_clock');
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', s.ports)).toMatchObject({ status: 'ready' });
+    const [a] = await claimDueDeliveries(s.db, new Date(), 1);
+    await s.db.deliveryOutbox.update({ where: { id: a.id }, data: { leaseExpiresAt: new Date(Date.now() - 1000) } });
+    // Claimed five minutes ago (its `now`); the lease ran out during verification.
+    expect(await casEngineClaimSendSlot(s.db, a, a.attempts, new Date(Date.now() - 60_000), new Date(Date.now() - 300_000), s.ports)).toBe('lost_lease');
+    expect(await row(s.db)).toMatchObject({ sendAttempted: false, sendAttempts: 0 });
+  }, 120_000);
+  it('the committed failed status is reported even when a later write of the drain throws', async () => {
+    const s = await ready('self_send_reread');
+    const read = s.storage.read, page = await loadEnginePrivateAsset(s.db, s.c.book.pages[3].image.assetId);
+    s.storage.read = async key => key === page.key &&
+      (await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))?.status === 'ready' ? Buffer.from('changed') : read(key);
+    const updateMany = s.db.deliveryOutbox.updateMany.bind(s.db.deliveryOutbox);
+    vi.spyOn(s.db.deliveryOutbox, 'updateMany').mockImplementation(((args: any) =>
+      args?.data?.status === 'delivery_blocked' ? Promise.reject(Error('synthetic_write_lost')) : updateMany(args)) as any);
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'never' }));
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toEqual({ status: 'failed' });
+    expect(sendBookEmail).not.toHaveBeenCalled();
+  }, 120_000);
+  it('an expired claim that already used every provider attempt never reaches the provider again', async () => {
+    const s = await ready('self_send_cap');
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', s.ports)).toMatchObject({ status: 'ready' });
+    const r = await row(s.db);
+    await s.db.deliveryOutbox.update({ where: { id: r!.id }, data: { status: 'processing', attempts: r!.attempts + 6, sendAttempted: true,
+      sendAttempts: 6, firstSendAttemptAt: new Date(Date.now() - 600_000), leaseExpiresAt: new Date(Date.now() - 1000) } });
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'seventh' }));
+    await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail });
+    expect(sendBookEmail).not.toHaveBeenCalled();
+    expect(await row(s.db)).toMatchObject({ status: 'failed', sentAt: null, lastError: 'send_attempts_exhausted' });
+    expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).toBeNull();
   }, 120_000);
 });

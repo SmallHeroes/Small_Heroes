@@ -15,7 +15,8 @@ import { ensureEngineLaunchPolicy, readEngineLaunchPolicy } from './launch-polic
 import { inspectEngineOrderMeter, lockEngineOrder, readEngineAdmissionLedger, requireRegisteredEngineAuthority } from './order-meter';
 import { parseEngineCheckpoint } from './durable-worker';
 import { admitEngineBookEvidence } from './readmission';
-import { engineDeterministicFailure, recordEngineInfrastructureFault, engineRecoveryDue, clearEngineInfrastructureFault } from './failure-policy';
+import { engineDeterministicFailure, recordEngineInfrastructureFault, engineRecoveryDue, clearEngineInfrastructureFault, engineRecoveryKey,
+  ENGINE_INFRA_MAX_FAILURES } from './failure-policy';
 import { loadEnginePrivateAsset, loadEnginePrivateAssetBatch, readEnginePrivateBytes, type EnginePrivateAsset } from './private-assets';
 import { decodeEngineAudio,validateEngineNarrationAudio } from './narration';
 import { verifyEngineBookAsset } from './materialize';
@@ -88,8 +89,10 @@ export async function readEngineFamilyReady(db: PrismaClient, context: EngineRea
   try { return !!await db.$transaction(tx => familyReadyInTx(tx, context)); } catch { return false; }
 }
 export type EngineFulfillmentPorts = { storage: EnginePrivateStorage; origin: string;
-  /** qa-book-email-self-send/v1: only the QA Preview workers pass the real sender; without it a ready book waits for the outbox cron. */
+  /** qa-book-email-self-send: only the QA Preview workers pass the real sender; without it a ready book waits for the outbox cron. */
   sendBookEmail?: typeof sendBookReadyEmail;
+  /** Who publishes the pending email's retry wake: 'caller' = a QA queue wake that publishes it before it acks; default = reconcile. */
+  emailRetry?: 'caller';
   /** Synthetic test seams; production always uses the real compiler/raw-evidence admission and media decoder. */
   admit?: typeof admitEngineBookEvidence; decodeAudio?: typeof decodeEngineAudio;
   /** Time slice for resumable admission. The queue and cron leave headroom below their hard function limits. */
@@ -340,11 +343,13 @@ export async function recoverEnginePaidJob(db: PrismaClient, orderId: string, st
   if (!durable) return recordEngineInfrastructureFault(db, orderId, 'paid_job', Error('engine_paid_job_not_created'));
   kick(orderId); return { status: 'job_recovered' as const };
 }
-export async function failEngineOrder(db: PrismaClient, orderId: string, reason: string) {
+/** `guard` runs under the Order lock before any receipt; a throw with code engine_send_claim_lost refuses the failure (no receipt). */
+export async function failEngineOrder(db: PrismaClient, orderId: string, reason: string, guard?: (tx: Tx) => Promise<void>) {
   return runAtomicOperation(db, { operationKey: `engine-site/v1/${orderId}/terminal-failure`, orderId, kind: 'engine_site_terminal_failure_v1',
     payloadHash: hashOperationPayload({ orderId, version: 'engine-site-terminal-failure/v1' }),
     beforeReceipt: async tx => {
       const o = await lockEngineOrder(tx, orderId);
+      await guard?.(tx);
       if (o.deliveryHoldReason !== null && !o.deliveryHoldReason.startsWith('engine_site_hold:')) engineSiteFail('engine_terminal_external_hold');
     }, run: async tx => {
     const order = await lockEngineOrder(tx, orderId);
@@ -368,7 +373,11 @@ export async function failEngineOrder(db: PrismaClient, orderId: string, reason:
       kind: 'quality_failed', reason: /^engine_[a-z_]+$/.test(reason) ? reason : 'engine_fulfillment_failed',
       initialStatus: 'refund_pending', nextActionAt: new Date(), fenceExisting: true }, lock);
     return { status: 'failed' as const };
-  } }).catch(error => { if (error?.code === 'engine_terminal_external_hold') return { status: 'external_hold' as const }; throw error; });
+  } }).catch(error => {
+    if (error?.code === 'engine_terminal_external_hold') return { status: 'external_hold' as const };
+    if (error?.code === 'engine_send_claim_lost') return { status: 'send_claim_lost' as const };
+    throw error;
+  });
 }
 export async function reconcileEngineBook(db: PrismaClient, orderId: string, ports: EngineFulfillmentPorts) {
   let result: Awaited<ReturnType<typeof reconcileEngineBookAttempt>> | Awaited<ReturnType<typeof failEngineOrder>> |
@@ -378,22 +387,24 @@ export async function reconcileEngineBook(db: PrismaClient, orderId: string, por
     return engineDeterministicFailure(error) ? failEngineOrder(db, orderId, 'engine_acceptance_evidence_failed')
       : recordEngineInfrastructureFault(db, orderId, 'fulfillment', error);
   }
-  // qa-book-email-self-send/v2: a ready (or stalled-in-delivery) QA Preview book sends its own email, then schedules its own retry.
+  // qa-book-email-self-send/v3: a ready (or stalled-in-delivery) QA Preview book sends its own email; a pending retry gets a wake.
   if (result.status === 'ready' || result.status === 'delivery_in_progress') {
     const sender = await engineQaBookEmailSender(db, orderId, ports);
     if (sender) {
-      const summary = await drainEngineQaBookEmail(db, orderId, ports, sender);
-      // A send-time CAS refusal can fail the order (changed bytes). Report the committed state, not the earlier "ready".
-      if (summary?.claimed && (await db.order.findUnique({ where: { id: orderId }, select: { status: true } }))?.status === 'failed')
+      await drainEngineQaBookEmail(db, orderId, ports, sender);
+      // A send-time CAS refusal can fail the order (changed bytes), even when a later write of the drain throws. Report the
+      // committed state, not the earlier "ready".
+      if ((await db.order.findUnique({ where: { id: orderId }, select: { status: true } }))?.status === 'failed')
         return { status: 'failed' as const };
-      await scheduleEngineQaBookEmailRetry(db, orderId);
+      if (ports.emailRetry !== 'caller') await scheduleEngineQaBookEmailRetry(db, orderId);
     }
   }
   return result;
 }
 
 const QA_EMAIL_SEND_TIMEOUT_MS = 30_000;
-const QA_EMAIL_RETRY_MAX_SECONDS = 600;
+/** Longer than the outbox's last backoff (16 min), so a retry wake is never due before its row. */
+const QA_EMAIL_RETRY_MAX_SECONDS = 1800;
 
 /**
  * qa-book-email-self-send/v2. Vercel crons do not run on Preview, so on the protected fake-payment QA Preview a ready engine book
@@ -442,32 +453,37 @@ export async function sendEngineQaBookEmail(db: PrismaClient, orderId: string, p
 }
 
 /**
- * Seconds until this ready order's unsent engine-book email is due again (a retry backoff or an expired send lease), or null when
- * nothing is pending: sent, terminal (exhausted/ambiguous/blocked/revoked), no row, or the order is no longer ready.
+ * When this ready order's unsent engine-book email is next due, or null when nothing is pending (sent, terminal, no row, or the order
+ * is no longer ready). Pending: a scheduled/failed row's retry time, a processing row's lease expiry, or a delivery_blocked row's open
+ * infrastructure fault (send or fulfillment, bounded by ENGINE_INFRA_MAX_FAILURES; reconcile rebinds the row). `dueMs` names the
+ * pending state: every publisher of its retry wake uses it as the epoch, so they share one queue idempotency key.
  */
 export async function engineQaBookEmailRetryDelay(db: PrismaClient, orderId: string, now = new Date()) {
   const [order, row] = await Promise.all([db.order.findUnique({ where: { id: orderId }, select: { status: true } }),
     db.deliveryOutbox.findFirst({ where: { orderId, scope: ENGINE_BOOK_SCOPE } })]);
   if (order?.status !== 'ready' || !row) return null;
-  const due = row.status === 'processing' ? row.leaseExpiresAt
+  let due: Date | null | undefined = row.status === 'processing' ? row.leaseExpiresAt
     : row.status === 'scheduled' ? row.nextAttemptAt
     : row.status === 'failed' && row.nextAttemptAt ? row.nextAttemptAt : undefined;
+  if (row.status === 'delivery_blocked' && !row.sendAttempted) {
+    const faults = await db.wizardSession.findMany({ where: { sessionId: { in: [engineRecoveryKey(orderId, 'send'), engineRecoveryKey(orderId, 'fulfillment')] } } });
+    const open = faults.map(f => f.data as { attempts?: number; nextAt?: number } | null)
+      .filter(d => d && (d.attempts ?? 0) > 0 && (d.attempts ?? 0) < ENGINE_INFRA_MAX_FAILURES && typeof d.nextAt === 'number')
+      .map(d => d!.nextAt!);
+    if (open.length) due = new Date(Math.max(...open));
+  }
   if (due === undefined) return null;
-  const seconds = due ? Math.ceil((due.getTime() - now.getTime()) / 1000) + 1 : 2;
-  return { seconds: Math.min(Math.max(seconds, 2), QA_EMAIL_RETRY_MAX_SECONDS), claimVersion: row.attempts };
+  const at = due ?? now;
+  const seconds = Math.ceil((at.getTime() - now.getTime()) / 1000) + 1;
+  return { seconds: Math.min(Math.max(seconds, 2), QA_EMAIL_RETRY_MAX_SECONDS), dueMs: Math.max(1, at.getTime()), claimVersion: row.attempts };
 }
 
-/**
- * Preview has no outbox cron: a pending QA email schedules one signed QA-queue wake for when it is due. The wake's epoch is the row's
- * claim version, so repeated reconciles after the same attempt share one queue idempotency key instead of forking chains.
- */
+/** Outside a queue wake (operator approve), publish the pending email's retry wake; a lost publish is recovered by the status kick. */
 async function scheduleEngineQaBookEmailRetry(db: PrismaClient, orderId: string) {
   try {
-    const pending = await engineQaBookEmailRetryDelay(db, orderId);
-    if (!pending) return null;
+    if (!await engineQaBookEmailRetryDelay(db, orderId)) return false;
     const { enqueueEngineQaEmailRetry } = await import('./qa-queue');
-    await enqueueEngineQaEmailRetry(orderId, pending.claimVersion + 1, pending.seconds);
-    return pending.seconds;
+    return await enqueueEngineQaEmailRetry(db, orderId);
   } catch (error) {
     console.error('[engine-qa-book-email-retry]', orderId, error instanceof Error ? error.message.slice(0, 200) : 'unknown');
     return null;
@@ -580,24 +596,36 @@ export async function decideEngineBook(db: PrismaClient, orderId: string, comman
 }
 export async function casEngineClaimSendSlot(db: PrismaClient, row: DeliveryOutbox, token: number, leaseExpiresAt: Date, now: Date, ports: EngineFulfillmentPorts): Promise<CasResult> {
   if (!engineFulfillmentEnabled() || row.scope !== ENGINE_BOOK_SCOPE) return 'delivery_blocked';
+  // A deterministic failure is committed only by the worker that still holds this row's live claim (row locked under the Order lock):
+  // a worker whose lease expired, or whose row a replacement reclaimed and sent, never fails the book.
+  const failOwned = async (reason: string): Promise<CasResult> => {
+    const failed = await failEngineOrder(db, row.orderId, reason, async tx => {
+      const held = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "DeliveryOutbox" WHERE "id" = ${row.id}
+        AND "attempts" = ${token} AND "status" = 'processing' AND "leaseExpiresAt" > ${new Date()} FOR UPDATE`;
+      if (held.length !== 1) engineSiteFail('engine_send_claim_lost');
+    });
+    return failed.status === 'send_claim_lost' ? 'lost_lease' : 'delivery_blocked';
+  };
   let c: EngineReaderContext; try { c = await loadEngineReaderBook(db, ports.storage, row.orderId); }
   catch (error) {
-    if (engineDeterministicFailure(error)) await failEngineOrder(db, row.orderId, 'engine_send_manifest_unavailable');
-    else await recordEngineInfrastructureFault(db, row.orderId, 'send', error);
+    if (engineDeterministicFailure(error)) return failOwned('engine_send_manifest_unavailable');
+    await recordEngineInfrastructureFault(db, row.orderId, 'send', error);
     return 'delivery_blocked';
   }
   try {
     const assets = [...c.book.pages.flatMap(p => [{ ref: p.image, kind: 'page' as const }, { ref: p.audio, kind: 'audio' as const }]), { ref: c.book.pdf, kind: 'pdf' as const }];
     for (let n = 0; n < assets.length; n += 6) await Promise.all(assets.slice(n, n + 6).map(a => verifyEngineBookAsset(db, ports.storage, c, a.ref, a.kind)));
   } catch (error) {
-    if (engineDeterministicFailure(error)) await failEngineOrder(db, row.orderId, 'engine_send_assets_changed');
-    else await recordEngineInfrastructureFault(db, row.orderId, 'send', error);
+    if (engineDeterministicFailure(error)) return failOwned('engine_send_assets_changed');
+    await recordEngineInfrastructureFault(db, row.orderId, 'send', error);
     return 'delivery_blocked';
   }
   return db.$transaction(async tx => {
     const ready = await familyReadyInTx(tx, c); if (!ready) return 'delivery_blocked';
     const current = await tx.deliveryOutbox.findUnique({ where: { id: row.id } });
-    if (!current || current.status !== 'processing' || current.attempts !== token || !current.leaseExpiresAt || current.leaseExpiresAt <= now) return 'lost_lease';
+    // The claim must still be live after verification (a fresh clock, not the claim time); the renewed lease starts now.
+    const at = new Date();
+    if (!current || current.status !== 'processing' || current.attempts !== token || !current.leaseExpiresAt || current.leaseExpiresAt <= at) return 'lost_lease';
     if (current.manifestId !== ready.manifest.id || current.inputVersion !== ready.order.inputVersion || current.deliveryFenceVersion !== ready.order.deliveryFenceVersion) return 'superseded_by_manifest';
     if (hashPayload(current.payload) !== row.payloadHash || current.payloadHash !== row.payloadHash ||
         hashPayload(publicationPayload(c, ports.origin)) !== row.payloadHash ||
@@ -605,7 +633,8 @@ export async function casEngineClaimSendSlot(db: PrismaClient, row: DeliveryOutb
     await clearEngineInfrastructureFault(tx,row.orderId,'send');
     const moved = await tx.deliveryOutbox.updateMany({ where: { id: row.id, attempts: token, status: 'processing', payloadHash: row.payloadHash,
       manifestId: row.manifestId, inputVersion: row.inputVersion, deliveryFenceVersion: row.deliveryFenceVersion }, data: {
-        sendAttempted: true, sendAttempts: { increment: 1 }, firstSendAttemptAt: current.firstSendAttemptAt ?? now, leaseExpiresAt } });
+        sendAttempted: true, sendAttempts: { increment: 1 }, firstSendAttemptAt: current.firstSendAttemptAt ?? at,
+        leaseExpiresAt: new Date(at.getTime() + Math.max(0, leaseExpiresAt.getTime() - now.getTime())) } });
     return moved.count === 1 ? 'ok' : 'lost_lease';
   });
 }
