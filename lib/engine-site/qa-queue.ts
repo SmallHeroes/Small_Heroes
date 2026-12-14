@@ -7,7 +7,7 @@ import { canonicalHash } from '@/lib/canonical-json';
 import { ENGINE_SITE_PROTOCOL } from './contract';
 import { parseEngineCheckpoint } from './durable-worker';
 import { ENGINE_ORDER_ABSOLUTE_DEADLINE_MS, engineAbsoluteDeadlineExpired } from './execution-deadlines';
-import { recordEngineInfrastructureFault } from './failure-policy';
+import { engineRecoveryKey, recordEngineInfrastructureFault } from './failure-policy';
 import { engineFulfillmentEnabled, engineQaBookEmailRetryDelay, engineSiteOrigin, failEngineOrder, reconcileEngineBook, recoverEnginePaidJob } from './fulfillment';
 
 import { productionEnginePrivateStorage } from './private-storage';
@@ -70,6 +70,23 @@ export async function enqueueEngineQaEmailRetry(db: PrismaClient, orderId: strin
   return true;
 }
 
+/**
+ * An approval (or another reconcile outside a wake) that ended on a transient fault: one wake that reruns reconcile when the fault's
+ * retry is due. Only a qa_fake order; the wake runs the provider-free reconcile branch below, bounded by ENGINE_INFRA_MAX_FAILURES
+ * (the third fault parks the order on an infrastructure hold, which that branch does not run).
+ */
+export async function enqueueEngineQaReconcileRetry(db: PrismaClient, orderId: string) {
+  const binding = engineQaQueueBinding(configuredEngineSpendPolicy());
+  if (!binding) return false;
+  const order = await db.order.findUnique({ where: { id: orderId }, select: { paymentProvider: true } });
+  if (order?.paymentProvider !== ENGINE_QA_FAKE_PROVIDER) return false;
+  const fault = await db.wizardSession.findUnique({ where: { sessionId: engineRecoveryKey(orderId, 'fulfillment') } });
+  const nextAt = (fault?.data as { nextAt?: number } | null)?.nextAt, now = Date.now();
+  const due = typeof nextAt === 'number' && nextAt > now ? nextAt : now + BACKOFF_SECONDS * 1000;
+  await publish(wakeSchema.parse({ ...binding, orderId, hop: 0, epoch: due }), Math.ceil((due - now) / 1000) + 1);
+  return true;
+}
+
 /** Inside a wake: publish the pending email's retry before this wake acks (a publish failure redelivers the wake). A wake that
  * arrived before its row was due (same pending state) continues its own chain on the next hop instead of reusing a spent key. */
 async function continueQaBookEmail(db: PrismaClient, wake: Wake, binding: EngineQaQueueBinding): Promise<null> {
@@ -101,10 +118,14 @@ async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy
   // qa-book-email-self-send/v3: a ready book's email. Free (no generation provider), so it is not pinned to the deployment that took
   // the payment: a replacement Preview that accepted a sealed book also delivers it. Reconcile is the cron's rebind path (a row a
   // transient send-time fault blocked is rescheduled), then one scoped drain; the retry wake is published before this wake acks.
-  if (order.status === 'ready') {
+  // An approved book still on its own review hold (its approval's reconcile hit a transient fault) reruns the same provider-free
+  // reconcile; without an approval reconcile only re-reports operator_review and the chain ends.
+  if (order.status === 'ready' || order.status === 'needs_human_qa' && order.deliveryHoldReason === 'engine_site_hold:operator_review') {
     if (!engineFulfillmentEnabled()) return null;
     const result = await reconcileEngineBook(db, order.id, qaEmailPorts());
-    return result.status === 'acceptance_pending' ? 2 : continueQaBookEmail(db, wake, binding);
+    if (result.status === 'acceptance_pending') return 2;
+    if (result.status === 'retry_scheduled' || result.status === 'busy') return BACKOFF_SECONDS;
+    return continueQaBookEmail(db, wake, binding);
   }
   if (wake.acceptanceOnly || !await matchesEngineQaQueuePayment(db, order.id, binding)) return null;
 

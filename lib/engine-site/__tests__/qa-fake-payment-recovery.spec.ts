@@ -279,6 +279,20 @@ describe('deployment-bound hosted QA queue', () => {
     await handleEngineQaQueueWake(db, acceptance);
     expect(route.reconcile).not.toHaveBeenCalled(); expect(route.send).not.toHaveBeenCalled();
     await pg.query(`UPDATE "Order" SET status='ready' WHERE id=$1`, [orderId]);
+    // An approved book still on its review hold (its approval's reconcile hit a transient fault) reruns reconcile, backing off while
+    // the fault's retry is pending; an infrastructure-held book runs nothing.
+    await pg.query(`UPDATE "Order" SET status='needs_human_qa', "deliveryHoldReason"='engine_site_hold:operator_review' WHERE id=$1`, [orderId]);
+    route.reconcile.mockClear(); route.reconcile.mockResolvedValueOnce({ status: 'retry_scheduled' });
+    route.send.mockClear();
+    await handleEngineQaQueueWake(db, retry);
+    expect(route.reconcile).toHaveBeenCalledTimes(1);
+    expect(route.send.mock.calls[0][1]).toMatchObject({ wake: { orderId, hop: 1, epoch: due } });
+    expect(route.send.mock.calls[0][2]).toMatchObject({ delaySeconds: 30 });
+    await pg.query(`UPDATE "Order" SET "deliveryHoldReason"='engine_site_hold:infrastructure' WHERE id=$1`, [orderId]);
+    route.reconcile.mockClear(); route.send.mockClear();
+    await handleEngineQaQueueWake(db, retry);
+    expect(route.reconcile).not.toHaveBeenCalled(); expect(route.send).not.toHaveBeenCalled();
+    await pg.query(`UPDATE "Order" SET status='ready', "deliveryHoldReason"=NULL WHERE id=$1`, [orderId]);
     // A replacement Preview (a new deployment binding) still delivers a ready book's email; generation stays pinned to the payment's.
     vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_replacementQA');
     route.emailDelay.mockResolvedValueOnce(state(3, due + 120_000));

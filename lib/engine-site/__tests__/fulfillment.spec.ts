@@ -32,7 +32,8 @@ import { NATIVE_RESIDUAL_REPORT, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAV
 import { readBookDeferredFindings } from '../book-deferred-findings';
 const entry = vi.hoisted(() => ({ db: null as any, storage: null as any }));
 const queueRetry = vi.hoisted(() => vi.fn(async (_db: unknown, _orderId: string) => true));
-vi.mock('../qa-queue', async original => ({ ...await original<any>(), enqueueEngineQaEmailRetry: queueRetry }));
+const reconcileRetry = vi.hoisted(() => vi.fn(async (_db: unknown, _orderId: string) => true));
+vi.mock('../qa-queue', async original => ({ ...await original<any>(), enqueueEngineQaEmailRetry: queueRetry, enqueueEngineQaReconcileRetry: reconcileRetry }));
 vi.mock('@/lib/prisma', () => ({ prisma: new Proxy({}, { get(_t,k) { if (entry.db) return entry.db[k]; throw Error('production_db_forbidden'); } }) }));
 vi.mock('@/lib/engine-site/private-storage', async original => ({ ...await original<any>(), productionEnginePrivateStorage: () => entry.storage }));
 vi.mock('@/lib/env', () => ({ env: {}, isFakePaymentEnabled: () => false, canUseFakePayments: () => false }));
@@ -47,7 +48,7 @@ beforeAll(async () => {
   execFileSync(load('@ffmpeg-installer/ffmpeg').path, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.2', '-b:a', '96k', file], { windowsHide: true }); audio = readFileSync(file);
 });
 beforeEach(() => { vi.stubEnv('ENGINE_SITE_FULFILLMENT_ENABLED', 'true'); vi.stubGlobal('fetch', () => { throw Error('external_network_forbidden'); }); });
-afterEach(async () => { for (const s of stores.splice(0)) await s.pg.close(); queueRetry.mockClear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+afterEach(async () => { for (const s of stores.splice(0)) await s.pg.close(); queueRetry.mockClear(); reconcileRetry.mockClear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 async function setup() {
   const s = await syntheticMaterializedEngineBook(image, audio); stores.push(s); const c = await s.finish();
   // The engine's perception/compiler proof is tested independently. These SQL lifecycle tests inject admitted synthetic frames.
@@ -587,6 +588,54 @@ describe('qa-book-email-self-send/v3: the protected fake-payment Preview sends i
     expect(sendBookEmail).toHaveBeenCalledTimes(1);
     expect(await row(s.db)).toMatchObject({ status: 'sent', providerMessageId: 'synthetic_approved' });
   }, 120_000);
+  const approve = async (s: Awaited<ReturnType<typeof ready>>, sendBookEmail: any, key = 'self_send_approve_blip') =>
+    decideEngineBook(s.db, 'synthetic_order', { expectedBookSha256: s.c.bookSha256,
+      expectedPolicySha256: policyDigest(await readEngineLaunchPolicy(s.db)), expectedPreviousDecisionSha256: null,
+      idempotencyKey: key, decision: 'approve', reason: 'Synthetic operator eye only' }, 'synthetic_guy', { ...s.ports, sendBookEmail });
+  it('a database blip in the sender lookup during approval still leaves one email retry wake (no silent skip)', async () => {
+    const s = await ready(null);
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', s.ports)).toMatchObject({ status: 'operator_review' });
+    const findUnique = s.db.order.findUnique.bind(s.db.order);
+    let blip = true;
+    vi.spyOn(s.db.order, 'findUnique').mockImplementation(((args: any) => {
+      if (blip && args?.select?.paymentProvider && !args?.select?.status) { blip = false; return Promise.reject(Error('synthetic_db_blip')); }
+      return findUnique(args);
+    }) as any);
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'synthetic_after_blip' }));
+    expect(await approve(s, sendBookEmail)).toMatchObject({ status: 'ready' });
+    expect(blip).toBe(false);
+    expect(sendBookEmail).not.toHaveBeenCalled();
+    expect(queueRetry).toHaveBeenCalledTimes(1);
+    expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).not.toBeNull();
+    // The wake's ready branch then sends it.
+    expect(await sendEngineQaBookEmail(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toMatchObject({ claimed: 1, sent: 1 });
+  }, 120_000);
+  it('an approval whose reconcile hits a transient read leaves one reconcile-retry wake; the retry readies and sends the book', async () => {
+    const s = await ready(null);
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', s.ports)).toMatchObject({ status: 'operator_review' });
+    const fence = (await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.deliveryFenceVersion;
+    const read = s.storage.read;
+    let fail = true;
+    s.storage.read = async key => {
+      if (fail && (await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.deliveryFenceVersion > fence) {
+        fail = false; throw Error('synthetic_storage_timeout');
+      }
+      return read(key);
+    };
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'synthetic_after_retry' }));
+    expect(await approve(s, sendBookEmail, 'self_send_approve_fault')).toMatchObject({ status: 'retry_scheduled' });
+    expect(fail).toBe(false);
+    expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.status).toBe('needs_human_qa');
+    expect(reconcileRetry).toHaveBeenCalledTimes(1);
+    expect(queueRetry).not.toHaveBeenCalled();
+    // The wake runs once the fault's retry is due (caller mode, like the queue branch).
+    const sessionId = engineRecoveryKey('synthetic_order', 'fulfillment');
+    const fault = await s.db.wizardSession.findUnique({ where: { sessionId } });
+    await s.db.wizardSession.update({ where: { sessionId }, data: { data: { ...(fault!.data as object), nextAt: 0 } } });
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail, emailRetry: 'caller' })).toMatchObject({ status: 'ready' });
+    expect(sendBookEmail).toHaveBeenCalledTimes(1);
+    expect(await row(s.db)).toMatchObject({ status: 'sent', providerMessageId: 'synthetic_after_retry' });
+  }, 120_000);
   it('a provider failure stays on the outbox row (normal retry) and never changes the ready book', async () => {
     const s = await ready('self_send_fail');
     const sendBookEmail = vi.fn(async () => { throw Error('synthetic_provider_down'); });
@@ -723,6 +772,13 @@ describe('qa-book-email-self-send/v3: the protected fake-payment Preview sends i
     await s.db.deliveryOutbox.update({ where: { id: kept!.id }, data: { leaseExpiresAt: new Date(Date.now() - 1000) } });
     expect(await sendEngineQaBookEmail(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toMatchObject({ claimed: 1, sent: 1 });
     expect(await row(s.db)).toMatchObject({ status: 'sent', providerMessageId: 'synthetic_second' });
+  }, 120_000);
+  it('the retry lookup is scoped to QA orders: a ready real-payment order with a pending row gets no QA wake', async () => {
+    const s = await ready('self_send_scope');
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', s.ports)).toMatchObject({ status: 'ready' });
+    expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).not.toBeNull();
+    await s.db.order.update({ where: { id: 'synthetic_order' }, data: { paymentProvider: 'payme' } });
+    expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).toBeNull();
   }, 120_000);
   it('a row claimed QA_EMAIL_MAX_CLAIMS times without a send stops retrying on its own', async () => {
     const s = await ready('self_send_claim_cap');

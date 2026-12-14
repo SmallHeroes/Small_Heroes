@@ -399,20 +399,25 @@ export async function reconcileEngineBook(db: PrismaClient, orderId: string, por
     return engineDeterministicFailure(error) ? failUndeliveredEngineOrder(db, orderId, 'engine_acceptance_evidence_failed')
       : recordEngineInfrastructureFault(db, orderId, 'fulfillment', error);
   }
-  // qa-book-email-self-send/v3: a ready (or stalled-in-delivery) QA Preview book sends its own email; a pending retry gets a wake.
+  // qa-book-email-self-send/v3: on the fake-payment QA Preview a ready (or stalled-in-delivery) book sends its own email. Outside a
+  // queue wake (operator approve), whatever is still pending afterwards gets a wake: the email's retry, or, for an approval whose
+  // reconcile hit a transient fault, a reconcile retry (Preview has no cron for either). A failed lookup never skips that wake.
+  const sendBookEmail = engineQaBookEmailEnvSender(ports);
+  if (!sendBookEmail) return result;
   if (result.status === 'ready' || result.status === 'delivery_in_progress') {
-    const sender = await engineQaBookEmailSender(db, orderId, ports);
-    if (sender) {
-      await drainEngineQaBookEmail(db, orderId, ports, sender);
-      // A send-time CAS refusal can fail the order (changed bytes), even when a later write of the drain throws. Report the
-      // committed state, not the earlier "ready".
+    try {
+      const order = await db.order.findUnique({ where: { id: orderId }, select: { paymentProvider: true } });
+      if (order?.paymentProvider === ENGINE_QA_FAKE_PROVIDER) await drainEngineQaBookEmail(db, orderId, ports, sendBookEmail);
+      // A send-time CAS refusal can fail the order (changed bytes), even when a later write of the drain throws; a send-time
+      // infrastructure fault can park it for an operator. Report the committed state, not the earlier "ready".
       const committed = (await db.order.findUnique({ where: { id: orderId }, select: { status: true } }))?.status;
       if (committed === 'failed') return { status: 'failed' as const };
-      // A send-time infrastructure fault can park the order for an operator (needs_human_qa): not ready any more.
       if (committed !== 'ready') return { status: 'operator_reconciliation_required' as const };
-      if (ports.emailRetry !== 'caller') await scheduleEngineQaBookEmailRetry(db, orderId);
+    } catch (error) {
+      console.error('[engine-qa-book-email]', orderId, error instanceof Error ? error.message.slice(0, 200) : 'unknown');
     }
   }
+  if (ports.emailRetry !== 'caller') await scheduleEngineQaFollowUp(db, orderId, result.status);
   return result;
 }
 
@@ -428,13 +433,15 @@ export const QA_EMAIL_MAX_CLAIMS = 24;
  * to this order's engine-book row. Returns the sender only for: an explicit port (QA workers + operator approve), VERCEL_ENV=preview,
  * the fake QA payment scope, fulfillment enabled and a qa_fake order. Production never passes the port and keeps the cron only.
  */
-async function engineQaBookEmailSender(db: PrismaClient, orderId: string, ports: EngineFulfillmentPorts) {
+function engineQaBookEmailEnvSender(ports: EngineFulfillmentPorts) {
   const sendBookEmail = ports.sendBookEmail;
-  if (!sendBookEmail || process.env.VERCEL_ENV !== 'preview' || engineQaScope()?.payment !== 'fake' || !engineFulfillmentEnabled()) return null;
-  try {
-    const order = await db.order.findUnique({ where: { id: orderId }, select: { paymentProvider: true } });
-    return order?.paymentProvider === ENGINE_QA_FAKE_PROVIDER ? sendBookEmail : null;
-  } catch { return null; }
+  return !sendBookEmail || process.env.VERCEL_ENV !== 'preview' || engineQaScope()?.payment !== 'fake' || !engineFulfillmentEnabled() ? null : sendBookEmail;
+}
+async function engineQaBookEmailSender(db: PrismaClient, orderId: string, ports: EngineFulfillmentPorts) {
+  const sendBookEmail = engineQaBookEmailEnvSender(ports);
+  if (!sendBookEmail) return null;
+  const order = await db.order.findUnique({ where: { id: orderId }, select: { paymentProvider: true } });
+  return order?.paymentProvider === ENGINE_QA_FAKE_PROVIDER ? sendBookEmail : null;
 }
 
 /** One scoped outbox drain. A failure stays on the outbox row (retry/terminal as usual) and never changes the book's result. */
@@ -464,8 +471,13 @@ async function drainEngineQaBookEmail(db: PrismaClient, orderId: string, ports: 
 
 /** Gate + one scoped drain (null when the QA self-send does not apply). */
 export async function sendEngineQaBookEmail(db: PrismaClient, orderId: string, ports: EngineFulfillmentPorts) {
-  const sender = await engineQaBookEmailSender(db, orderId, ports);
-  return sender ? drainEngineQaBookEmail(db, orderId, ports, sender) : null;
+  try {
+    const sender = await engineQaBookEmailSender(db, orderId, ports);
+    return sender ? await drainEngineQaBookEmail(db, orderId, ports, sender) : null;
+  } catch (error) {
+    console.error('[engine-qa-book-email]', orderId, error instanceof Error ? error.message.slice(0, 200) : 'unknown');
+    return null;
+  }
 }
 
 /**
@@ -475,9 +487,9 @@ export async function sendEngineQaBookEmail(db: PrismaClient, orderId: string, p
  * pending state: every publisher of its retry wake uses it as the epoch, so they share one queue idempotency key.
  */
 export async function engineQaBookEmailRetryDelay(db: PrismaClient, orderId: string, now = new Date()) {
-  const [order, row] = await Promise.all([db.order.findUnique({ where: { id: orderId }, select: { status: true } }),
+  const [order, row] = await Promise.all([db.order.findUnique({ where: { id: orderId }, select: { status: true, paymentProvider: true } }),
     db.deliveryOutbox.findFirst({ where: { orderId, scope: ENGINE_BOOK_SCOPE } })]);
-  if (order?.status !== 'ready' || !row || row.attempts >= QA_EMAIL_MAX_CLAIMS) return null;
+  if (order?.status !== 'ready' || order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER || !row || row.attempts >= QA_EMAIL_MAX_CLAIMS) return null;
   let due: Date | null | undefined = row.status === 'processing' ? row.leaseExpiresAt
     : row.status === 'scheduled' ? row.nextAttemptAt
     : row.status === 'failed' && row.nextAttemptAt ? row.nextAttemptAt : undefined;
@@ -494,12 +506,16 @@ export async function engineQaBookEmailRetryDelay(db: PrismaClient, orderId: str
   return { seconds: Math.min(Math.max(seconds, 2), QA_EMAIL_RETRY_MAX_SECONDS), dueMs: Math.max(1, at.getTime()), claimVersion: row.attempts };
 }
 
-/** Outside a queue wake (operator approve), publish the pending email's retry wake; a lost publish is recovered by the status kick. */
-async function scheduleEngineQaBookEmailRetry(db: PrismaClient, orderId: string) {
+/**
+ * Outside a queue wake (operator approve): publish the pending email's retry wake, or, when this reconcile ended on a transient fault
+ * (an approved book still on its review hold), one reconcile-retry wake. A lost email publish is also recovered by the status kick.
+ */
+async function scheduleEngineQaFollowUp(db: PrismaClient, orderId: string, status: string) {
   try {
-    if (!await engineQaBookEmailRetryDelay(db, orderId)) return false;
-    const { enqueueEngineQaEmailRetry } = await import('./qa-queue');
-    return await enqueueEngineQaEmailRetry(db, orderId);
+    const transient = ['retry_scheduled', 'busy', 'acceptance_pending'].includes(status);
+    if (!transient && !await engineQaBookEmailRetryDelay(db, orderId)) return false;
+    const { enqueueEngineQaEmailRetry, enqueueEngineQaReconcileRetry } = await import('./qa-queue');
+    return transient ? await enqueueEngineQaReconcileRetry(db, orderId) : await enqueueEngineQaEmailRetry(db, orderId);
   } catch (error) {
     console.error('[engine-qa-book-email-retry]', orderId, error instanceof Error ? error.message.slice(0, 200) : 'unknown');
     return null;
