@@ -70,21 +70,38 @@ export async function enqueueEngineQaEmailRetry(db: PrismaClient, orderId: strin
   return true;
 }
 
+/** The time of the order's latest operator decision when it is an approval, else null. Reconcile re-validates the full history. */
+export async function latestQaApprovalAt(db: PrismaClient, orderId: string) {
+  const rows = await db.atomicOperationReceipt.findMany({ where: { orderId, kind: 'engine_site_operator_review_v1' },
+    select: { result: true, createdAt: true } });
+  let latest: { sequence: number; decision: unknown; at: number } | null = null;
+  for (const row of rows) {
+    const decision = (row.result as { value?: { decision?: { sequence?: unknown; decision?: unknown } } } | null)?.value?.decision;
+    if (typeof decision?.sequence !== 'number') continue;
+    if (!latest || decision.sequence > latest.sequence) latest = { sequence: decision.sequence, decision: decision.decision, at: row.createdAt.getTime() };
+  }
+  return latest?.decision === 'approve' ? latest.at : null;
+}
+
 /**
  * An approval (or another reconcile outside a wake) that ended on a transient fault: one wake that reruns reconcile when the fault's
  * retry is due. Only a qa_fake order; the wake runs the provider-free reconcile branch below, bounded by ENGINE_INFRA_MAX_FAILURES
  * (the third fault parks the order on an infrastructure hold, which that branch does not run).
  */
-export async function enqueueEngineQaReconcileRetry(db: PrismaClient, orderId: string, stableEpoch?: number) {
+export async function enqueueEngineQaReconcileRetry(db: PrismaClient, orderId: string) {
   const binding = engineQaQueueBinding(configuredEngineSpendPolicy());
   if (!binding) return false;
   const order = await db.order.findUnique({ where: { id: orderId }, select: { paymentProvider: true } });
   if (order?.paymentProvider !== ENGINE_QA_FAKE_PROVIDER) return false;
   const fault = await db.wizardSession.findUnique({ where: { sessionId: engineRecoveryKey(orderId, 'fulfillment') } });
   const nextAt = (fault?.data as { nextAt?: number } | null)?.nextAt, now = Date.now();
-  // A pending fault's nextAt, else the caller's stable epoch (the status kick: its approval time, one key for every poll), else now.
-  const due = typeof nextAt === 'number' && nextAt > now ? nextAt : stableEpoch ?? now + BACKOFF_SECONDS * 1000;
-  await publish(wakeSchema.parse({ ...binding, orderId, hop: 0, epoch: due }), Math.max(1, Math.ceil((due - now) / 1000) + 1));
+  // Every root of one approved book's reconcile chain (the approval's own follow-up, any status or review kick) is keyed by that
+  // approval, so publishers never fork it; it is due when the pending fault's retry is (or now). Without an approval: the fault's time.
+  const pendingAt = typeof nextAt === 'number' && nextAt > now ? nextAt : null;
+  const approvedAt = await latestQaApprovalAt(db, orderId);
+  const epoch = approvedAt ?? pendingAt ?? now + BACKOFF_SECONDS * 1000;
+  const dueAt = pendingAt ?? (approvedAt !== null ? now : epoch);
+  await publish(wakeSchema.parse({ ...binding, orderId, hop: 0, epoch }), Math.max(1, Math.ceil((dueAt - now) / 1000) + 1));
   return true;
 }
 

@@ -49,6 +49,7 @@ import { QA_FRAME_REPAIR_COMPLETE } from './qa-frame-repair-policy';
 import { activateQaFrameRepair, configuredQaFrameRepairGrant, qaFrameRepairParentMatches } from './qa-frame-repair-continuation';
 import { readQaFrameRepairRecord } from './qa-frame-repair-record';
 import { readBookDeferredFindings, readBookStoryboardDeferred } from './book-deferred-findings';
+import { kickEngineQaDelivery } from './qa-kick';
 const continuationActions = {
   continue_story: activateEngineStoryContinuation, continue_cover: activateEngineCoverContinuation,
   continue_appearance: activateEngineAppearanceContinuation,
@@ -213,6 +214,8 @@ export async function handleEngineOperator(req: NextRequest, orderId: string | n
       new Map(context.book.pages.map(p => [p.pageNumber, p.image.sha256])));
     const storyboardDeferred = await readBookStoryboardDeferred(ports.db, ports.storage(), orderId, context.checkpoint,
       context.book.manifest.storyboardSha256);
+    // qa-book-email-self-send: the review screen's refresh recovers an approval interrupted in this tab (QA queue Preview only).
+    await kickEngineQaDelivery(ports.db, orderId).catch(() => null);
     return NextResponse.json({ kind:'book',paymentCases,orderId, bookSha256: context.bookSha256, policy, policySha256: policyDigest(policy), deferredFindings, storyboardDeferred,
       previousDecisionSha256: previous ? operatorDecisionDigest(previous) : null, history,
       readiness: readiness?.status ?? 'pending', holdReason: context.order.deliveryHoldReason,

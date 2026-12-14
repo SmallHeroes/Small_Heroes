@@ -308,6 +308,22 @@ describe('deployment-bound hosted QA queue', () => {
     expect(route.send.mock.calls[1][2].idempotencyKey).toBe(route.send.mock.calls[0][2].idempotencyKey);
     expect(route.send.mock.calls[0][1]).toMatchObject({ wake: { orderId, hop: 0 } });
     expect(route.send.mock.calls[0][2]).toMatchObject({ delaySeconds: 1 });
+    // A pending fault changes only when the wake is due, never its key (no fork at the fault's boundary); the operator review
+    // screen's read publishes the same wake, and never touches a generating order.
+    const { engineRecoveryKey } = await import('../failure-policy');
+    const { kickEngineQaDelivery } = await import('../qa-kick');
+    await db.wizardSession.create({ data: { sessionId: engineRecoveryKey(orderId, 'fulfillment'), data: { attempts: 1, nextAt: Date.now() + 20_000 } } });
+    expect(await kick()).toBe('enqueued');
+    expect(route.send.mock.calls[2][2].idempotencyKey).toBe(route.send.mock.calls[0][2].idempotencyKey);
+    expect(route.send.mock.calls[2][2].delaySeconds).toBeGreaterThanOrEqual(20);
+    expect(await kickEngineQaDelivery(db, orderId)).toBe('enqueued');
+    expect(route.send.mock.calls[3][2].idempotencyKey).toBe(route.send.mock.calls[0][2].idempotencyKey);
+    await pg.query(`DELETE FROM "WizardSession" WHERE "sessionId"=$1`, [engineRecoveryKey(orderId, 'fulfillment')]);
+    await pg.query(`UPDATE "Order" SET status='generating', "deliveryHoldReason"=NULL WHERE id=$1`, [orderId]);
+    route.send.mockClear();
+    expect(await kickEngineQaDelivery(db, orderId)).toBe('idle');
+    expect(route.send).not.toHaveBeenCalled();
+    await pg.query(`UPDATE "Order" SET status='needs_human_qa', "deliveryHoldReason"='engine_site_hold:operator_review' WHERE id=$1`, [orderId]);
     await review(2, 'reject');
     route.send.mockClear();
     expect(await kick()).toBe('idle');

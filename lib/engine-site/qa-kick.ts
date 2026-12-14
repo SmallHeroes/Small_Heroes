@@ -53,17 +53,19 @@ export async function kickEngineQaOrder(db: PrismaClient, orderId: string, userI
   return 'woken' as const;
 }
 
-/** The time of the order's latest operator decision when it is an approval, else null. Reconcile re-validates the full history. */
-async function latestQaApprovalAt(db: PrismaClient, orderId: string) {
-  const rows = await db.atomicOperationReceipt.findMany({ where: { orderId, kind: 'engine_site_operator_review_v1' },
-    select: { result: true, createdAt: true } });
-  let latest: { sequence: number; decision: unknown; at: number } | null = null;
-  for (const row of rows) {
-    const decision = (row.result as { value?: { decision?: { sequence?: unknown; decision?: unknown } } } | null)?.value?.decision;
-    if (typeof decision?.sequence !== 'number') continue;
-    if (!latest || decision.sequence > latest.sequence) latest = { sequence: decision.sequence, decision: decision.decision, at: row.createdAt.getTime() };
-  }
-  return latest?.decision === 'approve' ? latest.at : null;
+/**
+ * The operator review screen's read: the same provider-free delivery recovery as the parent's status kick (an approved book on its
+ * review hold, or a ready book's pending email), so an approval interrupted in the operator's own tab recovers on its refresh. Queue
+ * mode and QA orders only; never generation (paid/generating orders are left to the parent's status kick).
+ */
+export async function kickEngineQaDelivery(db: PrismaClient, orderId: string, now = Date.now()) {
+  const qa = engineQaScope();
+  if (!qa) return 'not_qa' as const;
+  const policy = (() => { try { return configuredEngineSpendPolicy(); } catch { return null; } })();
+  if (!policy?.qaWorkerDispatch) return 'idle' as const;
+  const order = await db.order.findUnique({ where: { id: orderId }, select: { status: true } });
+  if (order?.status !== 'ready' && order?.status !== 'needs_human_qa') return 'idle' as const;
+  return restartStalledQaQueue(db, orderId, qa, policy, now);
 }
 
 /**
@@ -92,10 +94,9 @@ async function restartStalledQaQueue(db: PrismaClient, orderId: string, qa: NonN
   // provider-free reconcile wake, keyed by the approval, so every poll of the same state shares one idempotency key.
   if (order.status === 'needs_human_qa' && order.deliveryHoldReason === 'engine_site_hold:operator_review') {
     if (order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER || !engineOrderPaymentAccepted(order, sessionId)) return 'idle' as const;
-    const approvedAt = await latestQaApprovalAt(db, orderId);
-    if (approvedAt === null) return 'idle' as const;
-    const { enqueueEngineQaReconcileRetry } = await import('./qa-queue');
-    return await enqueueEngineQaReconcileRetry(db, orderId, approvedAt) ? 'enqueued' as const : 'idle' as const;
+    const { enqueueEngineQaReconcileRetry, latestQaApprovalAt } = await import('./qa-queue');
+    if (await latestQaApprovalAt(db, orderId) === null) return 'idle' as const;
+    return await enqueueEngineQaReconcileRetry(db, orderId) ? 'enqueued' as const : 'idle' as const;
   }
   if (!['paid', 'generating'].includes(order.status) || order.deliveryHoldReason !== null || order.manualReviewRequired ||
       order.paymentProvider !== ENGINE_QA_FAKE_PROVIDER || !engineOrderPaymentAccepted(order, sessionId)) return 'idle' as const;

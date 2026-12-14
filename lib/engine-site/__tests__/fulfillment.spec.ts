@@ -33,6 +33,8 @@ import { readBookDeferredFindings } from '../book-deferred-findings';
 const entry = vi.hoisted(() => ({ db: null as any, storage: null as any }));
 const queueRetry = vi.hoisted(() => vi.fn(async (_db: unknown, _orderId: string) => true));
 const reconcileRetry = vi.hoisted(() => vi.fn(async (_db: unknown, _orderId: string) => true));
+const deliveryKick = vi.hoisted(() => vi.fn(async (_db: unknown, _orderId: string) => 'idle'));
+vi.mock('../qa-kick', async original => ({ ...await original<any>(), kickEngineQaDelivery: deliveryKick }));
 vi.mock('../qa-queue', async original => ({ ...await original<any>(), enqueueEngineQaEmailRetry: queueRetry, enqueueEngineQaReconcileRetry: reconcileRetry }));
 vi.mock('@/lib/prisma', () => ({ prisma: new Proxy({}, { get(_t,k) { if (entry.db) return entry.db[k]; throw Error('production_db_forbidden'); } }) }));
 vi.mock('@/lib/engine-site/private-storage', async original => ({ ...await original<any>(), productionEnginePrivateStorage: () => entry.storage }));
@@ -394,6 +396,8 @@ describe('personal automatic path + audited launch gate + existing readiness/out
     expect((await handleEngineOperator(request(), 'synthetic_order', { ...operatorPorts, parent: async () => ({ id: s.parent.id }) })).status).toBe(404);
     const inspected = await (await handleEngineOperator(request(), 'synthetic_order', operatorPorts)).json();
     expect(inspected).toMatchObject({ bookSha256: s.c.bookSha256, readiness: 'blocked', previousDecisionSha256: null });
+    // The review screen's read runs the QA delivery recovery (an approval interrupted in the operator's own tab).
+    expect(deliveryKick).toHaveBeenCalledWith(s.db, 'synthetic_order');
     const command = await s.command('approve');
     expect((await handleEngineOperator(request({ ...command, actorId: 'forged_owner' }), 'synthetic_order', operatorPorts)).status).toBe(409);
     const accepted = await handleEngineOperator(request(command), 'synthetic_order', operatorPorts); expect(accepted.status).toBe(200); expect(await accepted.json()).toMatchObject({ status: 'ready' });
