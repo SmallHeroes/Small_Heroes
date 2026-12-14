@@ -262,6 +262,23 @@ describe('deployment-bound hosted QA queue', () => {
     route.emailDelay.mockResolvedValueOnce(null);
     expect(await kick()).toBe('idle');
     expect(route.send).not.toHaveBeenCalled();
+    // A redelivered acceptance wake whose book already committed ready (no longer sealed-acceptable) continues as its email wake.
+    const { enqueueSealedQaAcceptance } = await import('../qa-queue');
+    pending.clear();
+    await enqueueSealedQaAcceptance(orderId, engineQaQueueBinding(configuredEngineSpendPolicy())!, 7);
+    const acceptance = [...pending.values()][0];
+    route.reconcile.mockClear(); route.reconcile.mockResolvedValueOnce({ status: 'ready' });
+    route.emailDelay.mockResolvedValueOnce(state(9, due + 90_000));
+    route.send.mockClear();
+    await handleEngineQaQueueWake(db, acceptance);
+    expect(route.reconcile).toHaveBeenCalledTimes(1);
+    expect(route.send.mock.calls[0][1]).toMatchObject({ wake: { orderId, hop: 0, epoch: due + 90_000 } });
+    expect((route.send.mock.calls[0][1] as { wake: Record<string, unknown> }).wake.acceptanceOnly).toBeUndefined();
+    await pg.query(`UPDATE "Order" SET status='generating' WHERE id=$1`, [orderId]);
+    route.reconcile.mockClear(); route.send.mockClear();
+    await handleEngineQaQueueWake(db, acceptance);
+    expect(route.reconcile).not.toHaveBeenCalled(); expect(route.send).not.toHaveBeenCalled();
+    await pg.query(`UPDATE "Order" SET status='ready' WHERE id=$1`, [orderId]);
     // A replacement Preview (a new deployment binding) still delivers a ready book's email; generation stays pinned to the payment's.
     vi.stubEnv('VERCEL_DEPLOYMENT_ID', 'dpl_replacementQA');
     route.emailDelay.mockResolvedValueOnce(state(3, due + 120_000));

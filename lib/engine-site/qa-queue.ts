@@ -84,8 +84,9 @@ const qaEmailPorts = () => ({ storage: productionEnginePrivateStorage(), origin:
   sendBookEmail: sendBookReadyEmail, emailRetry: 'caller' as const });
 
 async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy, binding: EngineQaQueueBinding): Promise<number | null> {
-  if (wake.acceptanceOnly) {
-    if (!engineFulfillmentEnabled() || !await mayAcceptSealedQaBook(db, wake.orderId)) return null;
+  // A redelivered acceptance wake whose book already committed ready is no longer sealed-acceptable; it continues as that book's email
+  // wake below (the ready branch) and runs nothing else.
+  if (wake.acceptanceOnly && engineFulfillmentEnabled() && await mayAcceptSealedQaBook(db, wake.orderId)) {
     // qa-book-email-self-send (reconcile gates the sender to the fake-payment Preview); this wake owns the email's retry.
     const result = await reconcileEngineBook(db, wake.orderId, qaEmailPorts());
     if (result.status === 'acceptance_pending') return 2;
@@ -105,7 +106,7 @@ async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy
     const result = await reconcileEngineBook(db, order.id, qaEmailPorts());
     return result.status === 'acceptance_pending' ? 2 : continueQaBookEmail(db, wake, binding);
   }
-  if (!await matchesEngineQaQueuePayment(db, order.id, binding)) return null;
+  if (wake.acceptanceOnly || !await matchesEngineQaQueuePayment(db, order.id, binding)) return null;
 
   const id = order.id, job = order.generationJob;
   const checkpoint = job ? parseEngineCheckpoint(job.pipelineCache) : null;

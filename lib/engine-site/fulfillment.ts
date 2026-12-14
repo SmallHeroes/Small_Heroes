@@ -376,7 +376,19 @@ export async function failEngineOrder(db: PrismaClient, orderId: string, reason:
   } }).catch(error => {
     if (error?.code === 'engine_terminal_external_hold') return { status: 'external_hold' as const };
     if (error?.code === 'engine_send_claim_lost') return { status: 'send_claim_lost' as const };
+    if (error?.code === 'engine_book_delivery_started') return { status: 'operator_reconciliation_required' as const };
     throw error;
+  });
+}
+/**
+ * A late free read (a stale reconcile whose materialized-book or evidence read fails after another worker sent the email) never fails
+ * a book whose delivery began: the same rule recordEngineInfrastructureFault applies to transient faults. Checked under the Order lock,
+ * which the send-time CAS also takes, so either the failure commits first (no send) or the send claim did (no failure).
+ */
+function failUndeliveredEngineOrder(db: PrismaClient, orderId: string, reason: string) {
+  return failEngineOrder(db, orderId, reason, async tx => {
+    if (await tx.deliveryOutbox.findFirst({ where: { orderId, scope: ENGINE_BOOK_SCOPE, OR: [{ sendAttempted: true }, { status: 'sent' }] } }))
+      engineSiteFail('engine_book_delivery_started');
   });
 }
 export async function reconcileEngineBook(db: PrismaClient, orderId: string, ports: EngineFulfillmentPorts) {
@@ -384,7 +396,7 @@ export async function reconcileEngineBook(db: PrismaClient, orderId: string, por
     Awaited<ReturnType<typeof recordEngineInfrastructureFault>>;
   try { result = await reconcileEngineBookAttempt(db, orderId, ports); }
   catch (error) {
-    return engineDeterministicFailure(error) ? failEngineOrder(db, orderId, 'engine_acceptance_evidence_failed')
+    return engineDeterministicFailure(error) ? failUndeliveredEngineOrder(db, orderId, 'engine_acceptance_evidence_failed')
       : recordEngineInfrastructureFault(db, orderId, 'fulfillment', error);
   }
   // qa-book-email-self-send/v3: a ready (or stalled-in-delivery) QA Preview book sends its own email; a pending retry gets a wake.
@@ -394,8 +406,10 @@ export async function reconcileEngineBook(db: PrismaClient, orderId: string, por
       await drainEngineQaBookEmail(db, orderId, ports, sender);
       // A send-time CAS refusal can fail the order (changed bytes), even when a later write of the drain throws. Report the
       // committed state, not the earlier "ready".
-      if ((await db.order.findUnique({ where: { id: orderId }, select: { status: true } }))?.status === 'failed')
-        return { status: 'failed' as const };
+      const committed = (await db.order.findUnique({ where: { id: orderId }, select: { status: true } }))?.status;
+      if (committed === 'failed') return { status: 'failed' as const };
+      // A send-time infrastructure fault can park the order for an operator (needs_human_qa): not ready any more.
+      if (committed !== 'ready') return { status: 'operator_reconciliation_required' as const };
       if (ports.emailRetry !== 'caller') await scheduleEngineQaBookEmailRetry(db, orderId);
     }
   }
@@ -405,6 +419,8 @@ export async function reconcileEngineBook(db: PrismaClient, orderId: string, por
 const QA_EMAIL_SEND_TIMEOUT_MS = 30_000;
 /** Longer than the outbox's last backoff (16 min), so a retry wake is never due before its row. */
 const QA_EMAIL_RETRY_MAX_SECONDS = 1800;
+/** A row claimed this often without a send stops retrying on its own (a persistent pre-send failure); it stays for an operator. */
+export const QA_EMAIL_MAX_CLAIMS = 24;
 
 /**
  * qa-book-email-self-send/v2. Vercel crons do not run on Preview, so on the protected fake-payment QA Preview a ready engine book
@@ -461,7 +477,7 @@ export async function sendEngineQaBookEmail(db: PrismaClient, orderId: string, p
 export async function engineQaBookEmailRetryDelay(db: PrismaClient, orderId: string, now = new Date()) {
   const [order, row] = await Promise.all([db.order.findUnique({ where: { id: orderId }, select: { status: true } }),
     db.deliveryOutbox.findFirst({ where: { orderId, scope: ENGINE_BOOK_SCOPE } })]);
-  if (order?.status !== 'ready' || !row) return null;
+  if (order?.status !== 'ready' || !row || row.attempts >= QA_EMAIL_MAX_CLAIMS) return null;
   let due: Date | null | undefined = row.status === 'processing' ? row.leaseExpiresAt
     : row.status === 'scheduled' ? row.nextAttemptAt
     : row.status === 'failed' && row.nextAttemptAt ? row.nextAttemptAt : undefined;
@@ -501,7 +517,7 @@ async function scheduleEngineQaBookEmailRetry(db: PrismaClient, orderId: string)
     return {status:'delivery_in_progress' as const};
   let c: EngineReaderContext;
   try { c = await loadEngineReaderBook(db, ports.storage, orderId); } catch (error) {
-    return engineDeterministicFailure(error) ? failEngineOrder(db, orderId, 'engine_materialized_book_unavailable')
+    return engineDeterministicFailure(error) ? failUndeliveredEngineOrder(db, orderId, 'engine_materialized_book_unavailable')
       : recordEngineInfrastructureFault(db, orderId, 'fulfillment', error);
   }
   // Successful send is an immutable publication. Policy changes only govern unsent books.
@@ -515,10 +531,10 @@ async function scheduleEngineQaBookEmailRetry(db: PrismaClient, orderId: string)
     else ({ automatic, stillCurrent } = await resumableAutomatic(db, c, ports, ports.acceptanceBudgetMs));
   } catch (error) {
     if (error instanceof AcceptanceTimeSliceEnded) return { status: 'acceptance_pending' as const };
-    return engineDeterministicFailure(error) ? failEngineOrder(db, orderId, 'engine_acceptance_evidence_failed')
+    return engineDeterministicFailure(error) ? failUndeliveredEngineOrder(db, orderId, 'engine_acceptance_evidence_failed')
       : recordEngineInfrastructureFault(db, orderId, 'fulfillment', error);
   }
-  if (automatic.status !== 'accepted') return failEngineOrder(db, orderId, 'engine_automatic_acceptance_held');
+  if (automatic.status !== 'accepted') return failUndeliveredEngineOrder(db, orderId, 'engine_automatic_acceptance_held');
   // No provider action inside the transaction. A retry after ambiguous commit simply observes this same readiness.
   return db.$transaction(async tx => {
     const policy = await readEngineLaunchPolicy(tx, true), { order, job: freshJob, checkpoint: fresh } = await currentBinding(tx, c);
@@ -606,19 +622,25 @@ export async function casEngineClaimSendSlot(db: PrismaClient, row: DeliveryOutb
     });
     return failed.status === 'send_claim_lost' ? 'lost_lease' : 'delivery_blocked';
   };
+  // A transient read fault. Before any provider attempt the row is delivery_blocked and the next reconcile rebinds it (bounded by the
+  // infrastructure-fault counter). After one, rebind is refused (sendAttempted), so the claim is kept: the row stays processing and its
+  // lease expiry makes it claimable again (bounded by the provider-attempt cap, the idempotency window and the QA claim cap).
+  const transientSendFault = async (error: unknown): Promise<CasResult> => {
+    if (row.sendAttempted) return 'lost_lease';
+    await recordEngineInfrastructureFault(db, row.orderId, 'send', error);
+    return 'delivery_blocked';
+  };
   let c: EngineReaderContext; try { c = await loadEngineReaderBook(db, ports.storage, row.orderId); }
   catch (error) {
     if (engineDeterministicFailure(error)) return failOwned('engine_send_manifest_unavailable');
-    await recordEngineInfrastructureFault(db, row.orderId, 'send', error);
-    return 'delivery_blocked';
+    return transientSendFault(error);
   }
   try {
     const assets = [...c.book.pages.flatMap(p => [{ ref: p.image, kind: 'page' as const }, { ref: p.audio, kind: 'audio' as const }]), { ref: c.book.pdf, kind: 'pdf' as const }];
     for (let n = 0; n < assets.length; n += 6) await Promise.all(assets.slice(n, n + 6).map(a => verifyEngineBookAsset(db, ports.storage, c, a.ref, a.kind)));
   } catch (error) {
     if (engineDeterministicFailure(error)) return failOwned('engine_send_assets_changed');
-    await recordEngineInfrastructureFault(db, row.orderId, 'send', error);
-    return 'delivery_blocked';
+    return transientSendFault(error);
   }
   return db.$transaction(async tx => {
     const ready = await familyReadyInTx(tx, c); if (!ready) return 'delivery_blocked';
