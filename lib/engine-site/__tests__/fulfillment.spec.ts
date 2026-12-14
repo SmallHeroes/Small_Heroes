@@ -18,7 +18,7 @@ import { assetBytesSha256, loadEnginePrivateAsset } from '../private-assets';
 import { ensureEngineLaunchPolicy, readEngineLaunchPolicy, changeEngineLaunchPolicy } from '../launch-policy';
 import { policyDigest } from '../delivery-gate';
 import { readEngineOperatorHistory } from '../operator-review-store';
-import { ENGINE_BOOK_SCOPE, reconcileEngineBook, sendEngineQaBookEmail, recoverEnginePaidJob, decideEngineBook, readEngineFamilyReady, casEngineClaimSendSlot, failEngineOrder } from '../fulfillment';
+import { ENGINE_BOOK_SCOPE, reconcileEngineBook, sendEngineQaBookEmail, engineQaBookEmailRetryDelay, recoverEnginePaidJob, decideEngineBook, readEngineFamilyReady, casEngineClaimSendSlot, failEngineOrder } from '../fulfillment';
 import { handleEngineOperator } from '../operator-http';
 import { admitEngineBookEvidence } from '../readmission';
 import { parseEngineCheckpoint, runEngineDurableInvocation } from '../durable-worker';
@@ -30,6 +30,8 @@ import { ENGINE_CURRENT_CUSTOMER_V9 } from '../current-engine-policy';
 import { NATIVE_RESIDUAL_REPORT, PAGE_DELIVERY_LADDER, PAGE_REDRAW_RECOVERY, SAVED_PAGE_RECOVERY } from '@/lib/personal-wizard/saved-page-recovery-policy';
 import { readBookDeferredFindings } from '../book-deferred-findings';
 const entry = vi.hoisted(() => ({ db: null as any, storage: null as any }));
+const queueRetry = vi.hoisted(() => vi.fn(async (_orderId: string, _epoch: number, _delay: number) => {}));
+vi.mock('../qa-queue', async original => ({ ...await original<any>(), enqueueEngineQaEmailRetry: queueRetry }));
 vi.mock('@/lib/prisma', () => ({ prisma: new Proxy({}, { get(_t,k) { if (entry.db) return entry.db[k]; throw Error('production_db_forbidden'); } }) }));
 vi.mock('@/lib/engine-site/private-storage', async original => ({ ...await original<any>(), productionEnginePrivateStorage: () => entry.storage }));
 vi.mock('@/lib/env', () => ({ env: {}, isFakePaymentEnabled: () => false, canUseFakePayments: () => false }));
@@ -44,7 +46,7 @@ beforeAll(async () => {
   execFileSync(load('@ffmpeg-installer/ffmpeg').path, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.2', '-b:a', '96k', file], { windowsHide: true }); audio = readFileSync(file);
 });
 beforeEach(() => { vi.stubEnv('ENGINE_SITE_FULFILLMENT_ENABLED', 'true'); vi.stubGlobal('fetch', () => { throw Error('external_network_forbidden'); }); });
-afterEach(async () => { for (const s of stores.splice(0)) await s.pg.close(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+afterEach(async () => { for (const s of stores.splice(0)) await s.pg.close(); queueRetry.mockClear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 async function setup() {
   const s = await syntheticMaterializedEngineBook(image, audio); stores.push(s); const c = await s.finish();
   // The engine's perception/compiler proof is tested independently. These SQL lifecycle tests inject admitted synthetic frames.
@@ -589,8 +591,57 @@ describe('qa-book-email-self-send/v1: the protected fake-payment Preview sends i
     const sendBookEmail = vi.fn(async () => { throw Error('synthetic_provider_down'); });
     expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toMatchObject({ status: 'ready' });
     expect(sendBookEmail).toHaveBeenCalledTimes(1);
-    expect(await row(s.db)).toMatchObject({ sendAttempted: true, sentAt: null });
+    const failed = await row(s.db);
+    expect(failed).toMatchObject({ status: 'scheduled', sendAttempted: true, sentAt: null });
     expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.status).toBe('ready');
     expect(await s.db.exceptionCase.findMany()).toHaveLength(0);
+    // Preview has no outbox cron: the failure schedules one QA-queue retry, keyed by the row's claim version, for when it is due.
+    expect(queueRetry).toHaveBeenCalledTimes(1);
+    const [retryOrder, epoch, delay] = queueRetry.mock.calls[0];
+    expect([retryOrder, epoch]).toEqual(['synthetic_order', failed!.attempts + 1]);
+    expect(delay).toBeGreaterThanOrEqual(2); expect(delay).toBeLessThanOrEqual(600);
+    expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).toMatchObject({ claimVersion: failed!.attempts });
+    // The queued retry, once due, sends through the same scoped path; nothing stays pending afterwards.
+    await s.db.deliveryOutbox.update({ where: { id: failed!.id }, data: { nextAttemptAt: new Date(Date.now() - 1000) } });
+    const recovered = vi.fn(async () => ({ providerMessageId: 'synthetic_retry_sent' }));
+    expect(await sendEngineQaBookEmail(s.db, 'synthetic_order', { ...s.ports, sendBookEmail: recovered })).toMatchObject({ claimed: 1, sent: 1 });
+    expect((recovered.mock.calls[0] as any[])[0]).toMatchObject({ idempotencyKey: failed!.dedupeKey });
+    expect(await row(s.db)).toMatchObject({ status: 'sent', providerMessageId: 'synthetic_retry_sent' });
+    expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).toBeNull();
+  }, 120_000);
+  it('an answer without a provider message id (a stub EMAIL_PROVIDER) is not a delivery: the row stays pending with a retry', async () => {
+    const s = await ready('self_send_stub');
+    const stub = vi.fn(async () => ({}));
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail: stub })).toMatchObject({ status: 'ready' });
+    expect(stub).toHaveBeenCalledTimes(1);
+    expect(await row(s.db)).toMatchObject({ status: 'scheduled', sentAt: null, providerMessageId: null });
+    expect(queueRetry).toHaveBeenCalledTimes(1);
+  }, 120_000);
+  it('a send stranded in processing past its lease is reclaimed by the next QA reconcile (no delivery_in_progress dead end)', async () => {
+    const s = await ready('self_send_stranded');
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', s.ports)).toMatchObject({ status: 'ready' });
+    const r = await row(s.db);
+    await s.db.deliveryOutbox.update({ where: { id: r!.id }, data: { status: 'processing', attempts: r!.attempts + 1, sendAttempted: true,
+      sendAttempts: 1, firstSendAttemptAt: new Date(Date.now() - 120_000), leaseExpiresAt: new Date(Date.now() - 1000) } });
+    expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).toMatchObject({ seconds: 2 });
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'synthetic_reclaimed' }));
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toMatchObject({ status: 'delivery_in_progress' });
+    expect(sendBookEmail).toHaveBeenCalledTimes(1);
+    expect((sendBookEmail.mock.calls[0] as any[])[0]).toMatchObject({ idempotencyKey: r!.dedupeKey });
+    expect(await row(s.db)).toMatchObject({ status: 'sent', providerMessageId: 'synthetic_reclaimed' });
+    expect(queueRetry).not.toHaveBeenCalled();
+  }, 120_000);
+  it('a send-time CAS that fails the order (bytes changed after acceptance) reports failed, sends nothing and schedules no retry', async () => {
+    const s = await ready('self_send_changed');
+    const read = s.storage.read, page = await loadEnginePrivateAsset(s.db, s.c.book.pages[3].image.assetId);
+    // Valid bytes through acceptance; changed bytes only once the order has committed ready (the send-time reread).
+    s.storage.read = async key => key === page.key &&
+      (await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))?.status === 'ready' ? Buffer.from('changed') : read(key);
+    const sendBookEmail = vi.fn(async () => ({ providerMessageId: 'never' }));
+    expect(await reconcileEngineBook(s.db, 'synthetic_order', { ...s.ports, sendBookEmail })).toEqual({ status: 'failed' });
+    expect(sendBookEmail).not.toHaveBeenCalled();
+    expect((await s.db.order.findUnique({ where: { id: 'synthetic_order' } }))!.status).toBe('failed');
+    expect(await engineQaBookEmailRetryDelay(s.db, 'synthetic_order')).toBeNull();
+    expect(queueRetry).not.toHaveBeenCalled();
   }, 120_000);
 });

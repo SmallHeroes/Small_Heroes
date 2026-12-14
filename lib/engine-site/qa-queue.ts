@@ -8,7 +8,8 @@ import { ENGINE_SITE_PROTOCOL } from './contract';
 import { parseEngineCheckpoint } from './durable-worker';
 import { ENGINE_ORDER_ABSOLUTE_DEADLINE_MS, engineAbsoluteDeadlineExpired } from './execution-deadlines';
 import { recordEngineInfrastructureFault } from './failure-policy';
-import { engineFulfillmentEnabled, engineSiteOrigin, failEngineOrder, reconcileEngineBook, recoverEnginePaidJob } from './fulfillment';
+import { engineFulfillmentEnabled, engineQaBookEmailRetryDelay, engineSiteOrigin, failEngineOrder, reconcileEngineBook, recoverEnginePaidJob,
+  sendEngineQaBookEmail } from './fulfillment';
 import { productionEnginePrivateStorage } from './private-storage';
 import { mayAcceptSealedQaBook } from './qa-sealed-acceptance';
 import { reconcileEngineGeneration } from './generation-backstop';
@@ -56,6 +57,14 @@ export function enqueueSealedQaAcceptance(orderId: string, binding: EngineQaQueu
   return publish(wakeSchema.parse({ ...binding, orderId, hop: 0, epoch, acceptanceOnly: true }), 0);
 }
 
+/** qa-book-email-self-send/v2: a ready QA book's pending email retries through this queue (Preview has no outbox cron). The epoch
+ * is the outbox row's claim version, so repeated schedules after one attempt share an idempotency key. */
+export async function enqueueEngineQaEmailRetry(orderId: string, epoch: number, delaySeconds: number) {
+  const binding = engineQaQueueBinding(configuredEngineSpendPolicy());
+  if (!binding) return;
+  await publish(wakeSchema.parse({ ...binding, orderId, hop: 0, epoch }), delaySeconds);
+}
+
 async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy, binding: EngineQaQueueBinding): Promise<number | null> {
   if (wake.acceptanceOnly) {
     if (!engineFulfillmentEnabled() || !await mayAcceptSealedQaBook(db, wake.orderId)) return null;
@@ -78,6 +87,13 @@ async function nextDelay(db: PrismaClient, wake: Wake, policy: EngineSpendPolicy
   const checkpoint = job ? parseEngineCheckpoint(job.pipelineCache) : null;
   if (checkpoint && (checkpoint.authority.orderId !== id || checkpoint.authority.policySha256 !== binding.policySha256 ||
       checkpoint.authority.sourceRevision !== policy.sourceRevision)) return null;
+  // qa-book-email-self-send/v2: a ready book whose email is still pending (retry backoff or an expired send lease) sends again,
+  // then waits until its row is next due. Sent, terminal or no longer ready ends the chain. No provider other than the email.
+  if (order.status === 'ready') {
+    if (!engineFulfillmentEnabled()) return null;
+    await sendEngineQaBookEmail(db, id, { storage: productionEnginePrivateStorage(), origin: engineSiteOrigin(), sendBookEmail: sendBookReadyEmail });
+    return (await engineQaBookEmailRetryDelay(db, id))?.seconds ?? null;
+  }
   const runnable = ['paid', 'generating'].includes(order.status) && order.deliveryHoldReason === null && !order.manualReviewRequired;
   // A delivery lost after the terminal checkpoint should still finalize this order once.
   const terminalUnfinalized = checkpoint?.phase === 'held' && order.deliveryHoldReason === 'engine_site_hold:worker_failed';

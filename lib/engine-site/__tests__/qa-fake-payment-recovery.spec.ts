@@ -31,6 +31,8 @@ const route = vi.hoisted(() => ({
   recover: vi.fn(),
   backstop: vi.fn(),
   reconcile: vi.fn(),
+  emailSend: vi.fn(),
+  emailDelay: vi.fn(),
   recipe: (async () => {}) as EngineRecipe,
   objects: new Map<string, Buffer>(),
 }));
@@ -59,7 +61,9 @@ vi.mock('../fulfillment', async importOriginal => {
   const actual = await importOriginal<typeof import('../fulfillment')>();
   return { ...actual, failEngineOrder: route.fail.mockImplementation(actual.failEngineOrder),
     recoverEnginePaidJob: route.recover.mockImplementation(actual.recoverEnginePaidJob),
-    reconcileEngineBook: route.reconcile.mockImplementation(actual.reconcileEngineBook) };
+    reconcileEngineBook: route.reconcile.mockImplementation(actual.reconcileEngineBook),
+    sendEngineQaBookEmail: route.emailSend.mockImplementation(actual.sendEngineQaBookEmail),
+    engineQaBookEmailRetryDelay: route.emailDelay.mockImplementation(actual.engineQaBookEmailRetryDelay) };
 });
 vi.mock('../generation-backstop', async importOriginal => {
   const actual = await importOriginal<typeof import('../generation-backstop')>();
@@ -107,6 +111,8 @@ afterEach(async () => {
   route.recover.mockClear();
   route.backstop.mockClear();
   route.reconcile.mockClear();
+  route.emailSend.mockClear();
+  route.emailDelay.mockClear();
   route.wake.mockReset();
   route.send.mockReset();
   route.recipe = async () => {};
@@ -208,6 +214,40 @@ const providerId = 'msgbatch_synthetic';
 const queuedProviderAnswer = { kind: 'pending' as const, id: providerId, raw: { id: providerId } };
 
 describe('deployment-bound hosted QA queue', () => {
+  it('qa-book-email-self-send/v2: a ready order\'s pending email retries through the signed queue until nothing is pending', async () => {
+    const { db, pg, parent } = await setup();
+    const pending = queueEnv();
+    const { confirmEngineQaFakePayment } = await import('../qa-fake-payment');
+    const { enqueueEngineQaEmailRetry } = await import('../qa-queue');
+    await confirmEngineQaFakePayment(db, orderId, parent.id, engineQaQueueBinding(configuredEngineSpendPolicy())!);
+    route.send.mockClear(); pending.clear();
+    await enqueueEngineQaEmailRetry(orderId, 3, 61);
+    expect(route.send).toHaveBeenCalledTimes(1);
+    expect(route.send.mock.calls[0][2]).toMatchObject({ delaySeconds: 61 });
+    const retry = [...pending.values()][0] as { wake: Record<string, unknown> };
+    expect(retry.wake).toMatchObject({ orderId, hop: 0, epoch: 3 });
+    // The same claim version schedules the same wake (one idempotency key, no forked chain).
+    await enqueueEngineQaEmailRetry(orderId, 3, 61);
+    expect(route.send.mock.calls[1][2].idempotencyKey).toBe(route.send.mock.calls[0][2].idempotencyKey);
+    await pg.query(`UPDATE "Order" SET status='ready' WHERE id=$1`, [orderId]);
+    route.emailSend.mockResolvedValueOnce({ claimed: 1, sent: 0, retry: 1 });
+    route.emailDelay.mockResolvedValueOnce({ seconds: 45, claimVersion: 4 });
+    route.send.mockClear();
+    await handleEngineQaQueueWake(db, retry);
+    expect(route.emailSend).toHaveBeenCalledTimes(1);
+    expect(route.emailSend.mock.calls[0][1]).toBe(orderId);
+    expect(route.emailSend.mock.calls[0][2]).toMatchObject({ sendBookEmail: expect.any(Function) });
+    expect(route.send).toHaveBeenCalledTimes(1);
+    expect(route.send.mock.calls[0][1]).toMatchObject({ wake: { orderId, hop: 1, epoch: 3 } });
+    expect(route.send.mock.calls[0][2]).toMatchObject({ delaySeconds: 45 });
+    expect(route.reconcile).not.toHaveBeenCalled();
+    // Sent or terminal: nothing pending ends the chain.
+    route.emailSend.mockResolvedValueOnce({ claimed: 1, sent: 1 });
+    route.emailDelay.mockResolvedValueOnce(null);
+    route.send.mockClear();
+    await handleEngineQaQueueWake(db, retry);
+    expect(route.send).not.toHaveBeenCalled();
+  });
   it('redelivers one prepared request after an expired lease before dispatch and keeps the same job and meter', async () => {
     const { db, parent } = await setup();
     const pending = queueEnv();
