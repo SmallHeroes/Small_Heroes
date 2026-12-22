@@ -1134,6 +1134,40 @@ describe('the invocation budget left after replaying the settled calls', () => {
     expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 1, pendingCalls: 0 });
   });
 
+  it('engine-inline-poll/v1 (QA P2-1): near the end of the budget it yields cleanly instead of starting a poll the signal would cut', async () => {
+    const s = await setup(), start = Date.now(); let time = start, calls = 0;
+    const wire = { endpoint: 'https://api.anthropic.com/v1/messages/batches', version: 'engine-site-anthropic-batch/v1' };
+    const base = s.plan('story_author');
+    const plan: PreparedEngineCall = { ...base, wire, call: { ...base.call, wireSha256: canonicalHash(wire) }, completionDeadlineMs: 600_000,
+      async execute(_pending, _signal, guard) {
+        await guard(); calls += 1;
+        // The first answer arrives when only budget - margin - 30 s remains for this call: a 15 s wait plus a 20 s request does not fit.
+        time = start + ENGINE_QA_QUEUE_BUDGET_MS - 45_000 - 30_000;
+        return { kind: 'pending', id: 'msgbatch_synthetic', raw: { id: 'msgbatch_synthetic' } };
+      } };
+    expect(await s.invoke(async r => { await r.call(plan); },
+      { now: () => time, invocationBudgetMs: ENGINE_QA_QUEUE_BUDGET_MS, inlinePollMs: 15_000 })).toMatchObject({ kind: 'pending' });
+    expect(calls).toBe(1);
+    const saved = await state(s);
+    expect(saved.calls.story_author).toMatchObject({ settled: false, polls: 1, pendingId: 'msgbatch_synthetic' });
+    expect(saved).not.toHaveProperty('recovery');
+  });
+
+  it('engine-inline-poll/v1 (QA P3-1): an id that went pending in this invocation is held to its response deadline', async () => {
+    const s = await setup(), start = Date.now(); let time = start;
+    const wire = { endpoint: 'https://api.anthropic.com/v1/messages/batches', version: 'engine-site-anthropic-batch/v1' };
+    const base = s.plan('story_author');
+    const plan: PreparedEngineCall = { ...base, wire, call: { ...base.call, wireSha256: canonicalHash(wire) }, completionDeadlineMs: 60_000,
+      async execute(pending, _signal, guard) {
+        await guard();
+        // The deadline is start + 60 s + 45 s margin. The second poll happens after it.
+        if (pending) time = start + 200_000;
+        return { kind: 'pending', id: 'msgbatch_synthetic', raw: { id: 'msgbatch_synthetic' } };
+      } };
+    expect(await s.invoke(async r => { await r.call(plan); },
+      { now: () => time, invocationBudgetMs: ENGINE_QA_QUEUE_BUDGET_MS, inlinePollMs: 5 })).toMatchObject({ kind: 'held', code: 'engine_worker_pending_deadline' });
+  });
+
   it('engine-inline-poll/v1: without room for another poll, the invocation yields the pending call as before', async () => {
     const s = await setup(), start = Date.now();
     const wire = { endpoint: 'https://api.anthropic.com/v1/messages/batches', version: 'engine-site-anthropic-batch/v1' };

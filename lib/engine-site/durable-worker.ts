@@ -44,6 +44,8 @@ export const ENGINE_LONG_BUDGET_MS = 25 * 60_000;
 export const ENGINE_QA_QUEUE_BUDGET_MS = 720_000;
 /** engine-inline-poll/v1: the hosted QA queue polls a pending review inside one invocation every 15 s (the queue's own poll delay). */
 export const ENGINE_QA_INLINE_POLL_MS = 15_000;
+/** The time one poll request may take; an inline wait happens only if the wait plus this still fits the provider signal. */
+export const ENGINE_INLINE_POLL_REQUEST_MS = 20_000;
 const MARGIN_MS = 45_000;
 const checkpointSchema = z.object({
   version: z.literal('engine-site-job/v1'), authority: engineOrderAuthoritySchema,
@@ -523,17 +525,19 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         checkpoint.waiting = null;
         await persist();
       }
+      // engine-inline-poll/v1: the provider id this invocation polls. It is set after the first pending answer, so a later poll never
+      // reserves, and the response deadline applies to it exactly as to a pending id carried in from an earlier invocation.
+      let polling = pendingId;
       const checkResponseDeadline = () => {
-        if ((hostedWait || pendingId) && now() >= checkpoint.calls[step].deadlineAt) engineSiteFail('engine_worker_pending_deadline');
+        if ((hostedWait || polling) && now() >= checkpoint.calls[step].deadlineAt) engineSiteFail('engine_worker_pending_deadline');
       };
       const timeoutMs = hostedWait
         ? Math.min(maximumMs - (now() - start) - MARGIN_MS, checkpoint.calls[step].deadlineAt - now())
         : maximumMs - (now() - start) - MARGIN_MS;
       if (timeoutMs <= 0) engineSiteFail('engine_worker_pre_dispatch_timeout');
       const providerSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+      const providerEndsAt = now() + timeoutMs;
       const dispatch: { gate: 'waiting' | 'checking' | 'open' } = { gate: 'waiting' };
-      // engine-inline-poll/v1: the provider id this invocation polls. It is set after the first pending answer, so a later poll never reserves.
-      let polling = pendingId;
       const dispatchFence = async () => {
         if (dispatch.gate !== 'waiting') engineSiteFail('engine_worker_dispatch_gate_reentered');
         dispatch.gate = 'checking';
@@ -593,9 +597,10 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         await persist(); checkResponseDeadline();
         // engine-inline-poll/v1: wait for the same provider id inside this invocation while its budget allows, instead of yielding.
         // Each yielded poll started an invocation that replayed the whole order first (about 45 min of replay per book).
-        const left = maximumMs - (now() - start);
-        if (!options.inlinePollMs || left < options.inlinePollMs + MARGIN_MS ||
-            checkpoint.calls[step].deadlineAt - now() < options.inlinePollMs) { pause = 'pending'; throw yielded; }
+        // The next poll must fit whole inside this call's provider signal (budget minus margin, or the hosted deadline): the wait plus
+        // one poll request. Otherwise it yields cleanly, as before, instead of starting a poll the signal would abort (QA P2-1).
+        if (!options.inlinePollMs || providerEndsAt - now() < options.inlinePollMs + ENGINE_INLINE_POLL_REQUEST_MS ||
+            checkpoint.calls[step].deadlineAt - now() < options.inlinePollMs + ENGINE_INLINE_POLL_REQUEST_MS) { pause = 'pending'; throw yielded; }
         await waitAbortable(options.inlinePollMs, signal); check();
         polling = answer.id; dispatch.gate = 'waiting';
       }

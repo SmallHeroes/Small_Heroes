@@ -17,7 +17,8 @@ import { sendBookReadyEmail } from '@/backend/lib/email';
 function qaInlinePollMs() {
   const raw = process.env.ENGINE_QA_INLINE_POLL_MS;
   const value = raw === undefined ? ENGINE_QA_INLINE_POLL_MS : Number(raw);
-  return Number.isInteger(value) && value >= 0 && value <= 60_000 ? value : ENGINE_QA_INLINE_POLL_MS;
+  // 0 turns it off; anything else must be a sane poll interval (1-60 s), never a tight loop of writes and provider requests.
+  return Number.isInteger(value) && (value === 0 || value >= 1_000 && value <= 60_000) ? value : ENGINE_QA_INLINE_POLL_MS;
 }
 
 export async function startProductionPersonalJob(db: PrismaClient, orderId: string) {

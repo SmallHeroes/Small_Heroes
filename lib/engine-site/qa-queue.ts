@@ -22,6 +22,8 @@ import { ENGINE_QA_FAKE_PROVIDER, engineOrderPaymentAccepted, engineQaScope } fr
 import { sendBookReadyEmail } from '@/backend/lib/email';
 
 export const ENGINE_QA_QUEUE_TOPIC = 'engine-qa-book-v1';
+/** Must equal the queue route's region in vercel.json (a test pins the two together). */
+export const ENGINE_QA_QUEUE_REGION = 'iad1';
 const POLL_SECONDS = 15;
 const BACKOFF_SECONDS = 30;
 const MAX_SECONDS = ENGINE_ORDER_ABSOLUTE_DEADLINE_MS / 1000;
@@ -46,6 +48,9 @@ function mac(wake: Wake) {
 async function publish(wake: Wake, delaySeconds: number) {
   await send(ENGINE_QA_QUEUE_TOPIC, { wake, mac: mac(wake).toString('hex') }, {
     idempotencyKey: canonicalHash(wake), delaySeconds, retentionSeconds: MAX_SECONDS + 3600,
+    // engine-qa-queue-region/v1: every publisher (the fra1 payment, status and reconcile routes, and the iad1 consumer's own successor
+    // wakes) sends to the consumer's single region, so messages and idempotency keys live in one regional store (QA P2-2).
+    region: ENGINE_QA_QUEUE_REGION,
   });
 }
 
