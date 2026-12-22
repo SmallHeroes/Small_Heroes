@@ -3,7 +3,7 @@ import type { PrismaClient } from '@prisma/client';
 import { assertEnginePolicyCurrent, configuredEngineSpendPolicy, enginePolicyDigest } from './platform-policy';
 import { productionEnginePrivateStorage } from './private-storage';
 import { loadEngineOrderSnapshot, startEnginePersonalJob } from './personal-jobs';
-import { runEngineDurableInvocation, parseEngineCheckpoint, ENGINE_QA_QUEUE_BUDGET_MS, type EngineRuntime } from './durable-worker';
+import { runEngineDurableInvocation, parseEngineCheckpoint, ENGINE_QA_QUEUE_BUDGET_MS, ENGINE_QA_INLINE_POLL_MS, type EngineRuntime } from './durable-worker';
 import { createEngineNativeRecipe } from './native-recipe';
 import { engineSiteFail } from './contract';
 import { createEngineMaterializer } from './materialize';
@@ -12,6 +12,13 @@ import { assertEnvSeparation, assertProdGenerationAllowed } from '@/lib/generati
 import { engineAbsoluteDeadlineExpired } from './execution-deadlines';
 import { ENGINE_QA_FAKE_PROVIDER, ENGINE_QA_VOICE, engineQaScope } from './qa-order-policy';
 import { sendBookReadyEmail } from '@/backend/lib/email';
+
+/** engine-inline-poll/v1: ENGINE_QA_INLINE_POLL_MS=0 turns inline polling off (synthetic queue tests drive pending answers one wake at a time). */
+function qaInlinePollMs() {
+  const raw = process.env.ENGINE_QA_INLINE_POLL_MS;
+  const value = raw === undefined ? ENGINE_QA_INLINE_POLL_MS : Number(raw);
+  return Number.isInteger(value) && value >= 0 && value <= 60_000 ? value : ENGINE_QA_INLINE_POLL_MS;
+}
 
 export async function startProductionPersonalJob(db: PrismaClient, orderId: string) {
   const policy = configuredEngineSpendPolicy();
@@ -67,7 +74,7 @@ async function runWorker(db: PrismaClient, orderId: string, executor: 'chunk' | 
       const value = process.env.ELEVENLABS_API_KEY; if (!value || /\s/.test(value)) engineSiteFail('engine_provider_credential_unavailable'); return value;
     } } }), ...finishing });
   const result = await runEngineDurableInvocation(db, orderId, { executor, storage, recipe,
-    ...(queued ? { invocationBudgetMs: ENGINE_QA_QUEUE_BUDGET_MS } : {}),
+    ...(queued ? { invocationBudgetMs: ENGINE_QA_QUEUE_BUDGET_MS, inlinePollMs: qaInlinePollMs(), multiCall: true } : {}),
     assertAdmission: async authority => {
       assertEnginePolicyCurrent(authority);
       if (authority.requestSha256 !== loaded.inputSha256) engineSiteFail('engine_worker_input_changed');

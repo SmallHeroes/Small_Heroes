@@ -31,6 +31,7 @@
     },
     "app/api/queues/engine-qa-book/route.ts": {
       "maxDuration": 800,
+      "regions": ["iad1"],
       "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "engine-qa-book-v1" }]
     }
   },

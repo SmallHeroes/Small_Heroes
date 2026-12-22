@@ -52,10 +52,23 @@ export async function assertEnginePrivateStoragePolicy(db: Pick<Prisma.Transacti
 export function privateAssetKey(asset: Pick<EnginePrivateAsset, 'ownerId' | 'draftId' | 'assetId' | 'sha256'>) {
   return `${canonicalHash(asset.ownerId)}/${canonicalHash(asset.draftId)}/${asset.assetId}/${asset.sha256}`;
 }
-export async function loadEnginePrivateAsset(db: AssetDb, assetId: string) {
-  z.string().uuid().parse(assetId);
+/**
+ * engine-boundary-ttl/v1: a replaying worker loads one asset per settled call (60+ by page 8), and each load ran both catalog scans
+ * across the database link. The checks still fail closed, once per client per minute, instead of on every load. A transaction client
+ * is a new object, so a load inside a transaction is checked as before.
+ */
+export const ENGINE_BOUNDARY_TTL_MS = 60_000;
+const boundaryVerifiedAt = new WeakMap<object, number>();
+async function assertEnginePrivateBoundaries(db: AssetDb) {
+  const at = boundaryVerifiedAt.get(db);
+  if (at !== undefined && Date.now() - at < ENGINE_BOUNDARY_TTL_MS) return;
   await assertEnginePrivateDatabase(db);
   await assertEnginePrivateStoragePolicy(db);
+  boundaryVerifiedAt.set(db, Date.now());
+}
+export async function loadEnginePrivateAsset(db: AssetDb, assetId: string) {
+  z.string().uuid().parse(assetId);
+  await assertEnginePrivateBoundaries(db);
   const row = await db.wizardSession.findUnique({ where: { sessionId: privateAssetSessionId(assetId) } });
   return boundPrivateAsset(assetId, row?.data);
 }

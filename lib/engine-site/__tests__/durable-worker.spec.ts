@@ -1092,6 +1092,59 @@ describe('the invocation budget left after replaying the settled calls', () => {
     expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 2, pendingCalls: 0, blocked: false });
   });
 
+  it('engine-multi-call/v1: an opted-in invocation replays once and keeps dispatching while its budget fits the next call', async () => {
+    const s = await setup(); let time = Date.now(); let replays = 0;
+    const recipe = async (r: EngineRuntime) => {
+      replays += 1; time += REPLAY_MS;
+      await r.call(s.plan('page_0_0', IMAGE_MS)); await r.call(s.plan('page_1_0', IMAGE_MS)); await r.advance('materialize');
+    };
+    expect(await s.invoke(recipe, { now: () => time, invocationBudgetMs: ENGINE_QA_QUEUE_BUDGET_MS, multiCall: true }))
+      .toMatchObject({ kind: 'progress', phase: 'materialize' });
+    expect(replays).toBe(1);
+    expect(s.execute).toHaveBeenCalledTimes(2);
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 2, pendingCalls: 0, blocked: false });
+  });
+
+  it('engine-multi-call/v1: a next call the remaining budget cannot fit still waits for the next invocation', async () => {
+    const s = await setup(); let time = Date.now();
+    const recipe = async (r: EngineRuntime) => {
+      await r.call(s.plan('page_0_0', IMAGE_MS)); time += ENGINE_QA_QUEUE_BUDGET_MS - IMAGE_MS;
+      await r.call(s.plan('page_1_0', IMAGE_MS)); await r.advance('materialize');
+    };
+    expect(await s.invoke(recipe, { now: () => time, invocationBudgetMs: ENGINE_QA_QUEUE_BUDGET_MS, multiCall: true }))
+      .toMatchObject({ kind: 'progress', phase: 'story' });
+    expect(s.execute).toHaveBeenCalledTimes(1);
+    expect(await state(s)).not.toHaveProperty('recovery');
+  });
+
+  it('engine-inline-poll/v1: a pending answer is polled with the same id inside the invocation, and reserved once', async () => {
+    const s = await setup(), start = Date.now();
+    const wire = { endpoint: 'https://api.anthropic.com/v1/messages/batches', version: 'engine-site-anthropic-batch/v1' };
+    const base = s.plan('story_author'), seen: (string | undefined)[] = [];
+    const plan: PreparedEngineCall = { ...base, wire, call: { ...base.call, wireSha256: canonicalHash(wire) }, completionDeadlineMs: 600_000,
+      async execute(pending, _signal, guard) {
+        await guard(); seen.push(pending);
+        return seen.length < 3 ? { kind: 'pending', id: 'msgbatch_synthetic', raw: { id: 'msgbatch_synthetic' } }
+          : { kind: 'completed', result: { output: { synthetic: true }, raw: { synthetic: true }, estimatedMicroUsd: 20 } };
+      } };
+    expect(await s.invoke(async r => { await r.call(plan); },
+      { now: () => start, invocationBudgetMs: ENGINE_QA_QUEUE_BUDGET_MS, inlinePollMs: 5 })).toMatchObject({ kind: 'progress' });
+    expect(seen).toEqual([undefined, 'msgbatch_synthetic', 'msgbatch_synthetic']);
+    expect((await state(s)).calls.story_author).toMatchObject({ settled: true, polls: 2, pendingId: 'msgbatch_synthetic' });
+    expect(await inspectEngineOrderMeter(s.db, s.checkpoint.authority)).toMatchObject({ logicalCalls: 1, pendingCalls: 0 });
+  });
+
+  it('engine-inline-poll/v1: without room for another poll, the invocation yields the pending call as before', async () => {
+    const s = await setup(), start = Date.now();
+    const wire = { endpoint: 'https://api.anthropic.com/v1/messages/batches', version: 'engine-site-anthropic-batch/v1' };
+    const base = s.plan('story_author');
+    const plan: PreparedEngineCall = { ...base, wire, call: { ...base.call, wireSha256: canonicalHash(wire) }, completionDeadlineMs: 600_000,
+      async execute(_pending, _signal, guard) { await guard(); return { kind: 'pending', id: 'msgbatch_synthetic', raw: { id: 'msgbatch_synthetic' } }; } };
+    expect(await s.invoke(async r => { await r.call(plan); },
+      { now: () => start, invocationBudgetMs: ENGINE_QA_QUEUE_BUDGET_MS, inlinePollMs: ENGINE_QA_QUEUE_BUDGET_MS })).toMatchObject({ kind: 'pending' });
+    expect((await state(s)).calls.story_author).toMatchObject({ settled: false, polls: 1, pendingId: 'msgbatch_synthetic' });
+  });
+
   it('the long executor gets the same guard, and only a chunk invocation may take a longer budget', async () => {
     const s = await setup(); let time = Date.now();
     expect(await s.invoke(async r => { time += ENGINE_LONG_BUDGET_MS - 60_000; await r.call(s.plan()); }, { executor: 'long', now: () => time }))

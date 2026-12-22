@@ -21,7 +21,10 @@ export function enginePrivateStorage(client: SupabaseClient): EnginePrivateStora
       throw Error('engine_private_bucket_required');
     return client.storage.from(ENGINE_PRIVATE_BUCKET);
   }
+  // engine-boundary-ttl/v1: a verified private bucket is reused for reads for one minute (a replay read 60+ receipts, each with its own
+  // getBucket round trip). A failed check is never cached, and writes still check the bucket every time.
   let pendingReadBucket: ReturnType<typeof privateBucket> | undefined;
+  let verifiedRead: { bucket: Awaited<ReturnType<typeof privateBucket>>; at: number } | undefined;
   return {
     async put(key, bytes, contentType) {
       safeKey(key);
@@ -30,9 +33,13 @@ export function enginePrivateStorage(client: SupabaseClient): EnginePrivateStora
     },
     async read(key) {
       safeKey(key);
-      // Share only the in-flight lookup. A later read must check the bucket again.
-      pendingReadBucket ??= privateBucket().finally(() => { pendingReadBucket = undefined; });
-      const result = await (await pendingReadBucket).download(key);
+      let bucket = verifiedRead && Date.now() - verifiedRead.at < 60_000 ? verifiedRead.bucket : undefined;
+      if (!bucket) {
+        pendingReadBucket ??= privateBucket().finally(() => { pendingReadBucket = undefined; });
+        bucket = await pendingReadBucket;
+        verifiedRead = { bucket, at: Date.now() };
+      }
+      const result = await bucket.download(key);
       if (result.error || !result.data) throw Error('engine_private_read_failed');
       return Buffer.from(await result.data.arrayBuffer());
     },

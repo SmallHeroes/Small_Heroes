@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// engine-inline-poll/v1: these synthetic queues answer pending one wake at a time, so the worker must not wait 15 s inside an invocation.
+beforeEach(() => { vi.stubEnv('ENGINE_QA_INLINE_POLL_MS', '0'); });
 import { engineTestDb } from './engine-test-db';
 import { loadEngineOrderSnapshot, startEnginePersonalJob } from '../personal-jobs';
 import { assertEnginePolicyCurrent, enginePolicyDigest, type EngineSpendPolicy } from '../platform-policy';

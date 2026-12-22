@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// engine-inline-poll/v1: these synthetic queues answer pending one wake at a time, so the worker must not wait 15 s inside an invocation.
+beforeEach(() => { vi.stubEnv('ENGINE_QA_INLINE_POLL_MS', '0'); });
 import { NextRequest } from 'next/server';
 import type { PrismaClient } from '@prisma/client';
 import { POST } from '@/app/api/engine-site/v1/qa/fake-payment/route';

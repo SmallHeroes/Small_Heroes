@@ -113,14 +113,21 @@ describe('real Supabase SDK boundary, synthetic injected client', () => {
     expect(getBucket).toHaveBeenCalledTimes(1);
     expect(download.mock.calls.map(([key]) => key)).toEqual(keys);
 
-    getBucket.mockResolvedValueOnce({ ...privateBucket, data: { id: ENGINE_PRIVATE_BUCKET, public: true } });
-    const blocked = await Promise.allSettled(keys.map(key => privateStore.read(key)));
-    expect(blocked).toEqual(keys.map(() => ({ status: 'rejected', reason: new Error('engine_private_bucket_required') })));
-    expect(getBucket).toHaveBeenCalledTimes(2);
-    expect(download).toHaveBeenCalledTimes(4);
-
+    // engine-boundary-ttl/v1: within one minute a verified private bucket is reused for reads; after it, the next read checks again.
     await expect(privateStore.read(keys[0])).resolves.toEqual(Buffer.from(keys[0]));
-    expect(getBucket).toHaveBeenCalledTimes(3);
+    expect(getBucket).toHaveBeenCalledTimes(1);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+    try {
+      getBucket.mockResolvedValueOnce({ ...privateBucket, data: { id: ENGINE_PRIVATE_BUCKET, public: true } });
+      const blocked = await Promise.allSettled(keys.map(key => privateStore.read(key)));
+      expect(blocked).toEqual(keys.map(() => ({ status: 'rejected', reason: new Error('engine_private_bucket_required') })));
+      expect(getBucket).toHaveBeenCalledTimes(2);
+      expect(download).toHaveBeenCalledTimes(5);
+
+      // A failed check is never cached: the next read checks again.
+      await expect(privateStore.read(keys[0])).resolves.toEqual(Buffer.from(keys[0]));
+      expect(getBucket).toHaveBeenCalledTimes(3);
+    } finally { clock.mockRestore(); }
   });
 
   it('refuses public/missing buckets and never asks for a public URL or upsert', async () => {

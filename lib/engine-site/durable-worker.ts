@@ -42,6 +42,8 @@ export const ENGINE_LONG_BUDGET_MS = 25 * 60_000;
  * nine settled calls took about 90 s and its child-anchor repair was deferred in every invocation without a call or an error.
  */
 export const ENGINE_QA_QUEUE_BUDGET_MS = 720_000;
+/** engine-inline-poll/v1: the hosted QA queue polls a pending review inside one invocation every 15 s (the queue's own poll delay). */
+export const ENGINE_QA_INLINE_POLL_MS = 15_000;
 const MARGIN_MS = 45_000;
 const checkpointSchema = z.object({
   version: z.literal('engine-site-job/v1'), authority: engineOrderAuthoritySchema,
@@ -223,12 +225,25 @@ export async function engineLeaseWrite(db: PrismaClient, orderId: string, worker
   });
 }
 
+function waitAbortable(ms: number, signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); }
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
 /** One job, two invocation envelopes. A stale/ambiguous call is never dispatched again. */
 export async function runEngineDurableInvocation(db: PrismaClient, orderId: string, options: {
   executor: 'chunk' | 'long'; storage: EnginePrivateStorage; recipe: EngineRecipe;
   assertAdmission: (authority: EngineOrderAuthority) => Promise<void>; signal?: AbortSignal; now?: () => number;
   /** A chunk invocation with a longer host limit (the hosted QA queue). The long executor keeps its own budget. */
   invocationBudgetMs?: number;
+  /** engine-inline-poll/v1: poll a pending provider id inside the invocation at this interval. Unset keeps the yield per poll. */
+  inlinePollMs?: number;
+  /** engine-multi-call/v1: keep dispatching new calls while the budget fits the next one (the hosted QA queue). Unset keeps one per invocation. */
+  multiCall?: boolean;
 }) {
   if (options.invocationBudgetMs !== undefined && (options.executor !== 'chunk' || !Number.isInteger(options.invocationBudgetMs) ||
       options.invocationBudgetMs < ENGINE_CHUNK_BUDGET_MS || options.invocationBudgetMs >= ENGINE_LONG_BUDGET_MS)) engineSiteFail('engine_worker_budget_invalid');
@@ -481,7 +496,10 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
         if (now() >= prior.deadlineAt) engineSiteFail('engine_worker_pending_deadline');
       }
       const remaining = maximumMs - (now() - start);
-      if (!pendingId && (freshCalls > 0 || remaining < plan.requiredMs + MARGIN_MS)) {
+      // engine-multi-call/v1 (opt-in, options.multiCall): an invocation keeps dispatching new calls while its own budget fits the next one. Yielding after every
+      // call made each later invocation replay the whole order first (order cmxja0m2t: 60 settled calls, ~314 s per gap at page 8).
+      // Each call still takes its own fenced claim, reserve and meter check, so nothing about billing or ownership changes.
+      if (!pendingId && ((freshCalls > 0 && !options.multiCall) || remaining < plan.requiredMs + MARGIN_MS)) {
         if (plan.requiredMs + MARGIN_MS > maximumMs && options.executor === 'long') engineSiteFail('engine_worker_step_exceeds_long_executor');
         // No provider request yet in this invocation, and the step fits an empty one: only this invocation's replay of the order's
         // settled calls used the budget. Every later invocation replays the same calls first, so deferring would repeat forever with no
@@ -514,11 +532,13 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       if (timeoutMs <= 0) engineSiteFail('engine_worker_pre_dispatch_timeout');
       const providerSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
       const dispatch: { gate: 'waiting' | 'checking' | 'open' } = { gate: 'waiting' };
+      // engine-inline-poll/v1: the provider id this invocation polls. It is set after the first pending answer, so a later poll never reserves.
+      let polling = pendingId;
       const dispatchFence = async () => {
         if (dispatch.gate !== 'waiting') engineSiteFail('engine_worker_dispatch_gate_reentered');
         dispatch.gate = 'checking';
         await fence(); checkResponseDeadline(); validatePlan();
-        if (!pendingId) {
+        if (!polling) {
           const grant = await reserveEngineCall(db, { authority, call, assertWorker: async tx => {
             await lockJobLease(tx, orderId, workerId, new Date(now()));
             check(); checkResponseDeadline();
@@ -553,23 +573,31 @@ export async function runEngineDurableInvocation(db: PrismaClient, orderId: stri
       };
       check(); checkResponseDeadline(); validatePlan();
       let answer: Awaited<ReturnType<PreparedEngineCall['execute']>>;
-      try { answer = await plan.execute(pendingId, providerSignal, dispatchFence); }
-      catch (cause) {
-        if (dispatch.gate !== 'open') throw cause;
-        checkResponseDeadline();
-        throw Object.assign(new EngineSiteError('engine_worker_provider_outcome_unknown'), { cause });
-      }
-      if (dispatch.gate !== 'open') engineSiteFail('engine_worker_missing_dispatch_gate');
-      if (answer.kind === 'pending') {
-        if (!answer.id || pendingId && pendingId !== answer.id) engineSiteFail('engine_worker_pending_id_changed');
-        if (!pendingId) {
+      for (;;) {
+        try { answer = await plan.execute(polling, providerSignal, dispatchFence); }
+        catch (cause) {
+          if (dispatch.gate !== 'open') throw cause;
+          checkResponseDeadline();
+          throw Object.assign(new EngineSiteError('engine_worker_provider_outcome_unknown'), { cause });
+        }
+        if (dispatch.gate !== 'open') engineSiteFail('engine_worker_missing_dispatch_gate');
+        if (answer.kind !== 'pending') break;
+        if (!answer.id || polling && polling !== answer.id) engineSiteFail('engine_worker_pending_id_changed');
+        if (!polling) {
           const evidence = answer.raw as { id?: unknown } | null;
           if (evidence?.id !== answer.id) engineSiteFail('engine_worker_pending_id_invalid');
           await recordEngineCallPending(db, authority, step, wireSha256, answer.id, checkpoint.calls[step].deadlineAt);
         }
         checkpoint.calls[step].pendingId = answer.id; checkpoint.calls[step].polls += 1;
         await fence();
-        await persist(); checkResponseDeadline(); pause = 'pending'; throw yielded;
+        await persist(); checkResponseDeadline();
+        // engine-inline-poll/v1: wait for the same provider id inside this invocation while its budget allows, instead of yielding.
+        // Each yielded poll started an invocation that replayed the whole order first (about 45 min of replay per book).
+        const left = maximumMs - (now() - start);
+        if (!options.inlinePollMs || left < options.inlinePollMs + MARGIN_MS ||
+            checkpoint.calls[step].deadlineAt - now() < options.inlinePollMs) { pause = 'pending'; throw yielded; }
+        await waitAbortable(options.inlinePollMs, signal); check();
+        polling = answer.id; dispatch.gate = 'waiting';
       }
       const completed = answer.result.usable !== false;
       const saved = { wireSha256, completed, result: answer.result };
